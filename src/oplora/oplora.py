@@ -11,6 +11,15 @@ from dataclasses import dataclass
 from peft.tuners.lora import Linear
 
 
+def configure_oplora(peft_config, **oplora_args):
+    GlobalOPLoRAConfig.eps_in = oplora_args.get("eps_in", GlobalOPLoRAConfig.eps_in)
+    GlobalOPLoRAConfig.eps_out = oplora_args.get("eps_out", GlobalOPLoRAConfig.eps_out)
+    GlobalOPLoRAConfig.lookahead_lr = oplora_args.get("lookahead_lr", GlobalOPLoRAConfig.lookahead_lr)
+    GlobalOPLoRAConfig.lookahead_iters = oplora_args.get("lookahead_iters", GlobalOPLoRAConfig.lookahead_iters)
+    GlobalOPLoRAConfig.lookahead_exact = oplora_args.get("lookahead_exact", GlobalOPLoRAConfig.lookahead_exact)
+    peft_config._register_custom_module({nn.Linear: OPLoRALinear})
+
+
 @dataclass
 class GlobalOPLoRAConfig:
     """

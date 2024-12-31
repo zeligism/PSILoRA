@@ -50,7 +50,7 @@ from peft import LoraConfig, get_peft_model
 
 
 # Will error if the minimal version of Transformers is not installed. Remove at your own risks.
-check_min_version("4.48.0.dev0")
+# check_min_version("4.48.0.dev0")
 
 require_version("datasets>=1.8.0", "To fix: pip install -r examples/pytorch/text-classification/requirements.txt")
 
@@ -88,9 +88,8 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_lora: bool = field(
         default=True, metadata={"help": "whether to finetune using LoRA"}
     )
-    lora_use_original_init: bool = field(
-        default=False,
-        metadata={"help": "whether to use the original LoRA initialization"},
+    use_oplora: bool = field(
+        default=True, metadata={"help": "whether to finetune using OPLoRA"}
     )
 
 
@@ -423,7 +422,7 @@ def main():
 
     ############################################################
     # ----------------------------------------------------------
-    if training_args.use_lora:
+    if training_args.use_lora or training_args.use_oplora:
         logger.info("Using LoRA")
         target_modules = training_args.target_modules
         assert target_modules is not None
@@ -436,14 +435,21 @@ def main():
             r=training_args.lora_rank,
             lora_alpha=training_args.lora_alpha,
             lora_dropout=training_args.lora_dropout,
-            use_original_init=training_args.lora_use_original_init,
             modules_to_save=["classifier", "score"],
         )
-
         if training_args.gradient_checkpointing:
             model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
+        if training_args.use_oplora:
+            from oplora.oplora import configure_oplora
+            oplora_args = {
+                # "eps_in": training_args.eps_in,
+                # "eps_out": training_args.eps_out,
+                "lookahead_lr": training_args.learning_rate,
+                # "lookahead_iters": training_args.lookahead_iters,
+            }
+            configure_oplora(peft_config, **oplora_args)
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
     # ----------------------------------------------------------

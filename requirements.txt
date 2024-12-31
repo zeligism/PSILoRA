@@ -2,6 +2,10 @@ torch
 torchvision
 transformers
 datasets
+evaluate
 peft
+tensorboard
+ipykernel
+jupyter
 scipy
 scikit-learn
