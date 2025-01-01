@@ -446,7 +446,7 @@ def main():
             oplora_args = {
                 # "eps_in": training_args.eps_in,
                 # "eps_out": training_args.eps_out,
-                "lookahead_lr": training_args.learning_rate,
+                "lookahead_lr": training_args.learning_rate * 10,
                 # "lookahead_iters": training_args.lookahead_iters,
             }
             configure_oplora(peft_config, **oplora_args)

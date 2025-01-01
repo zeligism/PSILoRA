@@ -24,7 +24,7 @@ python src/run_glue.py \
   --logging_steps 10 \
   --num_train_epochs 3 \
   --learning_rate $lr \
-  --use_lora \
+  --use_oplora \
   --lora_rank 8 \
   --lora_alpha 8 \
   --fp16 \
