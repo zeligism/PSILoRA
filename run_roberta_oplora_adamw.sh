@@ -6,7 +6,7 @@ export CUDA_VISIBLE_DEVICES=0
 
 # Experiment configuration
 task=mnli
-exp_name=roberta_lora_$task
+exp_name=roberta_oplora_adamw_$task
 lr=5e-5
 lr_ratio=80
 
@@ -23,15 +23,21 @@ python src/run_glue.py \
   --save_steps 500 \
   --logging_steps 10 \
   --num_train_epochs 3 \
+  --optim adamw_torch \
   --learning_rate $lr \
-  --use_oplora \
-  --lora_rank 8 \
-  --lora_alpha 8 \
   --fp16 \
-  --lr_scheduler_type 'linear' \
+  --lr_scheduler_type "linear" \
   --adam_beta1 0.9 \
   --adam_beta2 0.99 \
   --adam_epsilon 1e-8 \
+  --use_lora \
+  --lora_rank 8 \
+  --lora_alpha 8 \
+  --use_oplora \
+  --oplora_eps_in 1e-5 \
+  --oplora_eps_out 1e-5 \
+  --oplora_lookahead_lr $lr \
+  --oplora_lookahead_iters 3 \
   --output_dir "output/$exp_name/lr=${lr}_ratio=${lr_ratio}" \
   --logging_dir "output/$exp_name/lr=${lr}_ratio=${lr_ratio}/logs/" \
   --eval_strategy steps \

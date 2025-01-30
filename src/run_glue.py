@@ -86,10 +86,25 @@ class OPLoRATrainingArguments(TrainingArguments):
         default=None, metadata={"help": "which modules to add LoRA layer to"}
     )
     use_lora: bool = field(
-        default=True, metadata={"help": "whether to finetune using LoRA"}
+        default=False, metadata={"help": "whether to finetune using LoRA"}
     )
     use_oplora: bool = field(
-        default=True, metadata={"help": "whether to finetune using OPLoRA"}
+        default=False, metadata={"help": "whether to finetune using OPLoRA"}
+    )
+    oplora_eps_in: float = field(
+        default=1e-4, metadata={"help": "OPLoRA's eps_in"}
+    )
+    oplora_eps_out: float = field(
+        default=1e-4, metadata={"help": "OPLoRA's eps_out"}
+    )
+    oplora_lookahead_lr: float = field(
+        default=1e-5, metadata={"help": "OPLoRA's lookahead_lr"}
+    )
+    oplora_lookahead_iters: int = field(
+        default=1, metadata={"help": "OPLoRA's lookahead_iters"}
+    )
+    momentum: float = field(
+        default=0.9, metadata={"help": "SGD's momentum"}
     )
 
 
@@ -423,7 +438,7 @@ def main():
     ############################################################
     # ----------------------------------------------------------
     if training_args.use_lora or training_args.use_oplora:
-        logger.info("Using LoRA")
+        logger.info("-----> Using LoRA")
         target_modules = training_args.target_modules
         assert target_modules is not None
         target_modules = target_modules.split(",")
@@ -442,13 +457,15 @@ def main():
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
         if training_args.use_oplora:
-            from oplora.oplora import configure_oplora
+            from oplora.oplora_fn import configure_oplora
             oplora_args = {
-                # "eps_in": training_args.eps_in,
-                # "eps_out": training_args.eps_out,
-                "lookahead_lr": training_args.learning_rate * 10,
-                # "lookahead_iters": training_args.lookahead_iters,
+                "eps_in": training_args.oplora_eps_in,
+                "eps_out": training_args.oplora_eps_out,
+                "lookahead_lr": training_args.oplora_lookahead_lr,
+                "lookahead_iters": training_args.oplora_lookahead_iters,
             }
+            logger.info("-----> Using OPLoRA")
+            logger.info(oplora_args)
             configure_oplora(peft_config, **oplora_args)
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
@@ -585,6 +602,15 @@ def main():
     else:
         data_collator = None
 
+    # Add option for SGD + momentum
+    optimizer_cls_and_kwargs = None
+    if training_args.optim.startswith("sgd"):
+        from torch.optim import SGD
+        optimizer_cls_and_kwargs = (SGD, {
+            "lr": training_args.learning_rate,
+            "momentum": training_args.momentum
+        })
+
     # Initialize our Trainer
     trainer = Trainer(
         model=model,
@@ -594,6 +620,7 @@ def main():
         compute_metrics=compute_metrics,
         processing_class=tokenizer,
         data_collator=data_collator,
+        optimizer_cls_and_kwargs=optimizer_cls_and_kwargs,
     )
 
     # Training

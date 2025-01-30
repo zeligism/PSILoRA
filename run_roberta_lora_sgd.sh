@@ -6,9 +6,10 @@ export CUDA_VISIBLE_DEVICES=0
 
 # Experiment configuration
 task=mnli
-exp_name=roberta_oplora_$task
-lr=5e-5
-lr_ratio=80
+exp_name=roberta_sgd_lora_$task
+lr=1e-2
+momentum=0.9
+output_dir="output/$exp_name/lr=${lr}_momentum=${momentum}"
 
 # Execute command
 python src/run_glue.py \
@@ -23,17 +24,17 @@ python src/run_glue.py \
   --save_steps 500 \
   --logging_steps 10 \
   --num_train_epochs 3 \
+  --optim sgd \
   --learning_rate $lr \
-  --use_oplora \
+  --momentum $momentum \
+  --bf16 \
+  --lr_scheduler_type "linear" \
+  --use_lora \
   --lora_rank 8 \
-  --lora_alpha 1 \
-  --fp16 \
-  --lr_scheduler_type 'linear' \
-  --adam_beta1 0.9 \
-  --adam_beta2 0.99 \
-  --adam_epsilon 1e-8 \
-  --output_dir "output/$exp_name/lr=${lr}_ratio=${lr_ratio}" \
-  --logging_dir "output/$exp_name/lr=${lr}_ratio=${lr_ratio}/logs/" \
+  --lora_alpha 8 \
+  --max_grad_norm 1.0 \
+  --output_dir $output_dir \
+  --logging_dir "${output_dir}/logs/" \
   --eval_strategy steps \
   --save_strategy steps \
   --report_to tensorboard \

@@ -11,13 +11,8 @@ from dataclasses import dataclass
 from peft.tuners.lora import Linear
 
 
-def configure_oplora(peft_config, **oplora_args):
-    GlobalOPLoRAConfig.eps_in = oplora_args.get("eps_in", GlobalOPLoRAConfig.eps_in)
-    GlobalOPLoRAConfig.eps_out = oplora_args.get("eps_out", GlobalOPLoRAConfig.eps_out)
-    GlobalOPLoRAConfig.lookahead_lr = oplora_args.get("lookahead_lr", GlobalOPLoRAConfig.lookahead_lr)
-    GlobalOPLoRAConfig.lookahead_iters = oplora_args.get("lookahead_iters", GlobalOPLoRAConfig.lookahead_iters)
-    GlobalOPLoRAConfig.lookahead_exact = oplora_args.get("lookahead_exact", GlobalOPLoRAConfig.lookahead_exact)
-    peft_config._register_custom_module({nn.Linear: OPLoRALinear})
+OPLORA_DTYPE = torch.float32
+CORRECT_GRAD = True
 
 
 @dataclass
@@ -32,6 +27,15 @@ class GlobalOPLoRAConfig:
     lookahead_exact = False
 
 
+def configure_oplora(peft_config, **oplora_args):
+    GlobalOPLoRAConfig.eps_in = oplora_args.get("eps_in", GlobalOPLoRAConfig.eps_in)
+    GlobalOPLoRAConfig.eps_out = oplora_args.get("eps_out", GlobalOPLoRAConfig.eps_out)
+    GlobalOPLoRAConfig.lookahead_lr = oplora_args.get("lookahead_lr", GlobalOPLoRAConfig.lookahead_lr)
+    GlobalOPLoRAConfig.lookahead_iters = oplora_args.get("lookahead_iters", GlobalOPLoRAConfig.lookahead_iters)
+    GlobalOPLoRAConfig.lookahead_exact = oplora_args.get("lookahead_exact", GlobalOPLoRAConfig.lookahead_exact)
+    peft_config._register_custom_module({nn.Linear: OPLoRALinear})
+
+
 class OPLoRAFunction(torch.autograd.Function):
     """
     This function does a regular LoRA forward pass, but has a special backward.
@@ -41,21 +45,21 @@ class OPLoRAFunction(torch.autograd.Function):
     where lookahead_iters=0 just uses the normal preconditioner without lookaheads.
     """
     @staticmethod
-    def forward(input, weight_in, weight_out, bias, eps_in, eps_out, lookahead_lr, lookahead_iters, lookahead_exact):
-        input_shape = input.shape
-        input = input.view(-1, input_shape[-1])
-        output = (input @ weight_in.T) @ weight_out.T
+    def forward(inputs, weight_in, weight_out, bias, eps_in, eps_out, lookahead_lr, lookahead_iters, lookahead_exact):
+        input_shape = inputs.shape
+        inputs = inputs.view(-1, input_shape[-1])
+        output = (inputs @ weight_in.T) @ weight_out.T
         if bias is not None:
             output += bias.unsqueeze(0).expand_as(output)
         output = output.view(*input_shape[:-1], -1)
         return output
 
     @staticmethod
-    def setup_context(ctx, inputs, output):
-        input, weight_in, weight_out, bias, \
-            eps_in, eps_out, lookahead_lr, lookahead_iters, lookahead_exact = inputs
+    def setup_context(ctx, args, output):
+        inputs, weight_in, weight_out, bias, \
+            eps_in, eps_out, lookahead_lr, lookahead_iters, lookahead_exact = args
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(input, weight_in, weight_out, bias)
+        ctx.save_for_backward(inputs, weight_in, weight_out, bias)
         ctx.eps_in, ctx.eps_out = eps_in, eps_out
         ctx.lookahead_lr, ctx.lookahead_iters, ctx.lookahead_exact = lookahead_lr, lookahead_iters, lookahead_exact
 
@@ -65,24 +69,37 @@ class OPLoRAFunction(torch.autograd.Function):
         if grad_output is None:
             return 9 * (None,)  # TODO: get num of args of forward programmatically
 
-        input, weight_in, weight_out, bias = ctx.saved_tensors
+        inputs, weight_in, weight_out, bias = ctx.saved_tensors
         grad_input = grad_weight_in = grad_weight_out = grad_bias = None
 
-        param_dtype = weight_in.dtype
+        inputs_shape, inputs_dtype = inputs.shape, inputs.dtype
         grad_output_shape, grad_output_dtype = grad_output.shape, grad_output.dtype
-        input_shape, input_dtype = input.shape, input.dtype
+        weight_in_dtype = weight_in.dtype
+        weight_out_dtype = weight_out.dtype
 
-        grad_output = grad_output.view(-1, grad_output_shape[-1]).to(param_dtype)
-        input = input.view(-1, input_shape[-1]).to(param_dtype)
+        inputs = inputs.view(-1, inputs_shape[-1])
+        grad_output = grad_output.view(-1, grad_output_shape[-1])
+
+        if OPLORA_DTYPE:
+            # Ue higher precision for more accurate preconditioning
+            inputs = inputs.to(OPLORA_DTYPE)
+            grad_output = grad_output.to(OPLORA_DTYPE)
+            weight_in = weight_in.to(OPLORA_DTYPE)
+            weight_out = weight_out.to(OPLORA_DTYPE)
+        else:
+            # Use parameters precision
+            param_dtype = weight_in_dtype
+            inputs = inputs.to(param_dtype)
+            grad_output = grad_output.to(param_dtype)
 
         if ctx.needs_input_grad[0]:
             grad_input = (grad_output.to(weight_out) @ weight_out) @ weight_in
-            grad_input = grad_input.view(*input_shape[:-1], -1).to(grad_output_dtype)
-        # grad_weight = grad_output.T @ input  # we explicitly compute all instances of grad_weight to reduce memory
+            grad_input = grad_input.view(*inputs_shape[:-1], -1).to(grad_output_dtype)
+        # grad_weight = grad_output.T @ inputs  # we explicitly compute all instances of grad_weight to reduce memory
         if ctx.needs_input_grad[1]:
-            grad_weight_in = (grad_output @ weight_out).T @ input
+            grad_weight_in = (grad_output @ weight_out).T @ inputs
         if ctx.needs_input_grad[2]:
-            grad_weight_out = grad_output.T @ (input @ weight_in.T)
+            grad_weight_out = grad_output.T @ (inputs @ weight_in.T)
         if bias is not None and ctx.needs_input_grad[3]:
             grad_bias = grad_output.sum(0)
 
@@ -95,17 +112,25 @@ class OPLoRAFunction(torch.autograd.Function):
             for _ in range(ctx.lookahead_iters + 1):
                 precond_in = torch.linalg.inv(weight_out_t.T @ weight_out_t + eps_eye_in) @ weight_out_t.T
                 precond_out = weight_in_t.T @ torch.linalg.inv(weight_in_t @ weight_in_t.T + eps_eye_out)
-                grad_weight_in = (precond_in @ grad_output.T) @ input
-                grad_weight_out = grad_output.T @ (input @ precond_out)
+                grad_weight_in = (precond_in @ grad_output.T) @ inputs
+                grad_weight_out = grad_output.T @ (inputs @ precond_out)
+                if CORRECT_GRAD:
+                    grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
+                    grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
+                    grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
                 if ctx.lookahead_exact:
                     weight_in_t = ((precond_in @ weight_out) @ weight_in).sub(grad_weight_in, alpha=ctx.lookahead_lr)
                     weight_out_t = (weight_out @ (weight_in @ precond_out)).sub(grad_weight_out, alpha=ctx.lookahead_lr)
+                    grad_weight_in = weight_in.sub(weight_in_t).div(ctx.lookahead_lr)
+                    grad_weight_out = weight_out.sub(weight_out_t).div(ctx.lookahead_lr)
                 else:
                     weight_in_t = weight_in.sub(grad_weight_in, alpha=ctx.lookahead_lr)
                     weight_out_t = weight_out.sub(grad_weight_out, alpha=ctx.lookahead_lr)
 
-        # TODO: is this needed?
-        input = input.to(input_dtype)
+        # Return to original dtypes
+        weight_in = weight_in.to(weight_in_dtype)
+        weight_out = weight_out.to(weight_out_dtype)
+        inputs = inputs.to(inputs_dtype)
         grad_output = grad_output.to(grad_output_dtype)
 
         return grad_input, grad_weight_in, grad_weight_out, grad_bias, None, None, None, None, None
