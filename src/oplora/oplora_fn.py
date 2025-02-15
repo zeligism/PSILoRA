@@ -95,7 +95,7 @@ class OPLoRAFunction(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             grad_input = (grad_output.to(weight_out) @ weight_out) @ weight_in
             grad_input = grad_input.view(*inputs_shape[:-1], -1).to(grad_output_dtype)
-        # grad_weight = grad_output.T @ inputs  # we explicitly compute all instances of grad_weight to reduce memory
+        # grad_weight = grad_output.T @ inputs  # XXX: we explicitly recompute all instances of grad_weight to reduce memory
         if ctx.needs_input_grad[1]:
             grad_weight_in = (grad_output @ weight_out).T @ inputs
         if ctx.needs_input_grad[2]:
@@ -103,21 +103,25 @@ class OPLoRAFunction(torch.autograd.Function):
         if bias is not None and ctx.needs_input_grad[3]:
             grad_bias = grad_output.sum(0)
 
-        # iterative preconditioning
+        # iterative refinement of preconditioners
         if ctx.needs_input_grad[1] and ctx.needs_input_grad[2]:
             eps_eye_in = torch.eye(weight_in.shape[0]).mul(ctx.eps_in).to(weight_in)
             eps_eye_out = torch.eye(weight_in.shape[0]).mul(ctx.eps_out).to(weight_in)
             weight_in_t = weight_in
             weight_out_t = weight_out
             for _ in range(ctx.lookahead_iters + 1):
+                # Estimate preconditioned grads of LoRA layers
                 precond_in = torch.linalg.inv(weight_out_t.T @ weight_out_t + eps_eye_in) @ weight_out_t.T
                 precond_out = weight_in_t.T @ torch.linalg.inv(weight_in_t @ weight_in_t.T + eps_eye_out)
                 grad_weight_in = (precond_in @ grad_output.T) @ inputs
                 grad_weight_out = grad_output.T @ (inputs @ precond_out)
                 if CORRECT_GRAD:
                     grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
-                    grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
+                    grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t  # TODO: with _t?
                     grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
+                # Improve grad estimate using optimizer's state
+                # lookahead_step()
+                # Lookahead next iterate based on current grad to refine the preconditioners
                 if ctx.lookahead_exact:
                     weight_in_t = ((precond_in @ weight_out) @ weight_in).sub(grad_weight_in, alpha=ctx.lookahead_lr)
                     weight_out_t = (weight_out @ (weight_in @ precond_out)).sub(grad_weight_out, alpha=ctx.lookahead_lr)
