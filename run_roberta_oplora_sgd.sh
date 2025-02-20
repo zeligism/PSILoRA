@@ -2,21 +2,22 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=0
+# export CUDA_VISIBLE_DEVICES=0
 
 # Experiment configuration
 task=mnli
-exp_name=roberta_sgd_oplora_$task
+exp_name=roberta_sgd_oplora_${task}_exact
 lr=1e-2
 momentum=0.9
+max_grad_norm=1.0
 output_dir="output/$exp_name/lr=${lr}_momentum=${momentum}"
 
 # OPLoRA
-oplora_lookahead_lr=1e-2  # how to tune this?
-oplora_lookahead_iters=0  # TODO: test this
+oplora_lookahead_lr=$lr
+oplora_lookahead_iters=0
 eps_in=1e-2  # lower values can be important for more stable training
-eps_out=1e-5  # does not affect training much
-output_dir=="${output_dir}_lookahead=${oplora_lookahead_iters}x${oplora_lookahead_lr}_eps=${eps_in},${eps_out}"  # add lookahead args
+eps_out=1e-8  # does not affect training as much
+output_dir="${output_dir}_lookahead=${oplora_lookahead_iters}x${oplora_lookahead_lr}_eps=${eps_in},${eps_out}"
 
 # Execute command
 python src/run_glue.py \
@@ -44,7 +45,8 @@ python src/run_glue.py \
   --oplora_eps_out $eps_out \
   --oplora_lookahead_lr $oplora_lookahead_lr \
   --oplora_lookahead_iters $oplora_lookahead_iters \
-  --max_grad_norm 1.0 \
+  --oplora_lookahead_exact \
+  --max_grad_norm $max_grad_norm \
   --output_dir $output_dir \
   --logging_dir "${output_dir}/logs/" \
   --eval_strategy steps \

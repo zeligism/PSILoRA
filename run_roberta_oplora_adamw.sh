@@ -2,13 +2,22 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=0
 
 # Experiment configuration
 task=mnli
-exp_name=roberta_oplora_adamw_$task
+exp_name=roberta_adamw_oplora_${task}
 lr=5e-5
-lr_ratio=80
+adam_beta1=0.5
+adam_beta2=0.99
+adam_epsilon=1e-5
+output_dir="output/$exp_name/lr=${lr}_adam=${adam_beta1},${adam_beta2},${adam_epsilon}"
+
+# OPLoRA
+oplora_lookahead_lr=$lr
+oplora_lookahead_iters=1
+eps_in=1e-5
+eps_out=1e-5
+output_dir="${output_dir}_lookahead=${oplora_lookahead_iters}x${oplora_lookahead_lr}_eps=${eps_in},${eps_out}"
 
 # Execute command
 python src/run_glue.py \
@@ -22,24 +31,26 @@ python src/run_glue.py \
   --eval_steps 500 \
   --save_steps 500 \
   --logging_steps 10 \
-  --num_train_epochs 3 \
-  --optim adamw_torch \
+  --num_train_epochs 5 \
+  --optim sgd \
   --learning_rate $lr \
-  --fp16 \
-  --lr_scheduler_type "linear" \
-  --adam_beta1 0.9 \
-  --adam_beta2 0.99 \
+  --adam_beta1 $adam_beta1 \
+  --adam_beta2 $adam_beta2 \
   --adam_epsilon 1e-8 \
+  --bf16 \
+  --lr_scheduler_type "linear" \
   --use_lora \
   --lora_rank 8 \
   --lora_alpha 8 \
   --use_oplora \
-  --oplora_eps_in 1e-5 \
-  --oplora_eps_out 1e-5 \
-  --oplora_lookahead_lr $lr \
-  --oplora_lookahead_iters 3 \
-  --output_dir "output/$exp_name/lr=${lr}_ratio=${lr_ratio}" \
-  --logging_dir "output/$exp_name/lr=${lr}_ratio=${lr_ratio}/logs/" \
+  --oplora_eps_in $eps_in \
+  --oplora_eps_out $eps_out \
+  --oplora_lookahead_lr $oplora_lookahead_lr \
+  --oplora_lookahead_iters $oplora_lookahead_iters \
+  --oplora_lookahead_exact \
+  --max_grad_norm 30.0 \
+  --output_dir $output_dir \
+  --logging_dir "${output_dir}/logs/" \
   --eval_strategy steps \
   --save_strategy steps \
   --report_to tensorboard \

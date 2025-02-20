@@ -103,6 +103,15 @@ class OPLoRATrainingArguments(TrainingArguments):
     oplora_lookahead_iters: int = field(
         default=1, metadata={"help": "OPLoRA's lookahead_iters"}
     )
+    oplora_lookahead_exact: bool = field(
+        default=False, metadata={"help": "OPLoRA's lookahead_exact"}
+    )
+    oplora_lookahead_corrected_proj: bool = field(
+        default=False, metadata={"help": "OPLoRA's lookahead_corrected_proj"}
+    )
+    oplora_lookahead_alternating: bool = field(
+        default=False, metadata={"help": "OPLoRA's oplora_lookahead_alternating"}
+    )
     momentum: float = field(
         default=0.9, metadata={"help": "SGD's momentum"}
     )
@@ -456,6 +465,7 @@ def main():
             model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
+        # --- OPLoRA --- #
         if training_args.use_oplora:
             from oplora.oplora_fn import configure_oplora
             oplora_args = {
@@ -463,10 +473,14 @@ def main():
                 "eps_out": training_args.oplora_eps_out,
                 "lookahead_lr": training_args.oplora_lookahead_lr,
                 "lookahead_iters": training_args.oplora_lookahead_iters,
+                "lookahead_exact": training_args.oplora_lookahead_exact,
+                "lookahead_corrected_proj": training_args.oplora_lookahead_corrected_proj,
+                "lookahead_alternating": training_args.oplora_lookahead_alternating,
             }
             logger.info("-----> Using OPLoRA")
             logger.info(oplora_args)
             configure_oplora(peft_config, **oplora_args)
+        # --- OPLoRA --- #
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
     # ----------------------------------------------------------
@@ -612,7 +626,39 @@ def main():
         })
 
     # Initialize our Trainer
-    trainer = Trainer(
+    trainer_cls = Trainer
+    if training_args.use_oplora:
+        from oplora.oplora_fn import configure_oplora_lookahead_step
+        from oplora.optim_steps import sgd_momentum_step, adamw_step
+
+        class OPLoRATrainer(Trainer):
+            def create_optimizer(self):
+                super().create_optimizer()
+                # Define lookahead step and args
+                optim_step_args = {}
+                if "sgd" in training_args.optim:
+                    optim_step = sgd_momentum_step
+                    optim_step_args["momentum"] = training_args.momentum
+                elif "adam" in training_args.optim:
+                    optim_step = adamw_step
+                    optim_step_args["betas"] = (training_args.adam_beta1, training_args.adam_beta2)
+                    optim_step_args["eps"] = training_args.adam_epsilon
+
+                # Add optim state to improve lookahead estimate
+                def state_getter(param) -> dict:
+                    optimizer = self.optimizer
+                    if hasattr(optimizer, "optimizer"):
+                        optimizer = optimizer.optimizer
+                    return optimizer.state[param] if hasattr (optimizer, "state") else {}
+
+                optim_step_args["state_getter"] = state_getter
+
+                # Set lookahead step globally
+                configure_oplora_lookahead_step(optim_step, **optim_step_args)
+
+        trainer_cls = OPLoRATrainer
+
+    trainer = trainer_cls(
         model=model,
         args=training_args,
         train_dataset=train_dataset if training_args.do_train else None,

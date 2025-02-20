@@ -1,5 +1,5 @@
 # 
-# OPLoRA: Optimally-precondition LoRA (or OverPowered LoRA, if you want).
+# OPLoRA: Optimally-preconditioned LoRA (or OverPowered LoRA, if you want).
 # Use it as:
 #   >>> GlobalOPLoRAConfig.lookahead_lr = my_lr
 #   >>> peft_config = ...
@@ -9,10 +9,11 @@ import torch
 import torch.nn as nn
 from dataclasses import dataclass
 from peft.tuners.lora import Linear
+from oplora.optim_steps import sgd_step
+from functools import partial
 
 
 OPLORA_DTYPE = torch.float32
-CORRECT_GRAD = True
 
 
 @dataclass
@@ -25,6 +26,9 @@ class GlobalOPLoRAConfig:
     lookahead_lr = 0.1
     lookahead_iters = 5
     lookahead_exact = False
+    lookahead_corrected_proj = False
+    lookahead_alternating = False
+    lookahead_step = partial(sgd_step)  # fn(param, grad, lr) -> next_param
 
 
 def configure_oplora(peft_config, **oplora_args):
@@ -33,8 +37,22 @@ def configure_oplora(peft_config, **oplora_args):
     GlobalOPLoRAConfig.lookahead_lr = oplora_args.get("lookahead_lr", GlobalOPLoRAConfig.lookahead_lr)
     GlobalOPLoRAConfig.lookahead_iters = oplora_args.get("lookahead_iters", GlobalOPLoRAConfig.lookahead_iters)
     GlobalOPLoRAConfig.lookahead_exact = oplora_args.get("lookahead_exact", GlobalOPLoRAConfig.lookahead_exact)
+    GlobalOPLoRAConfig.lookahead_corrected_proj = oplora_args.get("lookahead_corrected_proj", GlobalOPLoRAConfig.lookahead_corrected_proj)
+    GlobalOPLoRAConfig.lookahead_alternating = oplora_args.get("lookahead_alternating", GlobalOPLoRAConfig.lookahead_alternating)
+    GlobalOPLoRAConfig.lookahead_step = oplora_args.get("lookahead_step", GlobalOPLoRAConfig.lookahead_step)
     peft_config._register_custom_module({nn.Linear: OPLoRALinear})
 
+
+def configure_oplora_lookahead_step(optim_step, **optim_step_args):
+    GlobalOPLoRAConfig.lookahead_step = partial(optim_step, **optim_step_args)
+
+
+def safe_inv(M, eps=1e-10):
+    I = torch.eye(M.shape[0]).to(M)
+    try:
+        return torch.linalg.inv(M.add(I.mul(eps)))
+    except torch._C._LinAlgError:
+        return I.mul(1. / eps)
 
 class OPLoRAFunction(torch.autograd.Function):
     """
@@ -45,7 +63,9 @@ class OPLoRAFunction(torch.autograd.Function):
     where lookahead_iters=0 just uses the normal preconditioner without lookaheads.
     """
     @staticmethod
-    def forward(inputs, weight_in, weight_out, bias, eps_in, eps_out, lookahead_lr, lookahead_iters, lookahead_exact):
+    def forward(inputs, weight_in, weight_out, bias,
+                eps_in, eps_out, lookahead_lr, lookahead_iters,
+                lookahead_exact, lookahead_corrected_proj, lookahead_alternating, lookahead_step):
         input_shape = inputs.shape
         inputs = inputs.view(-1, input_shape[-1])
         output = (inputs @ weight_in.T) @ weight_out.T
@@ -57,17 +77,19 @@ class OPLoRAFunction(torch.autograd.Function):
     @staticmethod
     def setup_context(ctx, args, output):
         inputs, weight_in, weight_out, bias, \
-            eps_in, eps_out, lookahead_lr, lookahead_iters, lookahead_exact = args
+            eps_in, eps_out, lookahead_lr, lookahead_iters, \
+            lookahead_exact, lookahead_corrected_proj, lookahead_alternating, lookahead_step = args
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(inputs, weight_in, weight_out, bias)
         ctx.eps_in, ctx.eps_out = eps_in, eps_out
-        ctx.lookahead_lr, ctx.lookahead_iters, ctx.lookahead_exact = lookahead_lr, lookahead_iters, lookahead_exact
+        ctx.lookahead_lr, ctx.lookahead_iters, ctx.lookahead_exact, ctx.lookahead_corrected_proj, ctx.lookahead_alternating, ctx.lookahead_step =\
+            lookahead_lr, lookahead_iters, lookahead_exact, lookahead_corrected_proj, lookahead_alternating, lookahead_step
 
     @torch.autograd.function.once_differentiable
     @staticmethod
     def backward(ctx, grad_output):
         if grad_output is None:
-            return 9 * (None,)  # TODO: get num of args of forward programmatically
+            return 12 * (None,)  # TODO: get num of args of forward programmatically
 
         inputs, weight_in, weight_out, bias = ctx.saved_tensors
         grad_input = grad_weight_in = grad_weight_out = grad_bias = None
@@ -105,31 +127,54 @@ class OPLoRAFunction(torch.autograd.Function):
 
         # iterative refinement of preconditioners
         if ctx.needs_input_grad[1] and ctx.needs_input_grad[2]:
-            eps_eye_in = torch.eye(weight_in.shape[0]).mul(ctx.eps_in).to(weight_in)
-            eps_eye_out = torch.eye(weight_in.shape[0]).mul(ctx.eps_out).to(weight_in)
+            weight_in_0 = weight_in.clone()
+            weight_out_0 = weight_out.clone()
             weight_in_t = weight_in
             weight_out_t = weight_out
             for _ in range(ctx.lookahead_iters + 1):
-                # Estimate preconditioned grads of LoRA layers
-                precond_in = torch.linalg.inv(weight_out_t.T @ weight_out_t + eps_eye_in) @ weight_out_t.T
-                precond_out = weight_in_t.T @ torch.linalg.inv(weight_in_t @ weight_in_t.T + eps_eye_out)
-                grad_weight_in = (precond_in @ grad_output.T) @ inputs
-                grad_weight_out = grad_output.T @ (inputs @ precond_out)
-                if CORRECT_GRAD:
-                    grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
-                    grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t  # TODO: with _t?
-                    grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
-                # Improve grad estimate using optimizer's state
-                # lookahead_step()
-                # Lookahead next iterate based on current grad to refine the preconditioners
-                if ctx.lookahead_exact:
-                    weight_in_t = ((precond_in @ weight_out) @ weight_in).sub(grad_weight_in, alpha=ctx.lookahead_lr)
-                    weight_out_t = (weight_out @ (weight_in @ precond_out)).sub(grad_weight_out, alpha=ctx.lookahead_lr)
-                    grad_weight_in = weight_in.sub(weight_in_t).div(ctx.lookahead_lr)
-                    grad_weight_out = weight_out.sub(weight_out_t).div(ctx.lookahead_lr)
+                if ctx.lookahead_alternating:
+                    # ---------- Weight in ---------- #
+                    precond_in = safe_inv(weight_out_t.T @ weight_out_t, eps=ctx.eps_in) @ weight_out_t.T
+                    grad_weight_in = (precond_in @ grad_output.T) @ inputs
+                    if ctx.lookahead_corrected_proj:
+                        precond_out = weight_in_t.T @ safe_inv(weight_in_t @ weight_in_t.T, eps=ctx.eps_out)
+                        grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
+                        grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
+                    if ctx.lookahead_exact:
+                        # grad_weight_in += weight_in.sub((precond_in @ weight_out) @ weight_in).div(ctx.lookahead_lr)
+                        weight_in.copy_((precond_in @ weight_out_0) @ weight_in_0)
+                    weight_in_t = ctx.lookahead_step(weight_in, grad_weight_in, lr=ctx.lookahead_lr)
+                    # ---------- Weight out ---------- #
+                    precond_out = weight_in_t.T @ safe_inv(weight_in_t @ weight_in_t.T, eps=ctx.eps_out)
+                    grad_weight_out = grad_output.T @ (inputs @ precond_out)
+                    if ctx.lookahead_corrected_proj:
+                        grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
+                        grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
+                    if ctx.lookahead_exact:
+                        # grad_weight_out += weight_out.sub(weight_out @ (weight_in @ precond_out)).div(ctx.lookahead_lr)
+                        weight_out.copy_(weight_out_0 @ (weight_in_0 @ precond_out))
+                    weight_out_t = ctx.lookahead_step(weight_out, grad_weight_out, lr=ctx.lookahead_lr)
                 else:
-                    weight_in_t = weight_in.sub(grad_weight_in, alpha=ctx.lookahead_lr)
-                    weight_out_t = weight_out.sub(grad_weight_out, alpha=ctx.lookahead_lr)
+                    # Estimate preconditioned grads of LoRA layers
+                    precond_in = safe_inv(weight_out_t.T @ weight_out_t, eps=ctx.eps_in) @ weight_out_t.T
+                    precond_out = weight_in_t.T @ safe_inv(weight_in_t @ weight_in_t.T, eps=ctx.eps_out)
+                    grad_weight_in = (precond_in @ grad_output.T) @ inputs
+                    grad_weight_out = grad_output.T @ (inputs @ precond_out)
+                    if ctx.lookahead_corrected_proj:
+                        grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
+                        grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
+                        grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
+                    # Lookahead next iterate based on current grad to refine the preconditioners
+                    if ctx.lookahead_exact:
+                        # grad_weight_in += weight_in.sub((precond_in @ weight_out) @ weight_in).div(ctx.lookahead_lr)
+                        # grad_weight_out += weight_out.sub(weight_out @ (weight_in @ precond_out)).div(ctx.lookahead_lr)
+                          # XXX
+                        proj_in = safe_inv(weight_out_t.T @ weight_out_t, eps=1e-5) @ (weight_out_t.T @ weight_out_0)
+                        proj_out = (weight_in_0 @ weight_in_t.T) @ safe_inv(weight_in_t @ weight_in_t.T, eps=1e-5)
+                        weight_in.copy_(proj_in @ weight_in_0)
+                        weight_out.copy_(weight_out_0 @ proj_out)
+                    weight_in_t = ctx.lookahead_step(weight_in, grad_weight_in, lr=ctx.lookahead_lr)
+                    weight_out_t = ctx.lookahead_step(weight_out, grad_weight_out, lr=ctx.lookahead_lr)
 
         # Return to original dtypes
         weight_in = weight_in.to(weight_in_dtype)
@@ -137,7 +182,7 @@ class OPLoRAFunction(torch.autograd.Function):
         inputs = inputs.to(inputs_dtype)
         grad_output = grad_output.to(grad_output_dtype)
 
-        return grad_input, grad_weight_in, grad_weight_out, grad_bias, None, None, None, None, None
+        return grad_input, grad_weight_in, grad_weight_out, grad_bias, None, None, None, None, None, None, None, None
 
 
 # Define the above as a python function with defaults
@@ -146,11 +191,14 @@ def linear_oplora(
         weight_in,
         weight_out,
         bias=None,
-        eps_in=1e-5,
-        eps_out=1e-5,
-        lookahead_lr=1.0,
-        lookahead_iters=5,
-        lookahead_exact=False
+        eps_in=GlobalOPLoRAConfig.eps_in,
+        eps_out=GlobalOPLoRAConfig.eps_out,
+        lookahead_lr=GlobalOPLoRAConfig.lookahead_lr,
+        lookahead_iters=GlobalOPLoRAConfig.lookahead_iters,
+        lookahead_exact=GlobalOPLoRAConfig.lookahead_exact,
+        lookahead_corrected_proj=GlobalOPLoRAConfig.lookahead_corrected_proj,
+        lookahead_alternating=GlobalOPLoRAConfig.lookahead_alternating,
+        lookahead_step=GlobalOPLoRAConfig.lookahead_step,
         ):
     return OPLoRAFunction.apply(
         input,
@@ -161,7 +209,10 @@ def linear_oplora(
         eps_out,
         lookahead_lr,
         lookahead_iters,
-        lookahead_exact
+        lookahead_exact,
+        lookahead_corrected_proj,
+        lookahead_alternating,
+        lookahead_step
     )
 
 
@@ -176,6 +227,9 @@ class OPLoRALinear(Linear, nn.Module):
         self.lookahead_lr = kwargs.get('lookahead_lr', GlobalOPLoRAConfig.lookahead_lr)
         self.lookahead_iters = kwargs.get('lookahead_iters', GlobalOPLoRAConfig.lookahead_iters)
         self.lookahead_exact = kwargs.get('lookahead_exact', GlobalOPLoRAConfig.lookahead_exact)
+        self.lookahead_corrected_proj = kwargs.get('lookahead_corrected_proj', GlobalOPLoRAConfig.lookahead_corrected_proj)
+        self.lookaehad_alternating = kwargs.get('lookaehad_alternating', GlobalOPLoRAConfig.lookaehad_alternating)
+        # self.lookahead_step = kwargs.get('lookahead_step', GlobalOPLoRAConfig.lookahead_step)
 
     def forward(self, x, *args, **kwargs):
         self._check_forward_args(x, *args, **kwargs)
@@ -213,7 +267,10 @@ class OPLoRALinear(Linear, nn.Module):
                         eps_out=self.eps_out,
                         lookahead_lr=self.lookahead_lr,
                         lookahead_iters=self.lookahead_iters,
-                        lookahead_exact=self.lookahead_exact
+                        lookahead_exact=self.lookahead_exact,
+                        lookahead_corrected_proj=self.lookahead_corrected_proj,
+                        lookaehad_alternating=self.lookaehad_alternating,
+                        lookahead_step=GlobalOPLoRAConfig.lookahead_step  # XXX
                     )
                     # ------------------------------------ #
                 else:
