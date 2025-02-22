@@ -10,6 +10,9 @@ class OPLoRALinear(Linear, nn.Module):
     """
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # This is an important trick.
+        # We use the global config by default instead of passing it to each instantation.
+        # It can be overridden from the instantiation, but that requires tweaking the model's code a lot.
         global GlobalOPLoRAConfig
         self.oplora_config = kwargs.get('oplora_config', GlobalOPLoRAConfig)
 
