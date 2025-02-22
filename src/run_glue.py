@@ -103,14 +103,14 @@ class OPLoRATrainingArguments(TrainingArguments):
     oplora_lookahead_iters: int = field(
         default=1, metadata={"help": "OPLoRA's lookahead_iters"}
     )
-    oplora_lookahead_exact: bool = field(
-        default=False, metadata={"help": "OPLoRA's lookahead_exact"}
+    oplora_full_proj: bool = field(
+        default=False, metadata={"help": "OPLoRA's full_proj"}
     )
-    oplora_lookahead_corrected_proj: bool = field(
-        default=False, metadata={"help": "OPLoRA's lookahead_corrected_proj"}
+    oplora_corrected_proj: bool = field(
+        default=False, metadata={"help": "OPLoRA's corrected_proj"}
     )
-    oplora_lookahead_alternating: bool = field(
-        default=False, metadata={"help": "OPLoRA's oplora_lookahead_alternating"}
+    oplora_alternating: bool = field(
+        default=False, metadata={"help": "OPLoRA's oplora_alternating"}
     )
     momentum: float = field(
         default=0.9, metadata={"help": "SGD's momentum"}
@@ -467,19 +467,25 @@ def main():
             )
         # --- OPLoRA --- #
         if training_args.use_oplora:
-            from oplora.oplora_fn import configure_oplora
-            oplora_args = {
-                "eps_in": training_args.oplora_eps_in,
-                "eps_out": training_args.oplora_eps_out,
-                "lookahead_lr": training_args.oplora_lookahead_lr,
-                "lookahead_iters": training_args.oplora_lookahead_iters,
-                "lookahead_exact": training_args.oplora_lookahead_exact,
-                "lookahead_corrected_proj": training_args.oplora_lookahead_corrected_proj,
-                "lookahead_alternating": training_args.oplora_lookahead_alternating,
-            }
+            # Configure OpLoRA
+            from oplora import OPLoRAConfig, configure_oplora
             logger.info("-----> Using OPLoRA")
-            logger.info(oplora_args)
-            configure_oplora(peft_config, **oplora_args)
+            oplora_config = OPLoRAConfig(
+                eps_in=training_args.oplora_eps_in,
+                eps_out=training_args.oplora_eps_out,
+                lookahead_lr=training_args.oplora_lookahead_lr,
+                lookahead_iters=training_args.oplora_lookahead_iters,
+                full_proj=training_args.oplora_full_proj,
+                corrected_proj=training_args.oplora_corrected_proj,
+                alternating=training_args.oplora_alternating,
+            )
+            configure_oplora(oplora_config)
+            logger.info(oplora_config)
+            # Register OPLoRA modules in the PEFT model manually
+            # This code is bound to change in a future version of huggingface
+            import torch.nn as nn
+            from oplora.linear import OPLoRALinear
+            peft_config._register_custom_module({nn.Linear: OPLoRALinear})
         # --- OPLoRA --- #
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
@@ -628,8 +634,8 @@ def main():
     # Initialize our Trainer
     trainer_cls = Trainer
     if training_args.use_oplora:
-        from oplora.oplora_fn import configure_oplora_lookahead_step
-        from oplora.optim_steps import sgd_momentum_step, adamw_step
+        from oplora import configure_oplora_step_fn
+        from oplora.utils import sgd_momentum_step, adamw_step
 
         class OPLoRATrainer(Trainer):
             def create_optimizer(self):
@@ -654,7 +660,7 @@ def main():
                 optim_step_args["state_getter"] = state_getter
 
                 # Set lookahead step globally
-                configure_oplora_lookahead_step(optim_step, **optim_step_args)
+                configure_oplora_step_fn(optim_step, **optim_step_args)
 
         trainer_cls = OPLoRATrainer
 

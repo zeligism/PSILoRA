@@ -23,7 +23,7 @@ class GlobalOPLoRAConfig:
     eps_out = 1e-5
     lookahead_lr = 0.1
     lookahead_iters = 5
-    lookahead_exact = False
+    full_proj = False
 
 
 class OPLoRAOptimizer(torch.optim.Optimizer):
@@ -32,7 +32,7 @@ class OPLoRAOptimizer(torch.optim.Optimizer):
         defaults.setdefault('eps_out', GlobalOPLoRAConfig.eps_out)
         defaults.setdefault('lookahead_lr', GlobalOPLoRAConfig.lookahead_lr)
         defaults.setdefault('lookahead_iters', GlobalOPLoRAConfig.lookahead_iters)
-        defaults.setdefault('lookahead_exact', GlobalOPLoRAConfig.lookahead_exact)
+        defaults.setdefault('full_proj', GlobalOPLoRAConfig.full_proj)
         super().__init__(params, defaults)
 
     def step(self, closure = None) -> None:
@@ -49,7 +49,7 @@ class OPLoRAFunction(torch.autograd.Function):
     where lookahead_iters=0 just uses the normal preconditioner without lookaheads.
     """
     @staticmethod
-    def forward(inputs, weight_in, weight_out, bias, eps_in, eps_out, lookahead_lr, lookahead_iters, lookahead_exact):
+    def forward(inputs, weight_in, weight_out, bias, eps_in, eps_out, lookahead_lr, lookahead_iters, full_proj):
         input_shape = inputs.shape
         inputs = inputs.view(-1, input_shape[-1])
         output = (inputs @ weight_in.T) @ weight_out.T
@@ -61,11 +61,11 @@ class OPLoRAFunction(torch.autograd.Function):
     @staticmethod
     def setup_context(ctx, args, output):
         inputs, weight_in, weight_out, bias, \
-            eps_in, eps_out, lookahead_lr, lookahead_iters, lookahead_exact = args
+            eps_in, eps_out, lookahead_lr, lookahead_iters, full_proj = args
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(inputs, weight_in, weight_out, bias)
         ctx.eps_in, ctx.eps_out = eps_in, eps_out
-        ctx.lookahead_lr, ctx.lookahead_iters, ctx.lookahead_exact = lookahead_lr, lookahead_iters, lookahead_exact
+        ctx.lookahead_lr, ctx.lookahead_iters, ctx.full_proj = lookahead_lr, lookahead_iters, full_proj
 
     @torch.autograd.function.once_differentiable
     @staticmethod
@@ -121,7 +121,7 @@ class OPLoRAFunction(torch.autograd.Function):
                 precond_out = weight_in_t.T @ torch.linalg.inv(weight_in_t @ weight_in_t.T + eps_eye_out)
                 grad_weight_in = (precond_in @ grad_output.T) @ inputs
                 grad_weight_out = grad_output.T @ (inputs @ precond_out)
-                if ctx.lookahead_exact:
+                if ctx.full_proj:
                     weight_in_t = ((precond_in @ weight_out) @ weight_in).sub(grad_weight_in, alpha=ctx.lookahead_lr)
                     weight_out_t = (weight_out @ (weight_in @ precond_out)).sub(grad_weight_out, alpha=ctx.lookahead_lr)
                 else:

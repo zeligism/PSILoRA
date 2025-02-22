@@ -45,7 +45,7 @@ python src/run_glue.py \
   --oplora_eps_out $eps_out \
   --oplora_lookahead_lr $oplora_lookahead_lr \
   --oplora_lookahead_iters $oplora_lookahead_iters \
-  --oplora_lookahead_exact \
+  --oplora_full_proj \
   --max_grad_norm $max_grad_norm \
   --output_dir $output_dir \
   --logging_dir "${output_dir}/logs/" \

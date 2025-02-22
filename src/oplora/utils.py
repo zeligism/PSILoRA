@@ -1,5 +1,5 @@
+import torch
 from math import sqrt
-from collections import defaultdict
 
 
 def sgd_step(param, grad, lr, weight_decay=0.0):
@@ -37,3 +37,11 @@ def adamw_step(param, grad, lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0, 
     if weight_decay > 0:
         param = param.sub(param, alpha=lr * weight_decay)
     return param
+
+
+def safe_inv(M, eps=1e-10):
+    I = torch.eye(M.shape[0]).to(M)
+    try:
+        return torch.linalg.inv(M.add(I.mul(eps)))
+    except torch._C._LinAlgError:
+        return I.mul(1. / eps)
