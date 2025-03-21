@@ -1,9 +1,15 @@
 # 
 # OPLoRA: Optimally-preconditioned LoRA (or OverPowered LoRA, if you want).
-# Use it as:
-#   >>> GlobalOPLoRAConfig.lookahead_lr = my_lr
+# 
+# First configure:
+#   >>> from oplora import OPLoRAConfig, configure_oplora
+#   >>> oplora_config = OPLoRAConfig(...)
+#   >>> configure_oplora(oplora_config)
+# 
+# Then replace your modules:
 #   >>> peft_config = ...
-#   >>> peft_config._register_custom_module({nn.Linear: OptimalLoRALinear})
+#   >>> from oplora.linear import OPLoRALinear
+#   >>> peft_config._register_custom_module({nn.Linear: OPLoRALinear})
 #
 import torch
 from dataclasses import dataclass, replace
@@ -11,7 +17,7 @@ from typing import Callable
 from functools import partial
 from oplora.utils import sgd_step
 
-StepFnType = Callable[..., torch.Tensor]
+OPLORA_DTYPE = torch.float32
 
 
 @dataclass
@@ -20,7 +26,7 @@ class OPLoRAConfig:
     eps_out: float = 1e-5
     lookahead_lr: float = 0.0
     lookahead_iters: int = 0
-    step_fn: StepFnType = partial(sgd_step)  # fn(param, grad, lr) -> next_param
+    step_fn: Callable[..., torch.Tensor] = partial(sgd_step)  # fn(param, grad, lr) -> next_param
     full_proj: bool = False
     corrected_proj: bool = False  # XXX: semi-experimental
     alternating: bool = False

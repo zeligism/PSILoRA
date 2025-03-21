@@ -655,7 +655,22 @@ def main():
                     optimizer = self.optimizer
                     if hasattr(optimizer, "optimizer"):
                         optimizer = optimizer.optimizer
-                    return optimizer.state[param] if hasattr (optimizer, "state") else {}
+                    pstate = optimizer.state[param] if hasattr (optimizer, "state") else {}
+
+                    # # look for last gradnorm, crude hack
+                    # max_grad_norm = self.args.max_grad_norm
+                    # last_grad_norm = max_grad_norm
+                    # trunc_log_history = self.state.log_history[:-10]
+                    # for log in trunc_log_history[::-1]:
+                    #     if "grad_norm" in log:
+                    #         last_grad_norm = log["grad_norm"]
+                    #         break
+                    # pstate["scale_due_to_clipping"] = min(1.0, max_grad_norm / last_grad_norm)
+
+                    # Just clip the grad locally, seems to work just fine
+                    pstate["max_grad_norm"] = self.args.max_grad_norm
+
+                    return pstate
 
                 optim_step_args["state_getter"] = state_getter
 

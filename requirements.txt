@@ -9,3 +9,6 @@ ipykernel
 jupyter
 scipy
 scikit-learn
+matplotlib
+seaborn
+# omegaconf

@@ -44,12 +44,7 @@ class OPLoRALinear(Linear, nn.Module):
                     # --- Here, we use our OPLoRA function --- #
                     # result = result + lora_B(lora_A(dropout(x))) * scaling
                     result = result + oplora_linear(
-                        x,
-                        lora_A.weight,
-                        lora_B.weight,
-                        bias=None,
-                        oplora_config=self.oplora_config
-                    )
+                        x, lora_A.weight, lora_B.weight, bias=None, oplora_config=self.oplora_config)
                     # ------------------------------------ #
                 else:
                     if isinstance(dropout, nn.Identity) or not self.training:
