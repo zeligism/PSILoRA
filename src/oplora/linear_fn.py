@@ -2,7 +2,14 @@ import torch
 from oplora import OPLoRAConfig, OPLORA_DTYPE
 from oplora.utils import safe_inv
 
-MOMENTUM_PROJ = False  # does not seem to be necessary in practice
+MOMENTUM_PROJ = True  # does not seem to be necessary in practice
+
+# The following is a reference implementation for inverse-free weight decay
+# if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
+#     decay_in = (weight_out_t.T @ weight_out_t.sub(weight_out)) @ weight_in
+#     decay_out = weight_out @ (weight_in_t.sub(weight_in) @ weight_in_t.T)
+#     weight_in_wd = weight_in.sub(decay_in, alpha=1. / oplora_cfg.eps_in)
+#     weight_out_wd = weight_out.sub(decay_out, alpha=1. / oplora_cfg.eps_out)
 
 
 class OPLoRALinearFunction(torch.autograd.Function):
@@ -78,22 +85,23 @@ class OPLoRALinearFunction(torch.autograd.Function):
             weight_out_t = weight_out
             weight_out_wd = weight_out
             eye = torch.eye(weight_in.shape[0]).to(weight_in)
-            oplora_cfg = ctx.oplora_config
+            oplora_cfg: OPLoRAConfig = ctx.oplora_config
             # Let W = UV^T
-            # lr_W := lookahead_lr is equivalent to full matrix lr training
-            # eps_in/eps_V is equivalent to lr_W / lr_V, where lr_V is the lr of V steps (and similarly for U).
-            # Setting eps_V = lr_W is the most aggressive since lr_V are implicitly equal to 1.
-            # When eps_V is very large, then it can be understood that lr_W^-1 = weight_decay,
-            # so that eps_V = weight_decay * lr_V for a first-order approximation (exact expression in paper).
+            # lr_W is the full matrix lr.
+            # eps_in, or eps_V, is equivalent to lr_W / lr_V, where lr_V is the lr of V (and similarly for U).
+            # Setting eps_V^-1 = lr_V is the most aggressive since lr_W is implicitly equal to 1.
+            # When eps_V is very large (lr_V is small), then it can be understood that lr_W^-1 = weight_decay,
+            # so eps_V^-1 = weight_decay * lr_V for a first-order approximation (exact expression in paper).
 
             # TODO: fix step_fn name and signature? (it returns an improved version of the gradient based on the optimizer)
-            # TODO: set oplora_cfg.lookahead_lr = actual lr
-            # TODO: try decreasing eps with lr, so that eps = wd * lr
 
-            for _ in range(oplora_cfg.lookahead_iters + 1):
+            for i in range(oplora_cfg.lookahead_iters + 1):
                 if oplora_cfg.alternating:
+                    lr = oplora_cfg.state_getter(weight_in)["effective_lr"]  # XXX
+                    lr_wd_in = oplora_cfg.eps_in * lr
+                    lr_wd_out = oplora_cfg.eps_in * lr
                     # ---------- Weight in ---------- #
-                    scale_out = safe_inv(weight_out_t.T @ weight_out_t + eye.mul(oplora_cfg.eps_out))
+                    scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr_wd_in))
                     precond_in = scale_out @ weight_out_t.T
                     precond_grad_output_T = precond_in @ grad_output.T
                     grad_weight_in = precond_grad_output_T @ inputs
@@ -102,12 +110,12 @@ class OPLoRALinearFunction(torch.autograd.Function):
                         grad_weight_in_out = precond_grad_output_T @ precond_input
                         grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
                     if oplora_cfg.full_proj:
-                        crosscov_out = weight_out_t.T @ weight_out + eye.mul(oplora_cfg.eps_in)
+                        crosscov_out = (weight_out_t.T @ weight_out) + eye.mul(lr_wd_in)
                         weight_in_wd = (scale_out @ crosscov_out) @ weight_in
                     step_weight_in = oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out))
-                    weight_in_t = weight_in_wd.sub(step_weight_in, alpha=oplora_cfg.lookahead_lr)
+                    weight_in_t = weight_in_wd.sub(step_weight_in, alpha=lr)
                     # ---------- Weight out ---------- #
-                    scale_in = safe_inv(weight_in_t @ weight_in_t.T + eye.mul(oplora_cfg.eps_out))
+                    scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr_wd_out))
                     precond_out = weight_in_t.T @ scale_in
                     precond_input = inputs @ precond_out
                     grad_weight_out = grad_output.T @ precond_input
@@ -115,10 +123,10 @@ class OPLoRALinearFunction(torch.autograd.Function):
                         grad_weight_in_out = precond_grad_output_T @ precond_input
                         grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
                     if oplora_cfg.full_proj:
-                        crosscov_in = weight_in @ weight_in_t.T + eye.mul(oplora_cfg.eps_out)
+                        crosscov_in = (weight_in @ weight_in_t.T) + eye.mul(lr_wd_out)
                         weight_out_wd = weight_out @ (crosscov_in @ scale_in)
                     step_weight_out = oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in))
-                    weight_out_t = weight_out_wd.sub(step_weight_out, alpha=oplora_cfg.lookahead_lr)
+                    weight_out_t = weight_out_wd.sub(step_weight_out, alpha=lr)
                 else:
                     # Estimate preconditioned grads of LoRA layers
                     scale_in = safe_inv(weight_in_t @ weight_in_t.T + eye.mul(oplora_cfg.eps_out))
@@ -152,13 +160,6 @@ class OPLoRALinearFunction(torch.autograd.Function):
             # XXX: it's a really bad idea to edit weights in place inside a backward function, but this is a temporary hack
             weight_in.copy_(weight_in_wd)
             weight_out.copy_(weight_out_wd)
-
-        # The following is a reference implementation for inverse-free weight decay
-        # if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
-        #     decay_in = (weight_out_t.T @ weight_out_t.sub(weight_out)) @ weight_in
-        #     decay_out = weight_out @ (weight_in_t.sub(weight_in) @ weight_in_t.T)
-        #     weight_in_wd = weight_in.sub(decay_in, alpha=1. / oplora_cfg.eps_in)
-        #     weight_out_wd = weight_out.sub(decay_out, alpha=1. / oplora_cfg.eps_out)
 
         # Return to original dtypes
         weight_in = weight_in.to(weight_in_dtype)

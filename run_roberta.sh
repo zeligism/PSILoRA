@@ -2,7 +2,7 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=2
+export CUDA_VISIBLE_DEVICES=3
 
 # Experiment configuration
 model=roberta
@@ -21,13 +21,13 @@ max_grad_norm=1.0
 weight_decay=0.0
 
 # LoRA
-lora_rank=8
-lora_alpha=8
+lora_rank=1
+lora_alpha=1
 oplora_lookahead_lr=$lr
 oplora_lookahead_iters=16
-oplora_eps_in=1e-1  # lower values can be important for more stable training
-oplora_eps_out=1e-1  # does not affect training as much
-oplora_full_proj=false
+oplora_eps_in=1e-2
+oplora_eps_out=1e-2
+oplora_full_proj=true
 oplora_corrected_proj=false
 oplora_alternating=true
 

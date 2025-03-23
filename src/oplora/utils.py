@@ -1,6 +1,8 @@
 import torch
 from math import sqrt
 
+print_once = set()
+
 
 def sgd_step(param, grad, lr, weight_decay=0.0):
     param = param.sub(grad, alpha=lr)
@@ -35,35 +37,36 @@ def sgd_momentum_step(param, grad, precond_stuff, save_proj_momentum=False, mome
     pstate = state_getter(param)
     if "momentum_buffer" not in pstate or pstate["momentum_buffer"] is None or momentum == 0.0:
         return grad
-
     buf = pstate["momentum_buffer"]
 
-    # Apply projection to momentum
+    # GRADIENT CLIPPING FOR LLMS IS VERY IMPORTANT!
+    if "scale_due_to_clipping" in pstate:
+        grad = grad.mul(pstate["scale_due_to_clipping"])
+    else:
+        max_grad_norm = pstate.get("max_grad_norm", 1.0)
+        # grad = grad.mul(min(max_grad_norm, max_grad_norm / grad.norm()))
+        grad_norm = grad.norm()
+        if grad_norm > max_grad_norm:
+            grad = grad.mul(max_grad_norm / grad_norm)
+
+    # Project momentum on the subspace of the opposite layer
     which, precond, param_opp = precond_stuff
     if "prev_opp" in pstate:
         prev_opp = pstate["prev_opp"]
         if which == "in":
-            buf = precond @ prev_opp @ buf  # i.e., precond_in @ prev_out @ buf_in
+            buf = (precond @ prev_opp) @ buf  # i.e., precond_in @ prev_out @ buf_in
         elif which == "out":
-            buf = buf @ prev_opp @ precond  # i.e., buf_out @ prev_in @ precond_out
+            buf = buf @ (prev_opp @ precond)  # i.e., buf_out @ prev_in @ precond_out
         else:
             raise NotImplementedError(which)
 
+    # SAVE MOMENTUM TO BUFFER (DO THIS ONCE PER BACKWARD)
     if save_proj_momentum:
         pstate["momentum_buffer"].copy_(buf)
         pstate["prev"] = param_opp.clone()
 
+    # Apply momentum to CLIPPED grad
     buf = buf.mul(momentum).add(grad, alpha=1 - dampening)  # get step for this param
-
-    # VERY IMPORTANT!
-    if "scale_due_to_clipping" in pstate:
-        buf = buf.mul(pstate["scale_due_to_clipping"])
-    else:
-        max_grad_norm = pstate.get("max_grad_norm", 1.0)
-        # buf = buf.mul(min(max_grad_norm, max_grad_norm / buf.norm()))
-        grad_norm = buf.norm()
-        if grad_norm > max_grad_norm:
-            buf = buf.mul(max_grad_norm / grad_norm)
 
     return buf
 
@@ -88,5 +91,9 @@ def safe_inv(matrix):
     try:
         return torch.linalg.inv(matrix)
     except torch._C._LinAlgError:
+        warning_msg = "Error inverting matrix!!!"
+        if warning_msg not in print_once:
+            print(warning_msg)
+            print_once.add(warning_msg)
         # resort to identity when inverse fails
         return torch.eye(matrix.shape[0]).to(matrix)

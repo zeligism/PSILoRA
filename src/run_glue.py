@@ -622,6 +622,7 @@ def main():
     else:
         data_collator = None
 
+    # ==================================================================================================== #
     # Add option for SGD + momentum
     optimizer_cls_and_kwargs = None
     if training_args.optim.startswith("sgd"):
@@ -657,18 +658,24 @@ def main():
                         optimizer = optimizer.optimizer
                     pstate = optimizer.state[param] if hasattr (optimizer, "state") else {}
 
-                    # # look for last gradnorm, crude hack
-                    # max_grad_norm = self.args.max_grad_norm
-                    # last_grad_norm = max_grad_norm
-                    # trunc_log_history = self.state.log_history[:-10]
-                    # for log in trunc_log_history[::-1]:
-                    #     if "grad_norm" in log:
-                    #         last_grad_norm = log["grad_norm"]
-                    #         break
-                    # pstate["scale_due_to_clipping"] = min(1.0, max_grad_norm / last_grad_norm)
+                    pstate["effective_lr"] = self._get_learning_rate()
+                    pstate["step"] = self.state.global_step
 
-                    # Just clip the grad locally, seems to work just fine
-                    pstate["max_grad_norm"] = self.args.max_grad_norm
+                    # look for last gradnorm, crude hack
+                    max_grad_norm = self.args.max_grad_norm
+                    if max_grad_norm == 0:
+                        pstate["scale_due_to_clipping"] = 1.0
+                    else:
+                        last_grad_norm = max_grad_norm
+                        trunc_log_history = self.state.log_history[:-10]
+                        for log in trunc_log_history[::-1]:
+                            if "grad_norm" in log:
+                                last_grad_norm = log["grad_norm"]
+                                break
+                        pstate["scale_due_to_clipping"] = min(1.0, max_grad_norm / last_grad_norm)
+
+                    # # Can just clip grad locally, seems to work fine
+                    # pstate["max_grad_norm"] = self.args.max_grad_norm
 
                     return pstate
 
@@ -678,6 +685,8 @@ def main():
                 configure_oplora_step_fn(optim_step, **optim_step_args)
 
         trainer_cls = OPLoRATrainer
+    
+    # ==================================================================================================== #
 
     trainer = trainer_cls(
         model=model,

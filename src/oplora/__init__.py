@@ -30,6 +30,7 @@ class OPLoRAConfig:
     full_proj: bool = False
     corrected_proj: bool = False  # XXX: semi-experimental
     alternating: bool = False
+    state_getter: Callable[..., dict] = lambda p: {}
 
 
 GlobalOPLoRAConfig = OPLoRAConfig()
@@ -43,3 +44,4 @@ def configure_oplora(oplora_config):
 def configure_oplora_step_fn(optim_step, **optim_step_args):
     global GlobalOPLoRAConfig
     GlobalOPLoRAConfig.step_fn = partial(optim_step, **optim_step_args)
+    GlobalOPLoRAConfig.state_getter = optim_step_args["state_getter"]  # XXX
