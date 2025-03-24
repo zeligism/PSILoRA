@@ -88,6 +88,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_lora: bool = field(
         default=False, metadata={"help": "whether to finetune using LoRA"}
     )
+    use_svd: bool = field(
+        default=False, metadata={"help": "full finetuning with SVD projection every step"}
+    )
     use_oplora: bool = field(
         default=False, metadata={"help": "whether to finetune using OPLoRA"}
     )
@@ -444,8 +447,7 @@ def main():
         ignore_mismatched_sizes=model_args.ignore_mismatched_sizes,
     )
 
-    ############################################################
-    # ----------------------------------------------------------
+    # ==================================================================================================== #
     if training_args.use_lora or training_args.use_oplora:
         logger.info("-----> Using LoRA")
         target_modules = training_args.target_modules
@@ -489,8 +491,7 @@ def main():
         # --- OPLoRA --- #
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
-    # ----------------------------------------------------------
-    ############################################################
+    # ==================================================================================================== #
 
     # Preprocessing the raw_datasets
     if data_args.task_name is not None:

@@ -8,25 +8,25 @@ export CUDA_VISIBLE_DEVICES=3
 model=roberta
 task=mnli
 optim=sgd  # 'sgd' or 'adam'
-lora=oplora  # 'lora' or 'oplora'
+lora=oplora  # 'lora', 'oplora', or 'svd'
 
 # Optim
 num_train_epochs=3
-lr=1e-2  # 1e-2 for sgd and 5e-5 for adam
+lr=8e-3  # 1e-2 for sgd and 5e-5 for adam
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.99
 adam_epsilon=1e-8
-max_grad_norm=1.0
+max_grad_norm=80.0
 weight_decay=0.0
 
 # LoRA
 lora_rank=1
 lora_alpha=1
 oplora_lookahead_lr=$lr
-oplora_lookahead_iters=16
-oplora_eps_in=1e-2
-oplora_eps_out=1e-2
+oplora_lookahead_iters=2
+oplora_eps_in=1e-1
+oplora_eps_out=1e-1
 oplora_full_proj=true
 oplora_corrected_proj=false
 oplora_alternating=true
@@ -85,6 +85,10 @@ fi
 # Add LoRA args
 if [[ $lora == "lora" ]]; then
   lora_id="lora(rank=${lora_rank}_alpha=${lora_alpha})"
+
+elif [[ $lora == "svd" ]]; then
+  lora_id="svd"
+  cmd+=(--use_svd)
 
 elif [[ $lora == "oplora" ]]; then
   cmd+=(
