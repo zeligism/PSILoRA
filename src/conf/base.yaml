@@ -1,0 +1,69 @@
+# ----- Meta Config ----- #
+data_dir: ${oc.env:DATA_DIR,.}/data
+output_dir: ${oc.env:OUTPUT_DIR,.}/output
+
+task: ${model}_${dataset}
+experiment: test_${task}_${method}
+identifier: identifier
+
+continue_training: false
+save_model: true
+
+hydra:
+  run:
+    dir: ${output_dir}/${experiment}/${identifier}
+  sweep:
+    dir: ${output_dir}/${experiment}
+    subdir: ${hydra.job.override_dirname}
+  sweeper:
+    params: ???  # should be overriden from command line (e.g., hydra/sweeper=some_sweeper)
+
+
+# ----- Training Config ----- #
+method: full  # full, lora, svdlora, or oplora
+
+dataset: cifar10  # mnist or cifar10 or cifar100
+dataset_config:
+  # 'linear'
+  in_features: 200
+  out_features: 600
+  rank: ${rank}
+  input_type: eye  # eye or random
+
+model: lenet5  # linear, nn, or lenet5
+model_config:
+  hidden_size: 64
+  # 'linear'
+  in_features: ${dataset_config.in_features}
+  out_features: ${dataset_config.out_features}
+  rank: ${rank}
+
+seed: 0
+num_epochs: 15
+
+batch_size: 64
+test_batch_size: 512
+num_workers: 2
+
+optimizer: sgd
+lr: 0.01
+momentum: 0.9
+adam_beta1: 0.9
+adam_beta2: 0.999
+adam_epsilon: 1e-8
+lr_scheduler: null
+
+target_metric: ???  # optuna will tune the hyperparameters for this metric
+
+# ----- LoRA Config ----- #
+rank: 8
+oplora_config:
+  eps_in: 1e-2
+  eps_out: 1e-2
+  lookahead_lr: ${lr}
+  lookahead_iters: 0
+  # step_fn: ???  # fn(param, grad, lr) -> next_param
+  full_proj: true
+  corrected_proj: false
+  alternating: true
+  # state_getter: ???

@@ -94,6 +94,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_oplora: bool = field(
         default=False, metadata={"help": "whether to finetune using OPLoRA"}
     )
+    lora_nonzero_init_and_subtract: bool = field(
+        default=False, metadata={"help": "Randomly initialize LoRA then subtract merged LoRA from base layer"}
+    )
     oplora_eps_in: float = field(
         default=1e-4, metadata={"help": "OPLoRA's eps_in"}
     )
@@ -448,7 +451,8 @@ def main():
     )
 
     # ==================================================================================================== #
-    if training_args.use_lora or training_args.use_oplora:
+    uses_adapters = training_args.use_lora or training_args.use_oplora or training_args.use_svd
+    if uses_adapters:
         logger.info("-----> Using LoRA")
         target_modules = training_args.target_modules
         assert target_modules is not None
@@ -467,6 +471,7 @@ def main():
             model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
+
         # --- OPLoRA --- #
         if training_args.use_oplora:
             # Configure OpLoRA
@@ -488,9 +493,42 @@ def main():
             import torch.nn as nn
             from oplora.linear import OPLoRALinear
             peft_config._register_custom_module({nn.Linear: OPLoRALinear})
-        # --- OPLoRA --- #
+
+        # --- SVD --- #
+        elif training_args.use_svd:
+            import torch.nn as nn
+            from oplora.svd import SVDLoRALinear
+            peft_config._register_custom_module({nn.Linear: SVDLoRALinear})
+
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
+
+        # --- XXX: is this useful? --- #
+        if training_args.lora_nonzero_init_and_subtract:
+            import torch
+            import torch.nn as nn
+            from peft.tuners.lora import Linear
+            logger.info("-----> Reinitializing LoRAs randomly and subtracting from base")
+            for name, module in model.named_modules():
+                if not isinstance(module, Linear):
+                    continue
+                base_layer = module.get_base_layer()
+                # logger.info(f"-----> {name}")
+                for active_adapter in module.active_adapters:
+                    if active_adapter not in module.lora_A.keys():
+                        continue
+                    # Init weight randomly (ignore bias since it's zero at init)
+                    with torch.no_grad():
+                        # nn.init.uniform_(module.lora_A[active_adapter].weight)
+                        A = module.lora_A[active_adapter].weight
+                        B = module.lora_B[active_adapter].weight
+                        r = module.r[active_adapter]
+                        U, _, Vt = torch.linalg.svd(B @ A)
+                        A.copy_(Vt[:r, :])
+                        B.copy_(U[:, :r])
+                        delta_weight = module.get_delta_weight(active_adapter)
+                        base_layer.weight.sub_(delta_weight)
+
     # ==================================================================================================== #
 
     # Preprocessing the raw_datasets
@@ -635,9 +673,12 @@ def main():
 
     # Initialize our Trainer
     trainer_cls = Trainer
+    callbacks = []
+
+    # --- OPLoRA --- #
     if training_args.use_oplora:
         from oplora import configure_oplora_step_fn
-        from oplora.utils import sgd_momentum_step, adamw_step
+        from oplora.utils import sgd_momentum_step, adam_step
 
         class OPLoRATrainer(Trainer):
             def create_optimizer(self):
@@ -648,7 +689,7 @@ def main():
                     optim_step = sgd_momentum_step
                     optim_step_args["momentum"] = training_args.momentum
                 elif "adam" in training_args.optim:
-                    optim_step = adamw_step
+                    optim_step = adam_step
                     optim_step_args["betas"] = (training_args.adam_beta1, training_args.adam_beta2)
                     optim_step_args["eps"] = training_args.adam_epsilon
 
@@ -661,22 +702,22 @@ def main():
 
                     pstate["effective_lr"] = self._get_learning_rate()
                     pstate["step"] = self.state.global_step
+                    pstate["max_grad_norm"] = self.args.max_grad_norm
 
-                    # look for last gradnorm, crude hack
-                    max_grad_norm = self.args.max_grad_norm
-                    if max_grad_norm == 0:
-                        pstate["scale_due_to_clipping"] = 1.0
-                    else:
-                        last_grad_norm = max_grad_norm
-                        trunc_log_history = self.state.log_history[:-10]
-                        for log in trunc_log_history[::-1]:
-                            if "grad_norm" in log:
-                                last_grad_norm = log["grad_norm"]
-                                break
-                        pstate["scale_due_to_clipping"] = min(1.0, max_grad_norm / last_grad_norm)
-
-                    # # Can just clip grad locally, seems to work fine
-                    # pstate["max_grad_norm"] = self.args.max_grad_norm
+                    # # look for last gradnorm, crude hack
+                    # max_grad_norm = self.args.max_grad_norm
+                    # if max_grad_norm == 0:
+                    #     pstate["clipping_scale"] = 1.0
+                    # else:
+                    #     last_grad_norm = max_grad_norm
+                    #     for log in self.state.log_history[::-1]:
+                    #         if "grad_norm" in log:
+                    #             last_grad_norm = log["grad_norm"]
+                    #             break
+                    #     clipping_scale = min(1.0, max_grad_norm / last_grad_norm)
+                    #     if "clipping_scale" not in pstate:
+                    #         pstate["clipping_scale"] = 1.0
+                    #     pstate["clipping_scale"] = (pstate["clipping_scale"] + clipping_scale) / 2
 
                     return pstate
 
@@ -686,8 +727,11 @@ def main():
                 configure_oplora_step_fn(optim_step, **optim_step_args)
 
         trainer_cls = OPLoRATrainer
-    
-    # ==================================================================================================== #
+
+    # --- SVD --- #
+    elif training_args.use_svd:
+        from oplora.callbacks import SVDCallback
+        callbacks.append(SVDCallback)
 
     trainer = trainer_cls(
         model=model,
@@ -698,7 +742,9 @@ def main():
         processing_class=tokenizer,
         data_collator=data_collator,
         optimizer_cls_and_kwargs=optimizer_cls_and_kwargs,
+        callbacks=callbacks,
     )
+    # ==================================================================================================== #
 
     # Training
     if training_args.do_train:

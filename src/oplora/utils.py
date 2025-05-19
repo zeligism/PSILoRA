@@ -4,53 +4,14 @@ from math import sqrt
 print_once = set()
 
 
-def sgd_step(param, grad, lr, weight_decay=0.0):
-    param = param.sub(grad, alpha=lr)
-    if weight_decay > 0:
-        param = param.sub(param, alpha=lr * weight_decay)
-    return param
+def get_momentum(pstate, precond_stuff=None, save_proj_momentum=False, momentum_key="momentum_buffer"):
+    buf = pstate[momentum_key]
+    if precond_stuff is None:
+        return buf
 
-
-def _sgd_momentum_step(param, grad, lr, momentum=0.9, dampening=0.0, weight_decay=0.0, state_getter=lambda _: {}):
-    pstate = state_getter(param)
-    if "momentum_buffer" not in pstate or pstate["momentum_buffer"] is None or momentum == 0.0:
-        return sgd_step(param, grad, lr, weight_decay=weight_decay)
-
-    # momentum = 0.0  # XXX
-    # if "my_steps" not in pstate:
-    #     pstate["my_steps"] = 0
-    # pstate["my_steps"] += 1
-    # if pstate["my_steps"] < 1000:
-    #     return param
-    grad = grad.div(grad.norm().add(1e-6))
-
-    buf = pstate["momentum_buffer"]
-    buf = buf.mul(momentum).add(grad, alpha=1 - dampening)
-    param = param.sub(buf, alpha=lr)
-    if weight_decay > 0:
-        param = param.sub(param, alpha=lr * weight_decay)
-    return param
-
-
-# TODO: FIX
-def sgd_momentum_step(param, grad, precond_stuff, save_proj_momentum=False, momentum=0.9, dampening=0.0, weight_decay=0.0, state_getter=lambda _: {}):
-    pstate = state_getter(param)
-    if "momentum_buffer" not in pstate or pstate["momentum_buffer"] is None or momentum == 0.0:
-        return grad
-    buf = pstate["momentum_buffer"]
-
-    # GRADIENT CLIPPING FOR LLMS IS VERY IMPORTANT!
-    if "scale_due_to_clipping" in pstate:
-        grad = grad.mul(pstate["scale_due_to_clipping"])
-    else:
-        max_grad_norm = pstate.get("max_grad_norm", 1.0)
-        # grad = grad.mul(min(max_grad_norm, max_grad_norm / grad.norm()))
-        grad_norm = grad.norm()
-        if grad_norm > max_grad_norm:
-            grad = grad.mul(max_grad_norm / grad_norm)
+    which, precond, param_opp = precond_stuff
 
     # Project momentum on the subspace of the opposite layer
-    which, precond, param_opp = precond_stuff
     if "prev_opp" in pstate:
         prev_opp = pstate["prev_opp"]
         if which == "in":
@@ -59,11 +20,31 @@ def sgd_momentum_step(param, grad, precond_stuff, save_proj_momentum=False, mome
             buf = buf @ (prev_opp @ precond)  # i.e., buf_out @ prev_in @ precond_out
         else:
             raise NotImplementedError(which)
+    else:
+        pstate["prev_opp"] = param_opp.clone()
 
     # SAVE MOMENTUM TO BUFFER (DO THIS ONCE PER BACKWARD)
     if save_proj_momentum:
-        pstate["momentum_buffer"].copy_(buf)
-        pstate["prev"] = param_opp.clone()
+        pstate["prev_opp"].copy_(param_opp)
+        pstate[momentum_key].copy_(buf)
+
+    return buf
+
+
+def sgd_step(param, grad, lr, precond_stuff, **kwargs):
+    return grad
+
+
+def sgd_momentum_step(param, grad, precond_stuff, save_proj_momentum=False, momentum=0.9, dampening=0.0, state_getter=lambda _: {}):
+    pstate = state_getter(param)
+    if "momentum_buffer" not in pstate or pstate["momentum_buffer"] is None or momentum == 0.0:
+        return grad
+
+    # GRADIENT CLIPPING FOR LLMS IS VERY IMPORTANT
+    if "clipping_scale" in pstate:
+        grad = grad.mul(pstate["clipping_scale"])
+
+    buf = get_momentum(pstate, precond_stuff=precond_stuff, save_proj_momentum=save_proj_momentum)
 
     # Apply momentum to CLIPPED grad
     buf = buf.mul(momentum).add(grad, alpha=1 - dampening)  # get step for this param
@@ -71,20 +52,25 @@ def sgd_momentum_step(param, grad, precond_stuff, save_proj_momentum=False, mome
     return buf
 
 
-def adamw_step(param, grad, lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0, state_getter=lambda _: {}):
+def adam_step(param, grad, precond_stuff, save_proj_momentum=False, betas=(0.9, 0.999), eps=1e-8, state_getter=lambda _: {}):
     pstate = state_getter(param)
     if pstate is None or "exp_avg" not in pstate or pstate["exp_avg"] is None:
-        return sgd_step(param, grad, lr, weight_decay=weight_decay)
+        return grad
 
-    betas = (0.0, betas[1])  # XXX
-    exp_avg, exp_avg_sq, step = pstate["exp_avg"], pstate["exp_avg_sq"], pstate["step"]
+    # GRADIENT CLIPPING FOR LLMS IS VERY IMPORTANT
+    if "clipping_scale" in pstate:
+        grad = grad.mul(pstate["clipping_scale"])
+
+    exp_avg = get_momentum(pstate, precond_stuff=precond_stuff, save_proj_momentum=save_proj_momentum, momentum_key="exp_avg")
+    exp_avg_sq = pstate["exp_avg_sq"]
+    step = pstate["step"]
+
     exp_avg = exp_avg.mul(betas[0]).add(grad, alpha=1 - betas[0])
     exp_avg_sq = exp_avg_sq.mul(betas[1]).add(grad.square(), alpha=1 - betas[1])
-    lr_unbiased = lr * sqrt(1 - betas[1] ** step) / (1 - betas[0] ** step)
-    param = param.addcdiv(exp_avg, exp_avg_sq.sqrt().add(eps), value=-lr_unbiased)
-    if weight_decay > 0:
-        param = param.sub(param, alpha=lr * weight_decay)
-    return param
+    bias_corr = sqrt(1 - betas[1] ** step) / (1 - betas[0] ** step)
+    step = exp_avg.mul(bias_corr).div(exp_avg_sq.sqrt().add(eps))
+
+    return step
 
 
 def safe_inv(matrix):
@@ -92,8 +78,29 @@ def safe_inv(matrix):
         return torch.linalg.inv(matrix)
     except torch._C._LinAlgError:
         warning_msg = "Error inverting matrix!!!"
+        global print_once
         if warning_msg not in print_once:
             print(warning_msg)
             print_once.add(warning_msg)
         # resort to identity when inverse fails
         return torch.eye(matrix.shape[0]).to(matrix)
+
+
+def symmetric_matrix_pow(matrix, p, tol=1e-10):
+    eigs, vecs = torch.linalg.eigh(matrix)
+    # we assume that `vecs` is symmetric and eigs >= 0
+    eigs[eigs <= tol].zero_()
+    eigs[eigs > tol] = eigs[eigs > tol].pow(p)
+    return vecs @ torch.diag(eigs) @ vecs.T
+
+
+def symmetric_matrix_inv(matrix, tol=1e-10):
+    return symmetric_matrix_pow(matrix, -1., tol=tol)
+
+
+def symmetric_matrix_sqrt(matrix, tol=1e-10):
+    return symmetric_matrix_pow(matrix, 0.5, tol=tol)
+
+
+def symmetric_matrix_inv_sqrt(matrix, tol=1e-10):
+    return symmetric_matrix_pow(matrix, -0.5, tol=tol)

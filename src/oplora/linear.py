@@ -25,6 +25,7 @@ class OPLoRALinear(Linear, nn.Module):
                 self.unmerge()
             result = self.base_layer(x, *args, **kwargs)
         elif adapter_names is not None:
+            raise NotImplementedError("_mixed_batch_forward is not implemented for this layer")
             result = self._mixed_batch_forward(x, *args, adapter_names=adapter_names, **kwargs)
         elif self.merged:
             result = self.base_layer(x, *args, **kwargs)
@@ -40,27 +41,12 @@ class OPLoRALinear(Linear, nn.Module):
                 scaling = self.scaling[active_adapter]
                 x = x.to(lora_A.weight.dtype)
 
-                if not self.use_dora[active_adapter]:
-                    # --- Here, we use our OPLoRA function --- #
-                    # result = result + lora_B(lora_A(dropout(x))) * scaling
-                    result = result + oplora_linear(
-                        x, lora_A.weight, lora_B.weight, bias=None, oplora_config=self.oplora_config)
-                    # ------------------------------------ #
-                else:
-                    if isinstance(dropout, nn.Identity) or not self.training:
-                        base_result = result
-                    else:
-                        x = dropout(x)
-                        base_result = None
-
-                    result = result + self.lora_magnitude_vector[active_adapter](
-                        x,
-                        lora_A=lora_A,
-                        lora_B=lora_B,
-                        scaling=scaling,
-                        base_layer=self.get_base_layer(),
-                        base_result=base_result,
-                    )
+                assert not self.use_dora[active_adapter]
+                # --- Here, we use our OPLoRA function --- #
+                # result = result + lora_B(lora_A(dropout(x))) * scaling  <-- original
+                bias = lora_B.bias if self.lora_bias[active_adapter] else None
+                result = result + scaling * oplora_linear(
+                    dropout(x), lora_A.weight, lora_B.weight, bias=bias, oplora_config=self.oplora_config)
 
             result = result.to(torch_result_dtype)
 

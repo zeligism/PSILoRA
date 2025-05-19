@@ -15,7 +15,7 @@ import torch
 from dataclasses import dataclass, replace
 from typing import Callable
 from functools import partial
-from oplora.utils import sgd_step
+from .utils import sgd_step
 
 OPLORA_DTYPE = torch.float32
 
@@ -28,7 +28,7 @@ class OPLoRAConfig:
     lookahead_iters: int = 0
     step_fn: Callable[..., torch.Tensor] = partial(sgd_step)  # fn(param, grad, lr) -> next_param
     full_proj: bool = False
-    corrected_proj: bool = False  # XXX: semi-experimental
+    corrected_proj: bool = False
     alternating: bool = False
     state_getter: Callable[..., dict] = lambda p: {}
 
@@ -38,10 +38,10 @@ GlobalOPLoRAConfig = OPLoRAConfig()
 
 def configure_oplora(oplora_config):
     global GlobalOPLoRAConfig
-    GlobalOPLoRAConfig = replace(oplora_config)
+    GlobalOPLoRAConfig = replace(oplora_config)  # TODO: better to copy inplace because this changes ref!
 
 
 def configure_oplora_step_fn(optim_step, **optim_step_args):
     global GlobalOPLoRAConfig
     GlobalOPLoRAConfig.step_fn = partial(optim_step, **optim_step_args)
-    GlobalOPLoRAConfig.state_getter = optim_step_args["state_getter"]  # XXX: might not be necessary
+    GlobalOPLoRAConfig.state_getter = optim_step_args["state_getter"]
