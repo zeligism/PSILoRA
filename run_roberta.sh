@@ -2,34 +2,42 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=3
+export CUDA_VISIBLE_DEVICES=4
 
 # Experiment configuration
 model=roberta
-task=mnli
+task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
 optim=sgd  # 'sgd' or 'adam'
 lora=oplora  # 'lora', 'oplora', or 'svd'
+num_train_epochs=3
 
 # Optim
-num_train_epochs=3
-lr=8e-3  # 1e-2 for sgd and 5e-5 for adam
+lr=1e-2  # 1e-2 for sgd and 5e-5 for adam
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.99
 adam_epsilon=1e-8
-max_grad_norm=80.0
+max_grad_norm=0
 weight_decay=0.0
 
 # LoRA
 lora_rank=1
 lora_alpha=1
-oplora_lookahead_lr=$lr
+oplora_lookahead_lr=7.7e-3
 oplora_lookahead_iters=2
-oplora_eps_in=1e-1
-oplora_eps_out=1e-1
+oplora_eps_in=3e-2
+oplora_eps_out=3e-2
 oplora_full_proj=true
 oplora_corrected_proj=false
 oplora_alternating=true
+lora_nonzero_init_and_subtract=false
+
+# XXX: temp override
+# lora=svd
+# optim=adam
+# lr=5e-5
+# max_grad_norm=1.0
+# lora_nonzero_init_and_subtract=false
 
 # Default command
 cmd=(
@@ -103,6 +111,11 @@ elif [[ $lora == "oplora" ]]; then
   [[ $oplora_alternating == "true" ]] && cmd+=(--oplora_alternating)
   # This is not readable because shell
   lora_id="oplora(rank=${lora_rank}_alpha=${lora_alpha}_lookahead=${oplora_lookahead_iters}x${oplora_lookahead_lr}_eps=${oplora_eps_in},${oplora_eps_out}_fullproj=${oplora_full_proj}_corrproj=${oplora_corrected_proj}_alternating=${oplora_alternating})"
+fi
+
+if [[ $lora_nonzero_init_and_subtract == "true" ]]; then
+  cmd+=(--lora_nonzero_init_and_subtract)
+  lora_id="randominit_${lora_id}"
 fi
 
 # Create output dir and add output dir args

@@ -12,3 +12,7 @@ scikit-learn
 matplotlib
 seaborn
 # omegaconf
+hydra-core
+hydra-optuna-sweeper
+hydra-submitit-launcher
+# tbparse

@@ -33,7 +33,7 @@ run_experiment() {
 
     echo "Running experiment: $output_dir"
     cmd=(
-        python src/run_glue.py
+        python oplora/run_glue.py
         --model_name_or_path roberta-base
         --task_name "$task"
         --target_modules "query, value"
