@@ -4,8 +4,11 @@ from .utils import safe_inv, symmetric_matrix_inv, symmetric_matrix_sqrt, symmet
 
 MOMENTUM_PROJ = True  # Theoretically speaking, True is correct
 # DEBUG_MODE = "full_momentum"
-DEBUG_MODE = "test2"
+DEBUG_MODE = "svd"
+# DEBUG_MODE = "test2"
 # DEBUG_MODE = None
+
+ALPHA = 0.75  # if not None, set momentum to 1e-8
 
 # The following is a reference implementation for inverse-free weight decay
 # if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
@@ -97,6 +100,12 @@ class OPLoRALinearFunction(torch.autograd.Function):
             lr = pstate["effective_lr"]  # XXX: which lr to use?
             lr_wd_in = oplora_cfg.eps_in * lr
             lr_wd_out = oplora_cfg.eps_out * lr
+            alpha = pstate.get("momentum", 0.0)
+
+            # XXX
+            if ALPHA is not None:
+                alpha = ALPHA
+            # XXX
 
             # XXX: GRAD CLIP
             # Full grad is grad_output.T @ inputs, which implies that
@@ -111,7 +120,6 @@ class OPLoRALinearFunction(torch.autograd.Function):
             clipping_scale = 1.0  # XXX
 
             if DEBUG_MODE == "full_momentum":
-                alpha = pstate["momentum"]
                 grad_weight = grad_output.T @ inputs
                 if "full_momentum_buffer" not in pstate:
                     pstate["full_momentum_buffer"] = torch.zeros_like(grad_weight)
@@ -120,7 +128,6 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 other_pstate["full_momentum_buffer"] = pstate["full_momentum_buffer"]
 
             if DEBUG_MODE == "svd":
-                alpha = pstate["momentum"]
                 offset = 0
                 r = 24
                 grad_weight = grad_output.T @ inputs
@@ -133,7 +140,6 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 other_pstate["full_momentum_buffer"] = pstate["full_momentum_buffer"]
 
             if DEBUG_MODE == "test1":
-                alpha = pstate["momentum"]
                 if "my_iters" not in pstate:
                     pstate["my_iters"] = 0
                 if "inputs_buffer" not in pstate:
@@ -164,7 +170,6 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 other_pstate["full_momentum_buffer"] = pstate["full_momentum_buffer"]
 
             if DEBUG_MODE == "gauss_proj":
-                alpha = pstate["momentum"]
                 rank = weight_in.size(0)
                 proj_dim = rank * 2 ** 11
                 with_svd = False
@@ -237,7 +242,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
                         crosscov_out = (weight_out_t.T @ weight_out) + eye.mul(lr_wd_in)
                         weight_in_wd = (scale_out @ crosscov_out) @ weight_in
                     # TODO: fix step_fn name and signature? (it now returns an improved version of the gradient based on the optimizer)
-                    step_weight_in = oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t))
+                    step_weight_in = oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t), momentum=alpha)
                     weight_in_t = weight_in_wd.sub(step_weight_in, alpha=lr)
                     # ---------- Weight out ---------- #
                     scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr_wd_out))
@@ -250,7 +255,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
                     if oplora_cfg.full_proj:
                         crosscov_in = (weight_in @ weight_in_t.T) + eye.mul(lr_wd_out)
                         weight_out_wd = weight_out @ (crosscov_in @ scale_in)
-                    step_weight_out = oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t))
+                    step_weight_out = oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t), momentum=alpha)
                     weight_out_t = weight_out_wd.sub(step_weight_out, alpha=lr)
                 else:
                     # TODO: need to be updated to match alternating implementation above
@@ -271,9 +276,9 @@ class OPLoRALinearFunction(torch.autograd.Function):
                         weight_in_wd = (scale_out @ crosscov_out) @ weight_in
                         weight_out_wd = weight_out @ (crosscov_in @ scale_in)
                     # Lookahead next iterate based on current grad to refine the preconditioners
-                    step_weight_in = oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t))
+                    step_weight_in = oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t), momentum=alpha)
                     weight_in_t = weight_in_wd.sub(step_weight_in, alpha=lr)
-                    step_weight_out = oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t))
+                    step_weight_out = oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t), momentum=alpha)
                     weight_out_t = weight_out_wd.sub(step_weight_out, alpha=lr)
 
         if ctx.needs_input_grad[0]:
@@ -288,8 +293,11 @@ class OPLoRALinearFunction(torch.autograd.Function):
         # Apply proj to momentum buffer (in place)
         if MOMENTUM_PROJ:
             # XXX: hacky way to update buffer with `save_proj_momentum` (see .utils)
-            oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t), save_proj_momentum=True)
-            oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t), save_proj_momentum=True)
+            buf_in = oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t), save_proj_momentum=True, momentum=alpha)
+            buf_out = oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t), save_proj_momentum=True, momentum=alpha)
+            if ALPHA is not None:
+                grad_weight_in = buf_in
+                grad_weight_out = buf_out
 
         # Apply full_proj / weight decay to weights (in place)
         # XXX: it's a really bad idea to edit weights in place inside a backward function, but this is a temporary hack
