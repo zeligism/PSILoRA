@@ -3,9 +3,9 @@ from . import OPLoRAConfig, OPLORA_DTYPE
 from .utils import safe_inv, symmetric_matrix_inv, symmetric_matrix_sqrt, symmetric_matrix_inv_sqrt
 
 MOMENTUM_PROJ = True  # Theoretically speaking, True is correct
-DEBUG_MODE = "full_momentum"
-# DEBUG_MODE = "test2"
-# DEBUG_MODE = None
+DEBUG_MODE = None
+# DEBUG_MODE = "svd"
+ALPHA = 0.8
 
 # The following is a reference implementation for inverse-free weight decay
 # if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
@@ -19,7 +19,7 @@ def subspace_iteration(
     *args,
     is_alternating=True,
     **kwargs
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor]:
     if is_alternating:
         return subspace_iteration_alt(*args, **kwargs)
     else:
@@ -33,6 +33,7 @@ def subspace_iteration_alt(
     inputs,
     grad_output,
     lr,
+    momentum=0.0,
     num_iters=0,
     lmbd=None,
     lmbd_in=None,
@@ -40,7 +41,7 @@ def subspace_iteration_alt(
     clip_scale=1.0,
     weight_decay_projection=True,
     joint_space_correction=False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor]:
     # Handle choice of weight decay param
     assert (
         lmbd is not None or (lmbd_in is not None and lmbd_out is not None)
@@ -95,7 +96,7 @@ def subspace_iteration_alt(
 
         weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
     
-    return weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
+    return precond_in, precond_out, weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
 
 
 @torch.no_grad()
@@ -105,6 +106,7 @@ def subspace_iteration_sim(
     inputs,
     grad_output,
     lr,
+    momentum=0.0,
     num_iters=0,
     lmbd=None,
     lmbd_in=None,
@@ -112,7 +114,7 @@ def subspace_iteration_sim(
     clip_scale=1.0,
     weight_decay_projection=True,
     joint_space_correction=False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor]:
     # Handle choice of weight decay param
     assert (
         lmbd is not None or (lmbd_in is not None and lmbd_out is not None)
@@ -157,7 +159,7 @@ def subspace_iteration_sim(
         weight_in_t = weight_in_wd.sub(grad_weight_in, alpha=lr * clip_scale)
         weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
 
-    return weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
+    return precond_in, precond_out, weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
 
 
 class OPLoRALinearFunction(torch.autograd.Function):
@@ -224,22 +226,12 @@ class OPLoRALinearFunction(torch.autograd.Function):
         oplora_cfg: OPLoRAConfig = ctx.oplora_config
         pstate = oplora_cfg.state_getter(weight_in)
         lr = pstate["effective_lr"]  # * oplora_cfg.get("lookahead_lr_ratio", 1.0)  XXX
-        alpha = pstate["momentum"]
-
-        mom_subspace_iteration_kwargs = {
-            "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd": None,
-            "lmbd_in": oplora_cfg.eps_in,
-            "lmbd_out": oplora_cfg.eps_out,
-            "clip_scale": 1.0,
-            "weight_decay_projection": oplora_cfg.full_proj,
-            "joint_space_correction": oplora_cfg.corrected_proj,
-            "is_alternating": oplora_cfg.alternating,
-        }
+        alpha = pstate.get("momentum", 0.0)
+        if ALPHA is not None:
+            alpha = ALPHA  # XXX
 
         subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd": None,
             "lmbd_in": oplora_cfg.eps_in,
             "lmbd_out": oplora_cfg.eps_out,
             "clip_scale": 1.0,
@@ -247,6 +239,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
             "joint_space_correction": oplora_cfg.corrected_proj,
             "is_alternating": oplora_cfg.alternating,
         }
+
 
         # ============================== Grads ============================== #
         # iterative refinement of preconditioners
@@ -254,50 +247,52 @@ class OPLoRALinearFunction(torch.autograd.Function):
 
             # grad_weight = grad_output.T @ inputs
             lora_rank = weight_in.shape[0]
-            momentum_rank = lora_rank * 2
+            momentum_rank = round(lora_rank * 1.5)
+
+            # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
             if "momentum_buffer_in" not in pstate:
                 pstate["momentum_buffer_in"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
             if "momentum_buffer_out" not in pstate:
                 pstate["momentum_buffer_out"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
 
-            # Note that
-            # weight = weight_out @ weight_in
-            # grad_weight = grad_output.T @ inputs
-            # ... so for momentum estimation
-            # weight = weight_out @ weight_in
-            # grad_weight = momentum_buffer_out @ momentum_buffer_in
-            # we simply pass in:
-            # momentum_buffer_in, momentum_buffer_out.T
-            # as inputs, grad_output
-
-            # Estimate next momentum from: alpha * low_rank_momentum + grad_weight
+            # Get preconditioned gradients from: low_rank_weight - lr * grad_weight
             (
-                momentum_in_wd, momentum_out_wd, momentum_delta_in, momentum_delta_out
-            ) = subspace_iteration(
-                pstate["momentum_buffer_in"],
-                pstate["momentum_buffer_out"],
-                inputs,
-                grad_output,
-                -alpha ** -1,
-                **mom_subspace_iteration_kwargs
-            )
-            pstate["momentum_buffer_in"].copy_(momentum_in_wd).sub_(momentum_delta_in, alpha=-alpha ** -1).mul_(alpha ** 0.5)
-            pstate["momentum_buffer_out"].copy_(momentum_out_wd).sub_(momentum_delta_out, alpha=-alpha ** -1).mul_(alpha ** 0.5)
-
-            # Estimate next weight from: low_rank_weight + lr * low_rank_momentum
-            # TODO: Preconditioner should use current grad!
-            (
-                weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
+                precond_in, precond_out, weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
             ) = subspace_iteration(
                 weight_in,
                 weight_out,
                 inputs,
                 grad_output,
-                # pstate["momentum_buffer_in"],
-                # pstate["momentum_buffer_out"].T,
                 lr,
                 **subspace_iteration_kwargs
             )
+
+            # Get preconditioned momentum
+            precond_buf_in = (precond_in @ pstate["momentum_buffer_out"]) @ pstate["momentum_buffer_in"]
+            precond_buf_out = pstate["momentum_buffer_out"] @ (pstate["momentum_buffer_in"] @ precond_out)
+            if ALPHA is not None:
+                grad_weight_in.add_(precond_buf_in.mul(alpha))
+                grad_weight_out.add_(precond_buf_out.mul(alpha))
+
+            # Estimate next momentum from: alpha * low_rank_momentum + grad_weight
+            (
+                _, _, momentum_in_wd, momentum_out_wd, momentum_delta_in, momentum_delta_out
+            ) = subspace_iteration(
+                pstate["momentum_buffer_in"] * alpha,
+                pstate["momentum_buffer_out"],
+                inputs,
+                grad_output,
+                -1.0,
+                **subspace_iteration_kwargs
+            )
+            pstate["momentum_buffer_in"].copy_(momentum_in_wd.add(momentum_delta_in))
+            pstate["momentum_buffer_out"].copy_(momentum_out_wd.add(momentum_delta_out))
+
+            # XXX
+            if DEBUG_MODE == "svd":
+                U, S, Vt = torch.linalg.svd((pstate["momentum_buffer_out"] @ pstate["momentum_buffer_in"]).mul(alpha).add(grad_output.T @ inputs))
+                pstate["momentum_buffer_in"].copy_(torch.diag(S[:momentum_rank]).sqrt() @ Vt[:momentum_rank, :])
+                pstate["momentum_buffer_out"].copy_(U[:, :momentum_rank] @ torch.diag(S[:momentum_rank]).sqrt())
 
         if ctx.needs_input_grad[0]:
             grad_input = (grad_output @ weight_out) @ weight_in
