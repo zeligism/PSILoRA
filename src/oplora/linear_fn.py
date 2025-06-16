@@ -2,7 +2,10 @@ import torch
 from . import OPLoRAConfig, OPLORA_DTYPE
 from .utils import safe_inv, symmetric_matrix_inv, symmetric_matrix_sqrt, symmetric_matrix_inv_sqrt
 
-MOMENTUM_PROJ = True  # does not seem to be necessary in practice
+MOMENTUM_PROJ = True  # Theoretically speaking, True is correct
+DEBUG_MODE = "full_momentum"
+# DEBUG_MODE = "test2"
+# DEBUG_MODE = None
 
 # The following is a reference implementation for inverse-free weight decay
 # if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
@@ -10,6 +13,151 @@ MOMENTUM_PROJ = True  # does not seem to be necessary in practice
 #     decay_out = weight_out @ (weight_in_t.sub(weight_in) @ weight_in_t.T)
 #     weight_in_wd = weight_in.sub(decay_in, alpha=1. / oplora_cfg.eps_in)
 #     weight_out_wd = weight_out.sub(decay_out, alpha=1. / oplora_cfg.eps_out)
+
+
+def subspace_iteration(
+    *args,
+    is_alternating=True,
+    **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if is_alternating:
+        return subspace_iteration_alt(*args, **kwargs)
+    else:
+        return subspace_iteration_sim(*args, **kwargs)
+
+
+@torch.no_grad()
+def subspace_iteration_alt(
+    weight_in,
+    weight_out,
+    inputs,
+    grad_output,
+    lr,
+    num_iters=0,
+    lmbd=None,
+    lmbd_in=None,
+    lmbd_out=None,
+    clip_scale=1.0,
+    weight_decay_projection=True,
+    joint_space_correction=False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Handle choice of weight decay param
+    assert (
+        lmbd is not None or (lmbd_in is not None and lmbd_out is not None)
+    ), "either lmbd or (lmbd_in, lmbd_out) must be given."
+    if lmbd_in is None or lmbd_out is None:
+        lmbd_in = lmbd
+        lmbd_out = lmbd
+
+    # Pay extra attention to the _t suffix, these are the lookahead weights
+    weight_in_t = weight_in
+    weight_out_t = weight_out
+
+    # We will apply weight decay projection to the _initial_ weights
+    weight_in_wd = weight_in
+    weight_out_wd = weight_out
+
+    grad_weight_in = None
+    grad_weight_out = None
+    eye = torch.eye(weight_in.shape[0]).to(weight_in)  # I_r
+
+    for i in range(num_iters + 1):
+        # ---------- Weight in ---------- #
+        scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr * lmbd_in))
+        precond_in = scale_out @ weight_out_t.T
+        precond_grad_output_T = precond_in @ grad_output.T
+        grad_weight_in = precond_grad_output_T @ inputs
+
+        if weight_decay_projection:
+            crosscov_out = (weight_out_t.T @ weight_out) + eye.mul(lr * lmbd_in)
+            weight_in_wd = (scale_out @ crosscov_out) @ weight_in
+
+        if joint_space_correction and grad_weight_out is not None:
+            # NOTE: 'precond_input' must be defined before 'grad_weight_out' (see below)
+            grad_weight_in_out = precond_grad_output_T @ precond_input
+            grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
+
+        weight_in_t = weight_in_wd.sub(grad_weight_in, alpha=lr * clip_scale)
+
+        # ---------- Weight out ---------- #
+        scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr * lmbd_out))
+        precond_out = weight_in_t.T @ scale_in
+        precond_input = inputs @ precond_out
+        grad_weight_out = grad_output.T @ precond_input
+
+        if joint_space_correction:
+            grad_weight_in_out = precond_grad_output_T @ precond_input
+            grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
+
+        if weight_decay_projection:
+            crosscov_in = (weight_in @ weight_in_t.T) + eye.mul(lr * lmbd_out)
+            weight_out_wd = weight_out @ (crosscov_in @ scale_in)
+
+        weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
+    
+    return weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
+
+
+@torch.no_grad()
+def subspace_iteration_sim(
+    weight_in,
+    weight_out,
+    inputs,
+    grad_output,
+    lr,
+    num_iters=0,
+    lmbd=None,
+    lmbd_in=None,
+    lmbd_out=None,
+    clip_scale=1.0,
+    weight_decay_projection=True,
+    joint_space_correction=False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Handle choice of weight decay param
+    assert (
+        lmbd is not None or (lmbd_in is not None and lmbd_out is not None)
+    ), "either lmbd or (lmbd_in, lmbd_out) must be given."
+    if lmbd_in is None or lmbd_out is None:
+        lmbd_in = lmbd
+        lmbd_out = lmbd
+
+    # Pay extra attention to the _t suffix, these are the lookahead weights
+    weight_in_t = weight_in
+    weight_out_t = weight_out
+
+    # We will apply weight decay projection to the _initial_ weights
+    weight_in_wd = weight_in
+    weight_out_wd = weight_out
+
+    grad_weight_in = None
+    grad_weight_out = None
+    eye = torch.eye(weight_in.shape[0]).to(weight_in)  # I_r
+
+    for i in range(num_iters + 1):
+        # Estimate preconditioned grads of LoRA layers
+        scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr * lmbd_in))
+        scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr * lmbd_out))
+        precond_in = scale_out @ weight_out_t.T
+        precond_out = weight_in_t.T @ scale_in
+        grad_weight_in = (precond_in @ grad_output.T) @ inputs
+        grad_weight_out = grad_output.T @ (inputs @ precond_out)
+
+        if weight_decay_projection:
+            crosscov_in = (weight_in @ weight_in_t.T) + eye.mul(lr * lmbd_out)
+            crosscov_out = (weight_out_t.T @ weight_out) + eye.mul(lr * lmbd_in)
+            weight_in_wd = (scale_out @ crosscov_out) @ weight_in
+            weight_out_wd = weight_out @ (crosscov_in @ scale_in)
+
+        if joint_space_correction:
+            grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
+            grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
+            grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
+
+        # Lookahead next iterate based on current grad to refine the preconditioners
+        weight_in_t = weight_in_wd.sub(grad_weight_in, alpha=lr * clip_scale)
+        weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
+
+    return weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
 
 
 class OPLoRALinearFunction(torch.autograd.Function):
@@ -53,154 +201,115 @@ class OPLoRALinearFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         if grad_output is None:
-            return 5 * (None,)  # TODO: get num of args of forward programmatically
+            return 5 * (None,)
 
         inputs, weight_in, weight_out, bias = ctx.saved_tensors
         grad_input = grad_weight_in = grad_weight_out = grad_bias = None
-
-        inputs_shape, inputs_dtype = inputs.shape, inputs.dtype
-        grad_output_shape, grad_output_dtype = grad_output.shape, grad_output.dtype
-        weight_in_dtype = weight_in.dtype
-        weight_out_dtype = weight_out.dtype
-
+        inputs_shape = inputs.shape
+        grad_output_shape = grad_output.shape
+        grad_output_dtype = grad_output.dtype
         inputs = inputs.view(-1, inputs_shape[-1])
         grad_output = grad_output.view(-1, grad_output_shape[-1])
 
-        if OPLORA_DTYPE:
-            # Ue higher precision for more accurate preconditioning
-            inputs = inputs.to(OPLORA_DTYPE)
-            grad_output = grad_output.to(OPLORA_DTYPE)
-            weight_in = weight_in.to(OPLORA_DTYPE)
-            weight_out = weight_out.to(OPLORA_DTYPE)
-        else:
-            # Use parameters precision
-            param_dtype = weight_in_dtype
-            inputs = inputs.to(param_dtype)
-            grad_output = grad_output.to(param_dtype)
+        # # TODO: is this necessary?
+        # if OPLORA_DTYPE:
+        #     inputs = inputs.to(OPLORA_DTYPE)
+        #     grad_output = grad_output.to(OPLORA_DTYPE)
+        #     weight_in = weight_in.to(OPLORA_DTYPE)
+        #     weight_out = weight_out.to(OPLORA_DTYPE)
+        # else:
+        #     inputs = inputs.to(weight_in.dtype)
+        #     grad_output = grad_output.to(weight_in.dtype)
 
-        # ===== Grads ===== #
+        oplora_cfg: OPLoRAConfig = ctx.oplora_config
+        pstate = oplora_cfg.state_getter(weight_in)
+        lr = pstate["effective_lr"]  # * oplora_cfg.get("lookahead_lr_ratio", 1.0)  XXX
+        alpha = pstate["momentum"]
+
+        mom_subspace_iteration_kwargs = {
+            "num_iters": oplora_cfg.lookahead_iters,
+            "lmbd": None,
+            "lmbd_in": oplora_cfg.eps_in,
+            "lmbd_out": oplora_cfg.eps_out,
+            "clip_scale": 1.0,
+            "weight_decay_projection": oplora_cfg.full_proj,
+            "joint_space_correction": oplora_cfg.corrected_proj,
+            "is_alternating": oplora_cfg.alternating,
+        }
+
+        subspace_iteration_kwargs = {
+            "num_iters": oplora_cfg.lookahead_iters,
+            "lmbd": None,
+            "lmbd_in": oplora_cfg.eps_in,
+            "lmbd_out": oplora_cfg.eps_out,
+            "clip_scale": 1.0,
+            "weight_decay_projection": oplora_cfg.full_proj,
+            "joint_space_correction": oplora_cfg.corrected_proj,
+            "is_alternating": oplora_cfg.alternating,
+        }
+
+        # ============================== Grads ============================== #
         # iterative refinement of preconditioners
         if ctx.needs_input_grad[1] and ctx.needs_input_grad[2]:
-            grad_weight_in = grad_weight_out = None
-            weight_in_t = weight_in
-            weight_in_wd = weight_in
-            weight_out_t = weight_out
-            weight_out_wd = weight_out
-            eye = torch.eye(weight_in.shape[0]).to(weight_in)
-            oplora_cfg: OPLoRAConfig = ctx.oplora_config
 
-            pstate = oplora_cfg.state_getter(weight_in)
-            # lr = oplora_cfg.lookahead_lr
-            lr = pstate["effective_lr"]  # XXX: which lr to use?
-            lr_wd_in = oplora_cfg.eps_in * lr
-            lr_wd_out = oplora_cfg.eps_out * lr
+            # grad_weight = grad_output.T @ inputs
+            lora_rank = weight_in.shape[0]
+            momentum_rank = lora_rank * 2
+            if "momentum_buffer_in" not in pstate:
+                pstate["momentum_buffer_in"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
+            if "momentum_buffer_out" not in pstate:
+                pstate["momentum_buffer_out"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
 
-            # XXX: GRAD CLIP
-            # Full grad is grad_output.T @ inputs, which implies that
-            # || Full grad ||_F^2 = Tr(grad_output @ grad_output.T @ inputs @ inputs.T) = || ... ||_F
-            # So we could clip the full grad indirectly by scaling the grads wrt the full grad's norm as follows:
-            # (in most cases, batch_size < dim)
-            # max_grad_norm = pstate["max_grad_norm"]
-            # max_grad_norm = 10.0
-            # # gradnorm = torch.trace((grad_output @ grad_output.T) @ (inputs @ inputs.T)).sqrt()
-            # gradnorm = grad_output.norm() * inputs.norm()  # upper bound, but exact for batch_size = 1
-            # clipping_scale = min(1.0, max_grad_norm / gradnorm)
-            clipping_scale = 1.0  # XXX
+            # Note that
+            # weight = weight_out @ weight_in
+            # grad_weight = grad_output.T @ inputs
+            # ... so for momentum estimation
+            # weight = weight_out @ weight_in
+            # grad_weight = momentum_buffer_out @ momentum_buffer_in
+            # we simply pass in:
+            # momentum_buffer_in, momentum_buffer_out.T
+            # as inputs, grad_output
 
-            # TODO: experimenting with (K-FAC) preconditioning
-            # if False:
-            #     beta = 0.99
-            #     D_in = inputs.T @ inputs / inputs.size(0)
-            #     D_out = grad_output.T @ grad_output * grad_output.size(0)
-            #     if "D_in" not in pstate:
-            #         pstate["D_in"] = torch.eye(D_in.size(0)).to(D_in)
-            #         pstate["D_out"] = torch.eye(D_out.size(0)).to(D_out)
-            #     pstate["D_in"].mul_(beta).add_(D_in)
-            #     pstate["D_out"].mul_(beta).add_(D_out)
-            #     D_in = pstate["D_in"]
-            #     D_out = pstate["D_out"]
-            #     D_in_inv = safe_inv(D_in + torch.eye(D_in.size(0)).to(D_in).mul(lr_wd_in))
-            #     D_out_inv = safe_inv(D_out + torch.eye(D_out.size(0)).to(D_out).mul(lr_wd_out))
+            # Estimate next momentum from: alpha * low_rank_momentum + grad_weight
+            (
+                momentum_in_wd, momentum_out_wd, momentum_delta_in, momentum_delta_out
+            ) = subspace_iteration(
+                pstate["momentum_buffer_in"],
+                pstate["momentum_buffer_out"],
+                inputs,
+                grad_output,
+                -alpha ** -1,
+                **mom_subspace_iteration_kwargs
+            )
+            pstate["momentum_buffer_in"].copy_(momentum_in_wd).sub_(momentum_delta_in, alpha=-alpha ** -1).mul_(alpha ** 0.5)
+            pstate["momentum_buffer_out"].copy_(momentum_out_wd).sub_(momentum_delta_out, alpha=-alpha ** -1).mul_(alpha ** 0.5)
 
-            for i in range(oplora_cfg.lookahead_iters + 1):
-                if oplora_cfg.alternating:
-                    # ---------- Weight in ---------- #
-                    scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr_wd_in))
-                    precond_in = scale_out @ weight_out_t.T
-                    precond_grad_output_T = precond_in @ grad_output.T
-                    grad_weight_in = precond_grad_output_T @ inputs * clipping_scale
-                    if oplora_cfg.corrected_proj and grad_weight_out is not None:
-                        # Note 'precond_input' is defined before 'grad_weight_out'
-                        grad_weight_in_out = precond_grad_output_T @ precond_input
-                        grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
-                    if oplora_cfg.full_proj:
-                        crosscov_out = (weight_out_t.T @ weight_out) + eye.mul(lr_wd_in)
-                        weight_in_wd = (scale_out @ crosscov_out) @ weight_in
-                    # TODO: fix step_fn name and signature? (it now returns an improved version of the gradient based on the optimizer)
-                    step_weight_in = oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t))
-                    weight_in_t = weight_in_wd.sub(step_weight_in, alpha=lr)
-                    # ---------- Weight out ---------- #
-                    scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr_wd_out))
-                    precond_out = weight_in_t.T @ scale_in
-                    precond_input = inputs @ precond_out
-                    grad_weight_out = grad_output.T @ precond_input * clipping_scale
-                    if oplora_cfg.corrected_proj:
-                        grad_weight_in_out = precond_grad_output_T @ precond_input
-                        grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
-                    if oplora_cfg.full_proj:
-                        crosscov_in = (weight_in @ weight_in_t.T) + eye.mul(lr_wd_out)
-                        weight_out_wd = weight_out @ (crosscov_in @ scale_in)
-                    step_weight_out = oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t))
-                    weight_out_t = weight_out_wd.sub(step_weight_out, alpha=lr)
-                else:
-                    # TODO: need to be updated to match alternating implementation above
-                    # Estimate preconditioned grads of LoRA layers
-                    scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr_wd_in))
-                    scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr_wd_out))
-                    precond_in = scale_out @ weight_out_t.T
-                    precond_out = weight_in_t.T @ scale_in
-                    grad_weight_in = (precond_in @ grad_output.T) @ inputs
-                    grad_weight_out = grad_output.T @ (inputs @ precond_out)
-                    if oplora_cfg.corrected_proj:
-                        grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
-                        grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
-                        grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
-                    if oplora_cfg.full_proj:
-                        crosscov_in = (weight_in @ weight_in_t.T) + eye.mul(lr_wd_out)
-                        crosscov_out = (weight_out_t.T @ weight_out) + eye.mul(lr_wd_in)
-                        weight_in_wd = (scale_out @ crosscov_out) @ weight_in
-                        weight_out_wd = weight_out @ (crosscov_in @ scale_in)
-                    # Lookahead next iterate based on current grad to refine the preconditioners
-                    step_weight_in = oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t))
-                    weight_in_t = weight_in_wd.sub(step_weight_in, alpha=lr)
-                    step_weight_out = oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t))
-                    weight_out_t = weight_out_wd.sub(step_weight_out, alpha=lr)
+            # Estimate next weight from: low_rank_weight + lr * low_rank_momentum
+            # TODO: Preconditioner should use current grad!
+            (
+                weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
+            ) = subspace_iteration(
+                weight_in,
+                weight_out,
+                inputs,
+                grad_output,
+                # pstate["momentum_buffer_in"],
+                # pstate["momentum_buffer_out"].T,
+                lr,
+                **subspace_iteration_kwargs
+            )
 
         if ctx.needs_input_grad[0]:
-            # XXX: _t?
-            # grad_input = (grad_output @ weight_out_t) @ weight_in_t
             grad_input = (grad_output @ weight_out) @ weight_in
             grad_input = grad_input.view(*inputs_shape[:-1], -1).to(grad_output_dtype)
 
         if bias is not None and ctx.needs_input_grad[3]:
             grad_bias = grad_output.sum(0)
 
-        # Apply proj to momentum buffer (in place)
-        if MOMENTUM_PROJ:
-            oplora_cfg.step_fn(weight_in, grad_weight_in, ("in", precond_in, weight_out_t), save_proj_momentum=True)
-            oplora_cfg.step_fn(weight_out, grad_weight_out, ("out", precond_out, weight_in_t), save_proj_momentum=True)
-
         # Apply full_proj / weight decay to weights (in place)
-        # XXX: it's a really bad idea to edit weights in place inside a backward function, but this is a temporary hack
-        if oplora_cfg.full_proj:
+        if subspace_iteration_kwargs["weight_decay_projection"]:
             weight_in.copy_(weight_in_wd)
             weight_out.copy_(weight_out_wd)
-
-        # # Return to original dtypes
-        # weight_in = weight_in.to(weight_in_dtype)
-        # weight_out = weight_out.to(weight_out_dtype)
-        # inputs = inputs.to(inputs_dtype)
-        # grad_output = grad_output.to(grad_output_dtype)
 
         return grad_input, grad_weight_in, grad_weight_out, grad_bias, None
 

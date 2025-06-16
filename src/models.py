@@ -134,16 +134,16 @@ class SVDLoRALinear(nn.Linear):
             else:
                 nn.init.zeros_(self.lora_W)
 
-        # if self.bias is not None:
-        #     self.bias.requires_grad = False
-        #     if zero_base_weight:
-        #         nn.init.zeros_(self.bias)
-        #     self.lora_bias = nn.Parameter(torch.zeros((out_features)))
+        if self.bias is not None:
+            self.bias.requires_grad = False
+            if zero_base_weight:
+                nn.init.zeros_(self.bias)
+            self.lora_bias = nn.Parameter(torch.zeros((out_features)))
 
     def forward(self, x: torch.Tensor):
         result = nn.functional.linear(x, self.weight + self.lora_W, bias=self.bias)
-        # if self.bias is not None:
-        #     result += self.lora_bias.view(1, -1)
+        if self.bias is not None:
+            result += self.lora_bias.view(1, -1)
         return result
 
     @torch.no_grad()
@@ -161,17 +161,6 @@ class SVDLoRALinear(nn.Linear):
         return self.weight + self.lora_W
 
 
-# class OPLoRALinear(LoRALinear):
-#     def __init__(self, *args, **kwargs):
-#         super().__init__(*args, **kwargs)
-#         global GlobalOPLoRAConfig
-#         self.oplora_config = kwargs.get('oplora_config', GlobalOPLoRAConfig)
-
-#     def forward(self, x: torch.Tensor):
-#         result = nn.functional.linear(x, self.weight, bias=self.bias)
-#         result += oplora_linear(x, self.lora_A, self.lora_B, bias=self.lora_bias, oplora_config=self.oplora_config)
-#         return result
-
 
 def get_model(model_name, model_config, dataset_name, LinearModule=nn.Linear):
     num_channels = 1 if "mnist" in dataset_name else 3
@@ -184,7 +173,6 @@ def get_model(model_name, model_config, dataset_name, LinearModule=nn.Linear):
         # W_0 is basically a kaiming_unform initialized weight
         W_0 = nn.Linear(model_config.in_features, model_config.out_features, bias=False).weight.data.detach().clone()
         model = LinearModule(model_config.in_features, model_config.out_features, bias=False, inital_lora_weight=W_0, zero_base_weight=True)
-
     return model
 
 
@@ -196,8 +184,29 @@ def get_linear_module(cfg):
     elif cfg.method == "svdlora":
         LinearModule = partial(SVDLoRALinear, rank=cfg.rank)
     elif cfg.method == "oplora":
+        # We import OPLoRA lazily
         from .models_oplora import OPLoRALinear
-        LinearModule = partial(OPLoRALinear, rank=cfg.rank)
+
+        # XXX
+        class DebugOPLoRALinear(OPLoRALinear):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.svdlora = SVDLoRALinear(*args, **kwargs)
+                with torch.no_grad():
+                    nn.init.zeros_(self.svdlora.lora_W)
+
+            def forward(self, x: torch.Tensor):
+                result = nn.functional.linear(x, self.weight + self.svdlora.lora_W, bias=self.bias)
+                result += oplora_linear(x, self.lora_A, self.lora_B, bias=self.lora_bias, oplora_config=self.oplora_config)
+                return result
+
+            @torch.no_grad()
+            def project_back(self):
+                # self.svdlora.project_back()
+                self.svdlora.lora_W.zero_()
+
+        # LinearModule = partial(OPLoRALinear, rank=cfg.rank)
+        LinearModule = partial(DebugOPLoRALinear, rank=cfg.rank)
     else:
         raise NotImplementedError(cfg.method)
 

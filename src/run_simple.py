@@ -61,33 +61,63 @@ class LinearSyntheticDataset(torch.utils.data.Dataset):
         return self.X[idx], self.Y[idx]
 
 
-def get_data_loaders(dataset_name, dataset_config, data_dir, batch_size=64, test_batch_size=512, num_workers=0):
+def get_data_loaders(
+        dataset_name,
+        dataset_config,
+        data_dir,
+        batch_size=64,
+        test_batch_size=512,
+        num_workers=0
+        ) -> tuple[DataLoader, DataLoader]:
     if dataset_name == "mnist":
         transform = transforms.Compose([
             transforms.Resize((32, 32)),
             transforms.ToTensor(),
             transforms.Normalize((0.1307,), (0.3081,)),
         ])
-        train_dataset = torchvision.datasets.MNIST(root=data_dir, train=True, download=True, transform=transform)
-        test_dataset = torchvision.datasets.MNIST(root=data_dir, train=False, download=True, transform=transform)
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-        test_loader = DataLoader(test_dataset, batch_size=test_batch_size, shuffle=False, num_workers=num_workers)
+        train_dataset = torchvision.datasets.MNIST(
+            root=data_dir, train=True, download=True, transform=transform
+        )
+        test_dataset = torchvision.datasets.MNIST(
+            root=data_dir, train=False, download=True, transform=transform
+        )
+        train_loader = DataLoader(
+            train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers
+        )
+        test_loader = DataLoader(
+            test_dataset, batch_size=test_batch_size, shuffle=False, num_workers=num_workers
+        )
 
     elif dataset_name == "cifar10":
         transform = transforms.Compose([
             transforms.ToTensor(),
             transforms.Normalize((0.4914, 0.4822, 0.4465), (0.247, 0.243, 0.261))
         ])
-        train_dataset = torchvision.datasets.CIFAR10(root=data_dir, train=True, download=True, transform=transform)
-        test_dataset = torchvision.datasets.CIFAR10(root=data_dir, train=False, download=True, transform=transform)
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-        test_loader = DataLoader(test_dataset, batch_size=test_batch_size, shuffle=False, num_workers=num_workers)
+        train_dataset = torchvision.datasets.CIFAR10(
+            root=data_dir, train=True,download=True, transform=transform
+        )
+        test_dataset = torchvision.datasets.CIFAR10(
+            root=data_dir, train=False, download=True, transform=transform
+        )
+        train_loader = DataLoader(
+            train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers
+        )
+        test_loader = DataLoader(
+            test_dataset, batch_size=test_batch_size, shuffle=False, num_workers=num_workers
+        )
 
     elif dataset_name == "linear":
         test_batch_size = max(dataset_config.in_features, dataset_config.out_features)
-        dataset = LinearSyntheticDataset(dataset_config.in_features, dataset_config.out_features, dataset_config.rank, dataset_config.input_type)
-        train_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=0)
-        test_loader = DataLoader(dataset, batch_size=test_batch_size, shuffle=False, num_workers=0)
+        dataset = LinearSyntheticDataset(
+            dataset_config.in_features, dataset_config.out_features,
+            dataset_config.rank, dataset_config.input_type
+        )
+        train_loader = DataLoader(
+            dataset, batch_size=batch_size, shuffle=True, num_workers=0
+        )
+        test_loader = DataLoader(
+            dataset, batch_size=test_batch_size, shuffle=False, num_workers=0
+        )
 
     else:
         raise NotImplementedError(dataset_name)
@@ -96,9 +126,11 @@ def get_data_loaders(dataset_name, dataset_config, data_dir, batch_size=64, test
 
 
 def init_device():
-    return torch.device("cuda" if torch.cuda.is_available()
-                        else "mps" if torch.backends.mps.is_available()
-                        else "cpu")
+    return torch.device(
+        "cuda" if torch.cuda.is_available()
+        else "mps" if torch.backends.mps.is_available()
+        else "cpu"
+    )
 
 
 def init_seed(seed: int):
@@ -120,7 +152,10 @@ def get_optimizer(model: torch.nn.Module, args: DictConfig) -> optim.Optimizer:
         return NotImplementedError(args.optimizer)
 
 
-def get_lr_scheduler(optimizer: optim.Optimizer, args: DictConfig) -> Optional[optim.lr_scheduler.LRScheduler]:
+def get_lr_scheduler(
+        optimizer: optim.Optimizer,
+        args: DictConfig
+        ) -> Optional[optim.lr_scheduler.LRScheduler]:
     if args.lr_scheduler is None:
         return None
     else:
@@ -143,11 +178,14 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
             cfg.oplora_config.lookahead_iters = int(cfg.method.split("_")[1])
             cfg.method = "oplora"
         oplora_config = OPLoRAConfig(**cfg.oplora_config)
-        configure_oplora(oplora_config)  # configure globally, must do this before importing OPLoRALinear
+        # Configure globally, NOTE: must do this before importing OPLoRALinear
+        configure_oplora(oplora_config)
 
     # Model & Data
-    train_loader, test_loader = get_data_loaders(cfg.dataset, cfg.dataset_config, Path(cfg.data_dir), batch_size=cfg.batch_size,
-                                                 test_batch_size=cfg.test_batch_size, num_workers=cfg.num_workers)
+    train_loader, test_loader = get_data_loaders(
+        cfg.dataset, cfg.dataset_config, Path(cfg.data_dir), batch_size=cfg.batch_size,
+        test_batch_size=cfg.test_batch_size, num_workers=cfg.num_workers
+    )
     LinearModule = get_linear_module(cfg)
     # Ensure they all runs start from the same point XXX: is this necessary?
     if cfg.dataset == "linear":
@@ -177,6 +215,7 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
         def state_getter(param) -> dict:
             pstate = optimizer.state[param] if hasattr (optimizer, "state") else {}
             pstate["effective_lr"] = cfg.lr
+            pstate["momentum"] = cfg.momentum
             pstate["step"] = None
             pstate["max_grad_norm"] = None
             return pstate

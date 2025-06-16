@@ -47,6 +47,20 @@ class BasicTrainer:
                 metric_val = metric_fn(outputs, labels)
                 avg_meters.update({metric_key: metric_val})
 
+            # XXX
+            if "Debug" in self.model.__class__.__name__ \
+                    and "momentum_buffer" in self.optimizer.state[self.model.lora_A]:
+                with torch.no_grad():
+                    mom_A = self.optimizer.state[self.model.lora_A]["momentum_buffer"]
+                    mom_B = self.optimizer.state[self.model.lora_B]["momentum_buffer"]
+                    mom_W = self.optimizer.state[self.model.svdlora.lora_W]["momentum_buffer"]
+                    from .oplora.utils import safe_inv
+                    P = safe_inv(self.model.lora_B.T @ self.model.lora_B) @ self.model.lora_B.T
+                    diff_A = torch.norm(mom_A - P @ mom_W).div(self.model.lora_B.norm()).item()  # TODO: precond
+                    P = self.model.lora_A.T @ safe_inv(self.model.lora_A @ self.model.lora_A.T)
+                    diff_B = torch.norm(mom_B - mom_W @ P).div(self.model.lora_A.norm()).item()
+                    avg_meters.update({"diff_A": diff_A, "diff_B": diff_B})
+
         return avg_meters.asdict(prefix="train_")
 
     @torch.no_grad()

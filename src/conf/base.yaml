@@ -34,6 +34,7 @@ model: lenet5  # linear, nn, or lenet5
 model_config:
   hidden_size: 64
   # 'linear'
+  method: ${method}
   in_features: ${dataset_config.in_features}
   out_features: ${dataset_config.out_features}
   rank: ${rank}
