@@ -1,11 +1,13 @@
 import torch
 from . import OPLoRAConfig, OPLORA_DTYPE
-from .utils import safe_inv, symmetric_matrix_inv, symmetric_matrix_sqrt, symmetric_matrix_inv_sqrt
+from .utils import safe_inv
 
 MOMENTUM_PROJ = True  # Theoretically speaking, True is correct
 DEBUG_MODE = None
 # DEBUG_MODE = "svd"
 ALPHA = 0.8
+
+# python -m src.run_simple dataset=linear model=linear num_epochs=20 identifier=hello optimizer=sgd lr=0.1 momentum=1e-8 method=oplora_8
 
 # The following is a reference implementation for inverse-free weight decay
 # if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
@@ -165,17 +167,9 @@ def subspace_iteration_sim(
 class OPLoRALinearFunction(torch.autograd.Function):
     """
     This function does a regular LoRA forward pass, but has a special backward.
-    The backward automatically precondition the LoRA gradients such that their dynamics
-    scale similarly to the gradient the merged layer.
-    This method iteratively refine the preconditioner by alternating (lookahead) steps,
-    where lookahead_iters=0 just uses the normal preconditioner without lookaheads.
-
-    Let W = UV^T
-    lr_W is the full matrix lr.
-    eps_in, or eps_V, is equivalent to lr_W / lr_V, where lr_V is the lr of V (and similarly for U).
-    Setting eps_V^-1 = lr_V is the most aggressive since lr_W is implicitly equal to 1.
-    When eps_V is very large (lr_V is small), then it can be understood that lr_W^-1 = weight_decay,
-    so eps_V^-1 = weight_decay * lr_V for a first-order approximation (exact expression in paper).
+    The backward preconditions the LoRA gradients and calculates low-rank momentum.
+    This method iteratively refines the preconditioner by alternating (lookahead) steps,
+    with lookahead_iters=0 using the regular preconditioner without lookaheads.
 
     Grad equations for reference:
     >> grad_weight = grad_output.T @ inputs
@@ -232,8 +226,17 @@ class OPLoRALinearFunction(torch.autograd.Function):
 
         subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd_in": oplora_cfg.eps_in,
-            "lmbd_out": oplora_cfg.eps_out,
+            "lmbd_in": oplora_cfg.eps_in * 0.01,
+            "lmbd_out": oplora_cfg.eps_out * 0.01,
+            "clip_scale": 1.0,
+            "weight_decay_projection": oplora_cfg.full_proj,
+            "joint_space_correction": oplora_cfg.corrected_proj,
+            "is_alternating": oplora_cfg.alternating,
+        }
+        mom_subspace_iteration_kwargs = {
+            "num_iters": oplora_cfg.lookahead_iters,
+            "lmbd_in": oplora_cfg.eps_in * 0.01,
+            "lmbd_out": oplora_cfg.eps_out * 0.01,
             "clip_scale": 1.0,
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
@@ -247,7 +250,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
 
             # grad_weight = grad_output.T @ inputs
             lora_rank = weight_in.shape[0]
-            momentum_rank = round(lora_rank * 1.5)
+            momentum_rank = round(lora_rank * 1)
 
             # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
             if "momentum_buffer_in" not in pstate:
@@ -274,7 +277,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 grad_weight_in.add_(precond_buf_in.mul(alpha))
                 grad_weight_out.add_(precond_buf_out.mul(alpha))
 
-            # Estimate next momentum from: alpha * low_rank_momentum + grad_weight
+            # Estimate momentum update from: alpha * low_rank_momentum + grad_weight
             (
                 _, _, momentum_in_wd, momentum_out_wd, momentum_delta_in, momentum_delta_out
             ) = subspace_iteration(
@@ -283,7 +286,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 inputs,
                 grad_output,
                 -1.0,
-                **subspace_iteration_kwargs
+                **mom_subspace_iteration_kwargs
             )
             pstate["momentum_buffer_in"].copy_(momentum_in_wd.add(momentum_delta_in))
             pstate["momentum_buffer_out"].copy_(momentum_out_wd.add(momentum_delta_out))
