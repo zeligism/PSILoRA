@@ -5,8 +5,11 @@ from .utils import safe_inv
 MOMENTUM_PROJ = True  # Theoretically speaking, True is correct
 DEBUG_MODE = None
 # DEBUG_MODE = "svd"
-ALPHA = 0.8
 
+ALPHA = 0.9
+# OPLORA_DTYPE = None
+
+# ALPHA = 0.8
 # python -m src.run_simple dataset=linear model=linear num_epochs=20 identifier=hello optimizer=sgd lr=0.1 momentum=1e-8 method=oplora_8
 
 # The following is a reference implementation for inverse-free weight decay
@@ -207,37 +210,48 @@ class OPLoRALinearFunction(torch.autograd.Function):
         inputs = inputs.view(-1, inputs_shape[-1])
         grad_output = grad_output.view(-1, grad_output_shape[-1])
 
-        # # TODO: is this necessary?
-        # if OPLORA_DTYPE:
-        #     inputs = inputs.to(OPLORA_DTYPE)
-        #     grad_output = grad_output.to(OPLORA_DTYPE)
-        #     weight_in = weight_in.to(OPLORA_DTYPE)
-        #     weight_out = weight_out.to(OPLORA_DTYPE)
-        # else:
-        #     inputs = inputs.to(weight_in.dtype)
-        #     grad_output = grad_output.to(weight_in.dtype)
+        # TODO: is this necessary?
+        if OPLORA_DTYPE:
+            inputs = inputs.to(OPLORA_DTYPE)
+            grad_output = grad_output.to(OPLORA_DTYPE)
+            weight_in = weight_in.to(OPLORA_DTYPE)
+            weight_out = weight_out.to(OPLORA_DTYPE)
+        else:
+            inputs = inputs.to(weight_in.dtype)
+            grad_output = grad_output.to(weight_in.dtype)
 
         oplora_cfg: OPLoRAConfig = ctx.oplora_config
         pstate = oplora_cfg.state_getter(weight_in)
         lr = pstate["effective_lr"]  # * oplora_cfg.get("lookahead_lr_ratio", 1.0)  XXX
         alpha = pstate.get("momentum", 0.0)
+
+        max_grad_norm = pstate["max_grad_norm"]
+        gradnorm = grad_output.norm() * inputs.norm()  # upper bound, but exact for batch_size = 1
+        clip_scale = min(1.0, max_grad_norm / gradnorm)
+
+        # clip_scale = pstate.get("clipping_scale", 1.0)
+
         if ALPHA is not None:
             alpha = ALPHA  # XXX
 
         subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd_in": oplora_cfg.eps_in * 0.01,
-            "lmbd_out": oplora_cfg.eps_out * 0.01,
-            "clip_scale": 1.0,
+            # "lmbd_in": oplora_cfg.eps_in * 0.01,
+            # "lmbd_out": oplora_cfg.eps_out * 0.01,
+            "lmbd_in": oplora_cfg.eps_in,
+            "lmbd_out": oplora_cfg.eps_out,
+            "clip_scale": clip_scale,
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
             "is_alternating": oplora_cfg.alternating,
         }
         mom_subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd_in": oplora_cfg.eps_in * 0.01,
-            "lmbd_out": oplora_cfg.eps_out * 0.01,
-            "clip_scale": 1.0,
+            # "lmbd_in": oplora_cfg.eps_in * 0.01,
+            # "lmbd_out": oplora_cfg.eps_out * 0.01,
+            "lmbd_in": oplora_cfg.eps_in,
+            "lmbd_out": oplora_cfg.eps_out,
+            "clip_scale": clip_scale,
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
             "is_alternating": oplora_cfg.alternating,
@@ -257,6 +271,8 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 pstate["momentum_buffer_in"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
             if "momentum_buffer_out" not in pstate:
                 pstate["momentum_buffer_out"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
+            buf_in = pstate["momentum_buffer_in"]
+            buf_out = pstate["momentum_buffer_out"]
 
             # Get preconditioned gradients from: low_rank_weight - lr * grad_weight
             (
@@ -271,8 +287,8 @@ class OPLoRALinearFunction(torch.autograd.Function):
             )
 
             # Get preconditioned momentum
-            precond_buf_in = (precond_in @ pstate["momentum_buffer_out"]) @ pstate["momentum_buffer_in"]
-            precond_buf_out = pstate["momentum_buffer_out"] @ (pstate["momentum_buffer_in"] @ precond_out)
+            precond_buf_in = (precond_in @ buf_out) @ buf_in
+            precond_buf_out = buf_out @ (buf_in @ precond_out)
             if ALPHA is not None:
                 grad_weight_in.add_(precond_buf_in.mul(alpha))
                 grad_weight_out.add_(precond_buf_out.mul(alpha))
@@ -281,21 +297,21 @@ class OPLoRALinearFunction(torch.autograd.Function):
             (
                 _, _, momentum_in_wd, momentum_out_wd, momentum_delta_in, momentum_delta_out
             ) = subspace_iteration(
-                pstate["momentum_buffer_in"] * alpha,
-                pstate["momentum_buffer_out"],
+                buf_in * alpha,
+                buf_out,
                 inputs,
                 grad_output,
                 -1.0,
                 **mom_subspace_iteration_kwargs
             )
-            pstate["momentum_buffer_in"].copy_(momentum_in_wd.add(momentum_delta_in))
-            pstate["momentum_buffer_out"].copy_(momentum_out_wd.add(momentum_delta_out))
+            buf_in.copy_(momentum_in_wd.add(momentum_delta_in))
+            buf_out.copy_(momentum_out_wd.add(momentum_delta_out))
 
             # XXX
             if DEBUG_MODE == "svd":
-                U, S, Vt = torch.linalg.svd((pstate["momentum_buffer_out"] @ pstate["momentum_buffer_in"]).mul(alpha).add(grad_output.T @ inputs))
-                pstate["momentum_buffer_in"].copy_(torch.diag(S[:momentum_rank]).sqrt() @ Vt[:momentum_rank, :])
-                pstate["momentum_buffer_out"].copy_(U[:, :momentum_rank] @ torch.diag(S[:momentum_rank]).sqrt())
+                U, S, Vt = torch.linalg.svd((buf_out @ buf_in).mul(alpha).add(grad_output.T @ inputs))
+                buf_in.copy_(torch.diag(S[:momentum_rank]).sqrt() @ Vt[:momentum_rank, :])
+                buf_out.copy_(U[:, :momentum_rank] @ torch.diag(S[:momentum_rank]).sqrt())
 
         if ctx.needs_input_grad[0]:
             grad_input = (grad_output @ weight_out) @ weight_in
