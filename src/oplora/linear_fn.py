@@ -2,15 +2,15 @@ import torch
 from . import OPLoRAConfig, OPLORA_DTYPE
 from .utils import safe_inv
 
-MOMENTUM_PROJ = True  # Theoretically speaking, True is correct
 DEBUG_MODE = None
 # DEBUG_MODE = "svd"
-
-ALPHA = 0.9
 # OPLORA_DTYPE = None
 
-# ALPHA = 0.8
-# python -m src.run_simple dataset=linear model=linear num_epochs=20 identifier=hello optimizer=sgd lr=0.1 momentum=1e-8 method=oplora_8
+SUBSPACE_MOMENTUM = True
+MOMENTUM_RANK_MULT = 1
+
+# Example:
+# python -m src.run_simple dataset=linear model=linear num_epochs=20 identifier=hello optimizer=sgd lr=0.2 momentum=0.75 method=oplora_8
 
 # The following is a reference implementation for inverse-free weight decay
 # if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
@@ -221,23 +221,19 @@ class OPLoRALinearFunction(torch.autograd.Function):
             grad_output = grad_output.to(weight_in.dtype)
 
         oplora_cfg: OPLoRAConfig = ctx.oplora_config
-        pstate = oplora_cfg.state_getter(weight_in)
+        pstate_in = oplora_cfg.state_getter(weight_in)
+        pstate_out = pstate = oplora_cfg.state_getter(weight_out)
+        pstate = pstate_in
         lr = pstate["effective_lr"]  # * oplora_cfg.get("lookahead_lr_ratio", 1.0)  XXX
         alpha = pstate.get("momentum", 0.0)
 
-        max_grad_norm = pstate["max_grad_norm"]
+        max_grad_norm = pstate.get("max_grad_norm", 1e+10)
         gradnorm = grad_output.norm() * inputs.norm()  # upper bound, but exact for batch_size = 1
         clip_scale = min(1.0, max_grad_norm / gradnorm)
-
         # clip_scale = pstate.get("clipping_scale", 1.0)
-
-        if ALPHA is not None:
-            alpha = ALPHA  # XXX
 
         subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            # "lmbd_in": oplora_cfg.eps_in * 0.01,
-            # "lmbd_out": oplora_cfg.eps_out * 0.01,
             "lmbd_in": oplora_cfg.eps_in,
             "lmbd_out": oplora_cfg.eps_out,
             "clip_scale": clip_scale,
@@ -247,8 +243,6 @@ class OPLoRALinearFunction(torch.autograd.Function):
         }
         mom_subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            # "lmbd_in": oplora_cfg.eps_in * 0.01,
-            # "lmbd_out": oplora_cfg.eps_out * 0.01,
             "lmbd_in": oplora_cfg.eps_in,
             "lmbd_out": oplora_cfg.eps_out,
             "clip_scale": clip_scale,
@@ -264,15 +258,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
 
             # grad_weight = grad_output.T @ inputs
             lora_rank = weight_in.shape[0]
-            momentum_rank = round(lora_rank * 1)
-
-            # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
-            if "momentum_buffer_in" not in pstate:
-                pstate["momentum_buffer_in"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
-            if "momentum_buffer_out" not in pstate:
-                pstate["momentum_buffer_out"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
-            buf_in = pstate["momentum_buffer_in"]
-            buf_out = pstate["momentum_buffer_out"]
+            momentum_rank = round(lora_rank * MOMENTUM_RANK_MULT)
 
             # Get preconditioned gradients from: low_rank_weight - lr * grad_weight
             (
@@ -286,32 +272,53 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 **subspace_iteration_kwargs
             )
 
-            # Get preconditioned momentum
-            precond_buf_in = (precond_in @ buf_out) @ buf_in
-            precond_buf_out = buf_out @ (buf_in @ precond_out)
-            if ALPHA is not None:
-                grad_weight_in.add_(precond_buf_in.mul(alpha))
-                grad_weight_out.add_(precond_buf_out.mul(alpha))
+            buf_in = pstate_in.get("momentum_buffer", None)
+            buf_out = pstate_out.get("momentum_buffer", None)
+            has_momentum = buf_in is not None and buf_out is not None
 
-            # Estimate momentum update from: alpha * low_rank_momentum + grad_weight
-            (
-                _, _, momentum_in_wd, momentum_out_wd, momentum_delta_in, momentum_delta_out
-            ) = subspace_iteration(
-                buf_in * alpha,
-                buf_out,
-                inputs,
-                grad_output,
-                -1.0,
-                **mom_subspace_iteration_kwargs
-            )
-            buf_in.copy_(momentum_in_wd.add(momentum_delta_in))
-            buf_out.copy_(momentum_out_wd.add(momentum_delta_out))
+            if SUBSPACE_MOMENTUM and has_momentum:
+                # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
+                if "momentum_buffer_factor" not in pstate_in or "momentum_buffer_factor" not in pstate_out:
+                    pstate_in["momentum_buffer_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
+                    pstate_out["momentum_buffer_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
+                buf_factor_in = pstate_in["momentum_buffer_factor"]
+                buf_factor_out = pstate_out["momentum_buffer_factor"]
 
-            # XXX
-            if DEBUG_MODE == "svd":
-                U, S, Vt = torch.linalg.svd((buf_out @ buf_in).mul(alpha).add(grad_output.T @ inputs))
-                buf_in.copy_(torch.diag(S[:momentum_rank]).sqrt() @ Vt[:momentum_rank, :])
-                buf_out.copy_(U[:, :momentum_rank] @ torch.diag(S[:momentum_rank]).sqrt())
+                # Get preconditioned low-rank momentum
+                precond_buf_in = (precond_in @ buf_factor_out) @ buf_factor_in
+                precond_buf_out = buf_factor_out @ (buf_factor_in @ precond_out)
+                buf_in.copy_(precond_buf_in)
+                buf_out.copy_(precond_buf_out)
+
+                if DEBUG_MODE == "svd":
+                    U, S, Vt = torch.linalg.svd((buf_out @ buf_in).mul(alpha).add(grad_output.T @ inputs))
+                    buf_factor_in.copy_(torch.diag(S[:momentum_rank]).sqrt() @ Vt[:momentum_rank, :])
+                    buf_factor_out.copy_(U[:, :momentum_rank] @ torch.diag(S[:momentum_rank]).sqrt())
+                else:
+                    # Estimate momentum update from: alpha * low_rank_momentum + grad_weight
+                    (
+                        _, _, momentum_in_wd, momentum_out_wd, momentum_delta_in, momentum_delta_out
+                    ) = subspace_iteration(
+                        buf_factor_in * alpha,
+                        buf_factor_out,
+                        inputs,
+                        grad_output,
+                        -1.0,
+                        **mom_subspace_iteration_kwargs
+                    )
+                    buf_factor_in.copy_(momentum_in_wd.add(momentum_delta_in))
+                    buf_factor_out.copy_(momentum_out_wd.add(momentum_delta_out))
+
+            elif has_momentum:
+                # Project momentum
+                if "prev" in pstate_in and "prev" in pstate_out:
+                    prev_in, prev_out = pstate_in["prev"], pstate_out["prev"]
+                    proj_buf_in = (precond_in @ prev_out) @ buf_in
+                    proj_buf_out = buf_out @ (prev_in @ precond_out)
+                    buf_in.copy_(proj_buf_in)
+                    buf_out.copy_(proj_buf_out)
+                pstate_in["prev"] = weight_in.clone().detach()
+                pstate_out["prev"] = weight_out.clone().detach()
 
         if ctx.needs_input_grad[0]:
             grad_input = (grad_output @ weight_out) @ weight_in
