@@ -216,8 +216,6 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
             pstate = optimizer.state[param] if hasattr (optimizer, "state") else {}
             pstate["effective_lr"] = cfg.lr
             pstate["momentum"] = cfg.momentum
-            pstate["step"] = None
-            pstate["max_grad_norm"] = None
             return pstate
 
         optim_step_args = {}
