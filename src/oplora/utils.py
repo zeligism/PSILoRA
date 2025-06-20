@@ -21,7 +21,7 @@ def safe_inv(matrix):
     except torch._C._LinAlgError:
         global printed_once
         from logging import warning
-        warning_msg = hash("Error inverting matrix!!!")
+        warning_msg = "Error inverting matrix!!!"
         if warning_msg not in printed_once:
             warning(warning_msg)
             printed_once.add(warning_msg)
