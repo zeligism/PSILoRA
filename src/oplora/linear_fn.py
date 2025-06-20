@@ -38,7 +38,6 @@ def subspace_iteration_alt(
     inputs,
     grad_output,
     lr,
-    momentum=0.0,
     num_iters=0,
     lmbd=None,
     lmbd_in=None,
@@ -111,7 +110,6 @@ def subspace_iteration_sim(
     inputs,
     grad_output,
     lr,
-    momentum=0.0,
     num_iters=0,
     lmbd=None,
     lmbd_in=None,
@@ -228,7 +226,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
         alpha = pstate.get("momentum", 0.0)
 
         max_grad_norm = pstate.get("max_grad_norm", 1e+10)
-        gradnorm = grad_output.norm() * inputs.norm()  # upper bound, but exact for batch_size = 1
+        gradnorm = grad_output.norm() * inputs.norm()  # upper bound, exact for batch_size = 1
         clip_scale = min(1.0, max_grad_norm / gradnorm)
         # clip_scale = pstate.get("clipping_scale", 1.0)
 
@@ -243,8 +241,8 @@ class OPLoRALinearFunction(torch.autograd.Function):
         }
         mom_subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd_in": oplora_cfg.eps_in,
-            "lmbd_out": oplora_cfg.eps_out,
+            "lmbd_in": 100.0,
+            "lmbd_out": 100.0,
             "clip_scale": clip_scale,
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
@@ -296,13 +294,15 @@ class OPLoRALinearFunction(torch.autograd.Function):
                     buf_factor_out.copy_(U[:, :momentum_rank] @ torch.diag(S[:momentum_rank]).sqrt())
                 else:
                     # Estimate momentum update from: alpha * low_rank_momentum + grad_weight
+                    p = 1.0
+                    dampening = 0.0
                     (
                         _, _, momentum_in_wd, momentum_out_wd, momentum_delta_in, momentum_delta_out
                     ) = subspace_iteration(
-                        buf_factor_in * alpha,
-                        buf_factor_out,
-                        inputs,
-                        grad_output,
+                        buf_factor_in * alpha ** p,
+                        buf_factor_out * alpha ** (1 - p),
+                        inputs * (1. - dampening) ** p,
+                        grad_output * (1. - dampening) ** (1 - p),
                         -1.0,
                         **mom_subspace_iteration_kwargs
                     )
