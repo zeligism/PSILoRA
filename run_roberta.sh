@@ -2,7 +2,7 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=4
+export CUDA_VISIBLE_DEVICES=7
 
 # Experiment configuration
 model=roberta
@@ -12,21 +12,21 @@ lora=oplora  # 'lora', 'oplora', or 'svd'
 num_train_epochs=3
 
 # Optim
-lr=1e-2  # 1e-2 for sgd and 5e-5 for adam
+lr=5e-3  # 1e-2 for sgd and 5e-5 for adam
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.99
 adam_epsilon=1e-8
-max_grad_norm=0
+max_grad_norm=1.0
 weight_decay=0.0
 
 # LoRA
 lora_rank=1
 lora_alpha=1
-oplora_lookahead_lr=7.7e-3
+oplora_lookahead_lr=8e-8
 oplora_lookahead_iters=2
-oplora_eps_in=3e-2
-oplora_eps_out=3e-2
+oplora_eps_in=1e-1
+oplora_eps_out=1e-1
 oplora_full_proj=true
 oplora_corrected_proj=false
 oplora_alternating=true

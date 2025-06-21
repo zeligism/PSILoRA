@@ -701,6 +701,7 @@ def main():
                     pstate = optimizer.state[param] if hasattr (optimizer, "state") else {}
 
                     pstate["effective_lr"] = self._get_learning_rate()
+                    pstate["momentum"] = training_args.momentum
                     pstate["step"] = self.state.global_step
                     pstate["max_grad_norm"] = self.args.max_grad_norm
 

@@ -11,6 +11,8 @@ MOMENTUM_RANK_MULT = 1
 
 # Example:
 # python -m src.run_simple dataset=linear model=linear num_epochs=20 identifier=hello optimizer=sgd lr=0.2 momentum=0.75 method=oplora_8
+# python -m src.run_simple dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.2 momentum=0.75 method=oplora_2
+# python -m src.run_simple dataset=cifar10 model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.2 momentum=0.75 method=oplora_2
 
 # The following is a reference implementation for inverse-free weight decay
 # if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
@@ -90,13 +92,13 @@ def subspace_iteration_alt(
         precond_input = inputs @ precond_out
         grad_weight_out = grad_output.T @ precond_input
 
-        if joint_space_correction:
-            grad_weight_in_out = precond_grad_output_T @ precond_input
-            grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
-
         if weight_decay_projection:
             crosscov_in = (weight_in @ weight_in_t.T) + eye.mul(lr * lmbd_out)
             weight_out_wd = weight_out @ (crosscov_in @ scale_in)
+
+        if joint_space_correction:
+            grad_weight_in_out = precond_grad_output_T @ precond_input
+            grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
 
         weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
     
@@ -241,8 +243,8 @@ class OPLoRALinearFunction(torch.autograd.Function):
         }
         mom_subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd_in": 100.0,
-            "lmbd_out": 100.0,
+            "lmbd_in": 1e10,
+            "lmbd_out": 1e10,
             "clip_scale": clip_scale,
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
@@ -306,8 +308,8 @@ class OPLoRALinearFunction(torch.autograd.Function):
                         -1.0,
                         **mom_subspace_iteration_kwargs
                     )
-                    buf_factor_in.copy_(momentum_in_wd.add(momentum_delta_in))
-                    buf_factor_out.copy_(momentum_out_wd.add(momentum_delta_out))
+                    buf_factor_in.copy_(momentum_in_wd).add_(momentum_delta_in)
+                    buf_factor_out.copy_(momentum_out_wd).add_(momentum_delta_out)
 
             elif has_momentum:
                 # Project momentum
