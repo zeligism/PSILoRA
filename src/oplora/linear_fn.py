@@ -9,6 +9,45 @@ DEBUG_MODE = None
 SUBSPACE_MOMENTUM = True
 MOMENTUM_RANK_MULT = 1
 
+DEBUG = False
+
+
+def redistribute_scale_L(L, R, eps=1e-10, inplace=False):
+    eye = torch.eye(L.shape[1]).to(L).mul(eps)
+
+    # Compute scale
+    scale = L.T @ L
+    scale_sqrt = torch.linalg.cholesky(scale.add(eye))
+    scale_sqrt_inv = torch.linalg.inv(scale_sqrt)
+
+    # Rescale L and R
+    L_rescaled = L @ scale_sqrt_inv
+    R_rescaled = R @ scale_sqrt.T
+    if inplace:
+        L.copy_(L_rescaled)
+        R.copy_(R_rescaled)
+
+    return L_rescaled, R_rescaled
+
+
+def redistribute_scale(L, R, eps=1e-10, inplace=False):
+    eye = torch.eye(L.shape[1]).to(L).mul(eps)
+
+    # Compute scale
+    scale = 0.5 * (L.T @ L + R.T @ R)
+    scale_sqrt = torch.linalg.cholesky(scale.add(eye))
+    scale_sqrt_inv = torch.linalg.inv(scale_sqrt)
+
+    # Rescale L and R
+    L_rescaled = L @ scale_sqrt_inv
+    R_rescaled = R @ scale_sqrt_inv
+    if inplace:
+        L.copy_(L_rescaled)
+        R.copy_(R_rescaled)
+
+    return L_rescaled, R_rescaled
+
+
 # Example:
 # python -m src.run_simple dataset=linear model=linear num_epochs=20 identifier=hello optimizer=sgd lr=0.2 momentum=0.75 method=oplora_8
 # python -m src.run_simple dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_2
@@ -41,6 +80,8 @@ def subspace_iteration_alt(
     grad_output,
     lr,
     mul_decay=1.0,
+    is_proximal_reg=True,
+    start_turn="in",
     num_iters=0,
     lmbd=None,
     lmbd_in=None,
@@ -69,39 +110,61 @@ def subspace_iteration_alt(
     grad_weight_out = None
     eye = torch.eye(weight_in.shape[0]).to(weight_in)  # I_r
 
-    for i in range(num_iters + 1):
-        # ---------- Weight in ---------- #
-        scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr * lmbd_in))
-        precond_in = scale_out @ weight_out_t.T
-        precond_grad_output_T = precond_in @ grad_output.T
-        grad_weight_in = precond_grad_output_T @ inputs
+    def _debug(*args, prefix=""):
+        max_norm = 1e+8
+        norms = [x.norm().item() if isinstance(x, torch.Tensor) else x for x in args]
+        means = [x.mean().item() if isinstance(x, torch.Tensor) else x for x in args]
+        maxs = [x.abs().max().item() if isinstance(x, torch.Tensor) else x for x in args]
+        if any(norm > max_norm for norm in norms):
+            print(prefix, norms)
+            print(prefix, means)
+            print(prefix, maxs)
+            if "q" == input("Very large norm detected, press enter to continue..."):
+                exit(1)
 
-        if weight_decay_projection:
-            crosscov_out = (weight_out_t.T @ weight_out.mul(mul_decay)) + eye.mul(lr * lmbd_in)
-            weight_in_wd = (scale_out @ crosscov_out) @ weight_in
+    for i in range(2*(num_iters + 1)):
+        if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
+            # ---------- Weight in ---------- #
+            scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr * lmbd_in))
+            precond_in = scale_out @ weight_out_t.T
+            precond_grad_output_T = precond_in @ grad_output.T
+            grad_weight_in = precond_grad_output_T @ inputs
 
-        if joint_space_correction and grad_weight_out is not None:
-            # NOTE: 'precond_input' must be defined before 'grad_weight_out' (see below)
-            grad_weight_in_out = precond_grad_output_T @ precond_input
-            grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
+            if weight_decay_projection:
+                crosscov_out = (weight_out_t.T @ weight_out.mul(mul_decay))
+                if is_proximal_reg:
+                    crosscov_out.add_(eye.mul(lr * lmbd_in))
+                weight_in_wd = (scale_out @ crosscov_out) @ weight_in
 
-        weight_in_t = weight_in_wd.sub(grad_weight_in, alpha=lr * clip_scale)
+            if joint_space_correction and grad_weight_out is not None:
+                grad_weight_in_out = precond_grad_output_T @ precond_input
+                grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
 
-        # ---------- Weight out ---------- #
-        scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr * lmbd_out))
-        precond_out = weight_in_t.T @ scale_in
-        precond_input = inputs @ precond_out
-        grad_weight_out = grad_output.T @ precond_input
+            weight_in_t = weight_in_wd.sub(grad_weight_in, alpha=lr * clip_scale)
+            if DEBUG:
+                _debug(scale_out, precond_in, precond_grad_output_T, grad_weight_in, crosscov_out, weight_in_wd, weight_in_t,
+                    prefix=f"{i}: in" + " (mom)" if mul_decay != 1.0 else "")
+        else:
+            # ---------- Weight out ---------- #
+            scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr * lmbd_out))
+            precond_out = weight_in_t.T @ scale_in
+            precond_input = inputs @ precond_out
+            grad_weight_out = grad_output.T @ precond_input
 
-        if weight_decay_projection:
-            crosscov_in = (weight_in.mul(mul_decay) @ weight_in_t.T) + eye.mul(lr * lmbd_out)
-            weight_out_wd = weight_out @ (crosscov_in @ scale_in)
+            if weight_decay_projection:
+                crosscov_in = (weight_in.mul(mul_decay) @ weight_in_t.T)
+                if is_proximal_reg:
+                    crosscov_in.add_(eye.mul(lr * lmbd_in))
+                weight_out_wd = weight_out @ (crosscov_in @ scale_in)
 
-        if joint_space_correction:
-            grad_weight_in_out = precond_grad_output_T @ precond_input
-            grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
+            if joint_space_correction and grad_weight_in is not None:
+                grad_weight_in_out = precond_grad_output_T @ precond_input
+                grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
 
-        weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
+            weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
+            if DEBUG:
+                _debug(scale_in, precond_out, precond_input, grad_weight_out, crosscov_in, weight_out_wd, weight_out_t,
+                    prefix=f"{i}: out" + " (mom)" if mul_decay != 1.0 else "")
     
     return precond_in, precond_out, weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
 
@@ -211,7 +274,6 @@ class OPLoRALinearFunction(torch.autograd.Function):
         inputs = inputs.view(-1, inputs_shape[-1])
         grad_output = grad_output.view(-1, grad_output_shape[-1])
 
-        # TODO: is this necessary?
         if OPLORA_DTYPE:
             inputs = inputs.to(OPLORA_DTYPE)
             grad_output = grad_output.to(OPLORA_DTYPE)
@@ -228,7 +290,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
         lr = pstate["effective_lr"]  # * oplora_cfg.get("lookahead_lr_ratio", 1.0)  XXX
         alpha = pstate.get("momentum", 0.0)
 
-        max_grad_norm = pstate.get("max_grad_norm", 1e+10)
+        max_grad_norm = pstate.get("max_grad_norm", float("inf"))
         gradnorm = grad_output.norm() * inputs.norm()  # upper bound, exact for batch_size = 1
         clip_scale = min(1.0, max_grad_norm / gradnorm)
         # clip_scale = pstate.get("clipping_scale", 1.0)
@@ -241,14 +303,17 @@ class OPLoRALinearFunction(torch.autograd.Function):
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
             "is_alternating": oplora_cfg.alternating,
+            "start_turn": "in",
         }
         mom_subspace_iteration_kwargs = {
             "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd": 1e-10,
+            "lmbd": 1e-5,
             "clip_scale": clip_scale,
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
             "is_alternating": oplora_cfg.alternating,
+            # "is_proximal_reg": False,
+            "start_turn": "in",
         }
 
 
@@ -278,8 +343,10 @@ class OPLoRALinearFunction(torch.autograd.Function):
 
             # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
             if "momentum_buffer_factor" not in pstate_in or "momentum_buffer_factor" not in pstate_out:
-                pstate_in["momentum_buffer_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** 0.5)
+                pstate_in["momentum_buffer_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
                 pstate_out["momentum_buffer_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
+                # pstate_in["momentum_buffer_factor"] = torch.zeros(momentum_rank, weight_in.shape[1]).to(weight_in)
+                # pstate_out["momentum_buffer_factor"] = torch.randn(weight_out.shape[0], momentum_rank).to(weight_out).mul(weight_out.shape[0] ** -0.5)
             buf_factor_in = pstate_in["momentum_buffer_factor"]
             buf_factor_out = pstate_out["momentum_buffer_factor"]
 
@@ -297,6 +364,15 @@ class OPLoRALinearFunction(torch.autograd.Function):
 
                     # Estimate momentum update from: alpha * low_rank_momentum + grad_weight
                     dampening = 0.0
+                    if DEBUG:
+                        print(1,
+                            precond_in.norm().item(), precond_out.norm().item(),
+                            buf_factor_in.norm().item(), buf_factor_out.norm().item(),  # buf_factor_out increases suddenly
+                        )
+                        print(2,
+                            (buf_factor_out @ buf_factor_in).norm().item(),
+                            precond_buf_in.norm().item(), precond_buf_out.norm().item(),
+                        )
                     (
                         _, _, buf_factor_in_wd, buf_factor_out_wd, buf_factor_in_delta, buf_factor_out_delta
                     ) = subspace_iteration(
@@ -309,8 +385,25 @@ class OPLoRALinearFunction(torch.autograd.Function):
                         **mom_subspace_iteration_kwargs
                     )
 
+                    buf_factor_in_prev = buf_factor_in.clone()
+                    buf_factor_out_prev = buf_factor_out.clone()
                     buf_factor_in.copy_(buf_factor_in_wd).sub_(buf_factor_in_delta, alpha=clip_scale * -(1. - dampening))
                     buf_factor_out.copy_(buf_factor_out_wd).sub_(buf_factor_out_delta, alpha=clip_scale * -(1. - dampening))
+
+                    if not (1e-4 <= buf_factor_in.norm() / buf_factor_out.norm().add(1e-10) <= 1e4):
+                        print("Warning: norms of buf_factor_in and buf_factor_out are not balanced:",
+                              buf_factor_in.norm().item(), buf_factor_out.norm().add(1e-10).item())
+                        print("Rescaling the factors to balance their norms.")
+                        try:
+                            redistribute_scale(buf_factor_out, buf_factor_in.T, inplace=True)
+                        except torch._C._LinAlgError:
+                            print("Failed to redistribute scale, rolling back to previous factors.")
+                            buf_factor_in.copy_(buf_factor_in_prev)
+                            buf_factor_out.copy_(buf_factor_out_prev)
+                    else:
+                        del buf_factor_in_prev
+                        del buf_factor_out_prev
+
                     # print((
                     #     buf_factor_in.norm().item(),
                     #     buf_factor_in_wd.norm().item(),
