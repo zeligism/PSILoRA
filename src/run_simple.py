@@ -19,7 +19,7 @@ from src.basic_trainer import BasicTrainer
 from src.models import get_model, get_linear_module
 from src.utils import Metrics, accuracy
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+os.environ["CUDA_VISIBLE_DEVICES"] = "2"
 
 logger = logging.getLogger(__name__)
 

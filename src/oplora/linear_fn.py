@@ -1,3 +1,15 @@
+# Example:
+# python -m src.run_simple dataset=linear model=linear num_epochs=20 identifier=hello optimizer=sgd lr=0.2 momentum=0.75 method=oplora_8
+# python -m src.run_simple dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_2
+# python -m src.run_simple dataset=cifar10 model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_2
+
+# The following is a reference implementation for inverse-free weight decay
+# if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
+#     decay_in = (weight_out_t.T @ weight_out_t.sub(weight_out)) @ weight_in
+#     decay_out = weight_out @ (weight_in_t.sub(weight_in) @ weight_in_t.T)
+#     weight_in_wd = weight_in.sub(decay_in, alpha=1. / oplora_cfg.eps_in)
+#     weight_out_wd = weight_out.sub(decay_out, alpha=1. / oplora_cfg.eps_out)
+
 import torch
 from . import OPLoRAConfig, OPLORA_DTYPE
 from .utils import safe_inv
@@ -48,19 +60,6 @@ def redistribute_scale(L, R, eps=1e-10, inplace=False):
     return L_rescaled, R_rescaled
 
 
-# Example:
-# python -m src.run_simple dataset=linear model=linear num_epochs=20 identifier=hello optimizer=sgd lr=0.2 momentum=0.75 method=oplora_8
-# python -m src.run_simple dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_2
-# python -m src.run_simple dataset=cifar10 model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_2
-
-# The following is a reference implementation for inverse-free weight decay
-# if INVERSE_FREE_WD and oplora_cfg.eps_in >= 1 and oplora_cfg.eps_out >= 1:
-#     decay_in = (weight_out_t.T @ weight_out_t.sub(weight_out)) @ weight_in
-#     decay_out = weight_out @ (weight_in_t.sub(weight_in) @ weight_in_t.T)
-#     weight_in_wd = weight_in.sub(decay_in, alpha=1. / oplora_cfg.eps_in)
-#     weight_out_wd = weight_out.sub(decay_out, alpha=1. / oplora_cfg.eps_out)
-
-
 def subspace_iteration(
     *args,
     is_alternating=True,
@@ -73,12 +72,65 @@ def subspace_iteration(
 
 
 @torch.no_grad()
+def low_rank_sum(
+    factors: list[tuple[torch.Tensor, torch.Tensor]],
+    coefficients: list[float] | None = None,
+    start_turn="in",
+    num_iters=0,
+    lmbd=None,
+    lmbd_in=None,
+    lmbd_out=None,
+    ) -> tuple[torch.Tensor]:
+    # Handle choice of weight decay param
+    assert (
+        lmbd is not None or (lmbd_in is not None and lmbd_out is not None)
+    ), "either lmbd or (lmbd_in, lmbd_out) should be given."
+    if lmbd_in is None or lmbd_out is None:
+        lmbd_in = lmbd
+        lmbd_out = lmbd
+    
+    num_factors = len(factors)
+    assert num_factors >= 2, "factors must be a list of at least two tuples (weight_in, weight_out)"
+
+    if coefficients is None:
+        coefficients = [1.0] * num_factors
+    assert len(coefficients) == num_factors, "coefficients must match the number of factors"
+
+    # Pay extra attention to the _t suffix, these are the lookahead weights
+    weight_in, weight_out = factors[0]
+    weight_in_t, weight_out_t = factors[0]
+    rank = weight_in_t.shape[0]
+    eye = torch.eye(rank).to(weight_in_t)
+
+    for i in range(2 * (num_iters + 1)):
+        if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
+            # ---------- Weight in ---------- #
+            scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lmbd_in))
+            proj_weight_in = weight_in.mul(lmbd_in)
+            for coeff, (factor_in, factor_out) in zip(coefficients, factors):
+                proj_weight_in.add_(coeff * (weight_out_t.T @ factor_out) @ factor_in)
+            weight_in_t = scale_out @ proj_weight_in
+            del proj_weight_in
+
+        else:
+            # ---------- Weight out ---------- #
+            scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lmbd_out))
+            proj_weight_out = weight_out.mul(lmbd_in)
+            for coeff, (factor_in, factor_out) in zip(coefficients, factors):
+                proj_weight_out.add_(coeff * factor_out @ (factor_in @ weight_in_t.T))
+            weight_out_t = proj_weight_out @ scale_in
+            del proj_weight_out
+
+    return weight_in_t, weight_out_t
+
+
+@torch.no_grad()
 def subspace_iteration_alt(
     weight_in,
     weight_out,
     inputs,
     grad_output,
-    lr,
+    lr=1.0,
     mul_decay=1.0,
     is_proximal_reg=True,
     start_turn="in",
@@ -141,6 +193,7 @@ def subspace_iteration_alt(
                 grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
 
             weight_in_t = weight_in_wd.sub(grad_weight_in, alpha=lr * clip_scale)
+
             if DEBUG:
                 _debug(scale_out, precond_in, precond_grad_output_T, grad_weight_in, crosscov_out, weight_in_wd, weight_in_t,
                     prefix=f"{i}: in" + " (mom)" if mul_decay != 1.0 else "")
@@ -162,6 +215,7 @@ def subspace_iteration_alt(
                 grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
 
             weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
+
             if DEBUG:
                 _debug(scale_in, precond_out, precond_input, grad_weight_out, crosscov_in, weight_out_wd, weight_out_t,
                     prefix=f"{i}: out" + " (mom)" if mul_decay != 1.0 else "")
@@ -345,10 +399,14 @@ class OPLoRALinearFunction(torch.autograd.Function):
             if "momentum_buffer_factor" not in pstate_in or "momentum_buffer_factor" not in pstate_out:
                 pstate_in["momentum_buffer_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
                 pstate_out["momentum_buffer_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
+                pstate_in["momentum_residual_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
+                pstate_out["momentum_residual_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
                 # pstate_in["momentum_buffer_factor"] = torch.zeros(momentum_rank, weight_in.shape[1]).to(weight_in)
                 # pstate_out["momentum_buffer_factor"] = torch.randn(weight_out.shape[0], momentum_rank).to(weight_out).mul(weight_out.shape[0] ** -0.5)
             buf_factor_in = pstate_in["momentum_buffer_factor"]
             buf_factor_out = pstate_out["momentum_buffer_factor"]
+            res_factor_in = pstate_in["momentum_residual_factor"]
+            res_factor_out = pstate_out["momentum_residual_factor"]
 
             if SUBSPACE_MOMENTUM and has_momentum:
                 if DEBUG_MODE == "svd":
@@ -362,56 +420,48 @@ class OPLoRALinearFunction(torch.autograd.Function):
                     buf_in.copy_(precond_buf_in)
                     buf_out.copy_(precond_buf_out)
 
-                    # Estimate momentum update from: alpha * low_rank_momentum + grad_weight
+                    # Estimate momentum update from: alpha * low_rank_momentum + grad_weight + residual
                     dampening = 0.0
-                    if DEBUG:
-                        print(1,
-                            precond_in.norm().item(), precond_out.norm().item(),
-                            buf_factor_in.norm().item(), buf_factor_out.norm().item(),  # buf_factor_out increases suddenly
-                        )
-                        print(2,
-                            (buf_factor_out @ buf_factor_in).norm().item(),
-                            precond_buf_in.norm().item(), precond_buf_out.norm().item(),
-                        )
-                    (
-                        _, _, buf_factor_in_wd, buf_factor_out_wd, buf_factor_in_delta, buf_factor_out_delta
-                    ) = subspace_iteration(
-                        buf_factor_in,
-                        buf_factor_out,
-                        inputs,
-                        grad_output,
-                        -(1. - dampening),
-                        mul_decay=alpha,
-                        **mom_subspace_iteration_kwargs
+                    buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+                        factors=[
+                            (buf_factor_in, buf_factor_out),
+                            (inputs, grad_output.T * clip_scale),
+                            (res_factor_in, res_factor_out),
+                        ],
+                        coefficients=[
+                            alpha,
+                            1.0 - dampening,
+                            1.0,
+                        ],
+                        num_iters=oplora_cfg.lookahead_iters,
+                        lmbd=1e-4,
                     )
 
-                    buf_factor_in_prev = buf_factor_in.clone()
-                    buf_factor_out_prev = buf_factor_out.clone()
-                    buf_factor_in.copy_(buf_factor_in_wd).sub_(buf_factor_in_delta, alpha=clip_scale * -(1. - dampening))
-                    buf_factor_out.copy_(buf_factor_out_wd).sub_(buf_factor_out_delta, alpha=clip_scale * -(1. - dampening))
+                    # Estimate residual from low rank sum:
+                    # alpha * low_rank_momentum + grad_weight + residual - low_rank_momentum_next
+                    dampening = 0.0
+                    res_factor_in_next, res_factor_out_next = low_rank_sum(
+                        factors=[
+                            (res_factor_in, res_factor_out),
+                            (buf_factor_in, buf_factor_out),
+                            (inputs, grad_output.T * clip_scale),
+                            (buf_factor_in_next, buf_factor_out_next),
+                        ],
+                        coefficients=[
+                            1.0,
+                            alpha,
+                            1.0 - dampening,
+                            -1.0,
+                        ],
+                        num_iters=oplora_cfg.lookahead_iters,
+                        lmbd=1e-4,
+                    )
 
-                    if not (1e-4 <= buf_factor_in.norm() / buf_factor_out.norm().add(1e-10) <= 1e4):
-                        print("Warning: norms of buf_factor_in and buf_factor_out are not balanced:",
-                              buf_factor_in.norm().item(), buf_factor_out.norm().add(1e-10).item())
-                        print("Rescaling the factors to balance their norms.")
-                        try:
-                            redistribute_scale(buf_factor_out, buf_factor_in.T, inplace=True)
-                        except torch._C._LinAlgError:
-                            print("Failed to redistribute scale, rolling back to previous factors.")
-                            buf_factor_in.copy_(buf_factor_in_prev)
-                            buf_factor_out.copy_(buf_factor_out_prev)
-                    else:
-                        del buf_factor_in_prev
-                        del buf_factor_out_prev
-
-                    # print((
-                    #     buf_factor_in.norm().item(),
-                    #     buf_factor_in_wd.norm().item(),
-                    #     buf_factor_in_delta.norm().item(),
-                    #     buf_factor_out.norm().item(),
-                    #     buf_factor_out_wd.norm().item(),
-                    #     buf_factor_out_delta.norm().item()
-                    # ))
+                    # Update momentum and residuals
+                    buf_factor_in.copy_(buf_factor_in_next)
+                    buf_factor_out.copy_(buf_factor_out_next)
+                    res_factor_in.copy_(res_factor_in_next)
+                    res_factor_out.copy_(res_factor_out_next)
 
             elif has_momentum:
                 # Project momentum
