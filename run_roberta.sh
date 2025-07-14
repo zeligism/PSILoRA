@@ -17,12 +17,12 @@ momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.99
 adam_epsilon=1e-8
-max_grad_norm=10.0
+max_grad_norm=1.0
 weight_decay=0.0
 
 # LoRA
-lora_rank=8
-lora_alpha=8
+lora_rank=1
+lora_alpha=1
 oplora_lookahead_lr=8e-88
 oplora_lookahead_iters=2
 oplora_eps_in=1e-2

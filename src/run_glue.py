@@ -704,6 +704,7 @@ def main():
                     pstate["momentum"] = training_args.momentum
                     pstate["step"] = self.state.global_step
                     pstate["max_grad_norm"] = self.args.max_grad_norm
+                    self.args.max_grad_norm = 0.0
 
                     # # look for last gradnorm, crude hack
                     # max_grad_norm = self.args.max_grad_norm

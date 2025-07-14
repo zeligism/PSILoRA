@@ -353,20 +353,10 @@ class OPLoRALinearFunction(torch.autograd.Function):
             "num_iters": oplora_cfg.lookahead_iters,
             "lmbd_in": oplora_cfg.eps_in,
             "lmbd_out": oplora_cfg.eps_out,
-            "clip_scale": clip_scale,
+            # "clip_scale": clip_scale,
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
             "is_alternating": oplora_cfg.alternating,
-            "start_turn": "in",
-        }
-        mom_subspace_iteration_kwargs = {
-            "num_iters": oplora_cfg.lookahead_iters,
-            "lmbd": 1e-5,
-            "clip_scale": clip_scale,
-            "weight_decay_projection": oplora_cfg.full_proj,
-            "joint_space_correction": oplora_cfg.corrected_proj,
-            "is_alternating": oplora_cfg.alternating,
-            # "is_proximal_reg": False,
             "start_turn": "in",
         }
 
@@ -387,7 +377,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 weight_out,
                 inputs,
                 grad_output,
-                lr,
+                lr * clip_scale,
                 **subspace_iteration_kwargs
             )
 
@@ -420,41 +410,40 @@ class OPLoRALinearFunction(torch.autograd.Function):
                     buf_in.copy_(precond_buf_in)
                     buf_out.copy_(precond_buf_out)
 
-                    # Estimate momentum update from: alpha * low_rank_momentum + grad_weight + residual
                     dampening = 0.0
+
+                    # low_rank_momentum <- alpha * low_rank_momentum + grad_weight + residual
                     buf_factor_in_next, buf_factor_out_next = low_rank_sum(
                         factors=[
                             (buf_factor_in, buf_factor_out),
-                            (inputs, grad_output.T * clip_scale),
+                            (inputs, grad_output.T),
                             (res_factor_in, res_factor_out),
                         ],
                         coefficients=[
                             alpha,
-                            1.0 - dampening,
+                            (1.0 - dampening) * clip_scale,
                             1.0,
                         ],
                         num_iters=oplora_cfg.lookahead_iters,
-                        lmbd=1e-4,
+                        lmbd=1e-3,
                     )
-
-                    # Estimate residual from low rank sum:
-                    # alpha * low_rank_momentum + grad_weight + residual - low_rank_momentum_next
-                    dampening = 0.0
+                    
+                    # residual <- residual + alpha * low_rank_momentum + grad_weight - low_rank_momentum_next
                     res_factor_in_next, res_factor_out_next = low_rank_sum(
                         factors=[
                             (res_factor_in, res_factor_out),
                             (buf_factor_in, buf_factor_out),
-                            (inputs, grad_output.T * clip_scale),
+                            (inputs, grad_output.T),
                             (buf_factor_in_next, buf_factor_out_next),
                         ],
                         coefficients=[
                             1.0,
                             alpha,
-                            1.0 - dampening,
+                            (1.0 - dampening) * clip_scale,
                             -1.0,
                         ],
                         num_iters=oplora_cfg.lookahead_iters,
-                        lmbd=1e-4,
+                        lmbd=1e-3,
                     )
 
                     # Update momentum and residuals
@@ -483,7 +472,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
 
         # TODO: differentiate between oplora_0 and preconditioned lora
         # Apply full_proj / weight decay to weights (in place)
-        if subspace_iteration_kwargs["weight_decay_projection"]:
+        if oplora_cfg.full_proj:
             weight_in.copy_(weight_in_wd)
             weight_out.copy_(weight_out_wd)
 
