@@ -353,7 +353,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
             "num_iters": oplora_cfg.lookahead_iters,
             "lmbd_in": oplora_cfg.eps_in,
             "lmbd_out": oplora_cfg.eps_out,
-            # "clip_scale": clip_scale,
+            "clip_scale": clip_scale,
             "weight_decay_projection": oplora_cfg.full_proj,
             "joint_space_correction": oplora_cfg.corrected_proj,
             "is_alternating": oplora_cfg.alternating,
@@ -377,7 +377,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 weight_out,
                 inputs,
                 grad_output,
-                lr * clip_scale,
+                lr,  # lr affects lmbd, so can't multiply by clip_scale here
                 **subspace_iteration_kwargs
             )
 
