@@ -425,9 +425,9 @@ class OPLoRALinearFunction(torch.autograd.Function):
                             1.0,
                         ],
                         num_iters=oplora_cfg.lookahead_iters,
-                        lmbd=1e-3,
+                        lmbd=1e-4,
                     )
-                    
+
                     # residual <- residual + alpha * low_rank_momentum + grad_weight - low_rank_momentum_next
                     res_factor_in_next, res_factor_out_next = low_rank_sum(
                         factors=[
@@ -443,7 +443,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
                             -1.0,
                         ],
                         num_iters=oplora_cfg.lookahead_iters,
-                        lmbd=1e-3,
+                        lmbd=1e-4,
                     )
 
                     # Update momentum and residuals

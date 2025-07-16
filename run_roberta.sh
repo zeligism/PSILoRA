@@ -12,7 +12,7 @@ lora=oplora  # 'lora', 'oplora', or 'svd'
 num_train_epochs=3
 
 # Optim
-lr=10e-3  # 1e-2 for sgd and 5e-5 for adam
+lr=5e-3  # 1e-2 for sgd and 5e-5 for adam
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.99
@@ -24,9 +24,9 @@ weight_decay=0.0
 lora_rank=1
 lora_alpha=1
 oplora_lookahead_lr=8e-88
-oplora_lookahead_iters=2
-oplora_eps_in=1e-2
-oplora_eps_out=1e-2
+oplora_lookahead_iters=1
+oplora_eps_in=1e-3
+oplora_eps_out=1e-3
 oplora_full_proj=true
 oplora_corrected_proj=false
 oplora_alternating=true
