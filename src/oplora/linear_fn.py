@@ -12,7 +12,7 @@
 
 import torch
 from . import OPLoRAConfig, OPLORA_DTYPE
-from .utils import safe_inv
+from .utils import safe_inv, subspace_iteration, low_rank_sum
 
 DEBUG_MODE = None
 # DEBUG_MODE = "svd"
@@ -22,267 +22,6 @@ SUBSPACE_MOMENTUM = True
 MOMENTUM_RANK_MULT = 1
 
 DEBUG = False
-
-
-def redistribute_scale_L(L, R, eps=1e-10, inplace=False):
-    eye = torch.eye(L.shape[1]).to(L).mul(eps)
-
-    # Compute scale
-    scale = L.T @ L
-    scale_sqrt = torch.linalg.cholesky(scale.add(eye))
-    scale_sqrt_inv = torch.linalg.inv(scale_sqrt)
-
-    # Rescale L and R
-    L_rescaled = L @ scale_sqrt_inv
-    R_rescaled = R @ scale_sqrt.T
-    if inplace:
-        L.copy_(L_rescaled)
-        R.copy_(R_rescaled)
-
-    return L_rescaled, R_rescaled
-
-
-def redistribute_scale(L, R, eps=1e-10, inplace=False):
-    eye = torch.eye(L.shape[1]).to(L).mul(eps)
-
-    # Compute scale
-    scale = 0.5 * (L.T @ L + R.T @ R)
-    scale_sqrt = torch.linalg.cholesky(scale.add(eye))
-    scale_sqrt_inv = torch.linalg.inv(scale_sqrt)
-
-    # Rescale L and R
-    L_rescaled = L @ scale_sqrt_inv
-    R_rescaled = R @ scale_sqrt_inv
-    if inplace:
-        L.copy_(L_rescaled)
-        R.copy_(R_rescaled)
-
-    return L_rescaled, R_rescaled
-
-
-def subspace_iteration(
-    *args,
-    is_alternating=True,
-    **kwargs
-    ) -> tuple[torch.Tensor]:
-    if is_alternating:
-        return subspace_iteration_alt(*args, **kwargs)
-    else:
-        return subspace_iteration_sim(*args, **kwargs)
-
-
-@torch.no_grad()
-def low_rank_sum(
-    factors: list[tuple[torch.Tensor, torch.Tensor]],
-    coefficients: list[float] | None = None,
-    start_turn="in",
-    num_iters=0,
-    lmbd=None,
-    lmbd_in=None,
-    lmbd_out=None,
-    ) -> tuple[torch.Tensor]:
-    # Handle choice of weight decay param
-    assert (
-        lmbd is not None or (lmbd_in is not None and lmbd_out is not None)
-    ), "either lmbd or (lmbd_in, lmbd_out) should be given."
-    if lmbd_in is None or lmbd_out is None:
-        lmbd_in = lmbd
-        lmbd_out = lmbd
-    
-    num_factors = len(factors)
-    assert num_factors >= 2, "factors must be a list of at least two tuples (weight_in, weight_out)"
-
-    if coefficients is None:
-        coefficients = [1.0] * num_factors
-    assert len(coefficients) == num_factors, "coefficients must match the number of factors"
-
-    # Pay extra attention to the _t suffix, these are the lookahead weights
-    weight_in, weight_out = factors[0]
-    weight_in_t, weight_out_t = factors[0]
-    rank = weight_in_t.shape[0]
-    eye = torch.eye(rank).to(weight_in_t)
-
-    for i in range(2 * (num_iters + 1)):
-        if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
-            # ---------- Weight in ---------- #
-            scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lmbd_in))
-            proj_weight_in = weight_in.mul(lmbd_in)
-            for coeff, (factor_in, factor_out) in zip(coefficients, factors):
-                proj_weight_in.add_(coeff * (weight_out_t.T @ factor_out) @ factor_in)
-            weight_in_t = scale_out @ proj_weight_in
-            del proj_weight_in
-
-        else:
-            # ---------- Weight out ---------- #
-            scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lmbd_out))
-            proj_weight_out = weight_out.mul(lmbd_in)
-            for coeff, (factor_in, factor_out) in zip(coefficients, factors):
-                proj_weight_out.add_(coeff * factor_out @ (factor_in @ weight_in_t.T))
-            weight_out_t = proj_weight_out @ scale_in
-            del proj_weight_out
-
-    return weight_in_t, weight_out_t
-
-
-@torch.no_grad()
-def subspace_iteration_alt(
-    weight_in,
-    weight_out,
-    inputs,
-    grad_output,
-    lr=1.0,
-    mul_decay=1.0,
-    is_proximal_reg=True,
-    start_turn="in",
-    num_iters=0,
-    lmbd=None,
-    lmbd_in=None,
-    lmbd_out=None,
-    clip_scale=1.0,
-    weight_decay_projection=True,
-    joint_space_correction=False,
-    ) -> tuple[torch.Tensor]:
-    # Handle choice of weight decay param
-    assert (
-        lmbd is not None or (lmbd_in is not None and lmbd_out is not None)
-    ), "either lmbd or (lmbd_in, lmbd_out) should be given."
-    if lmbd_in is None or lmbd_out is None:
-        lmbd_in = lmbd
-        lmbd_out = lmbd
-
-    # Pay extra attention to the _t suffix, these are the lookahead weights
-    weight_in_t = weight_in
-    weight_out_t = weight_out
-
-    # We will apply weight decay projection to the _initial_ weights
-    weight_in_wd = weight_in
-    weight_out_wd = weight_out
-
-    grad_weight_in = None
-    grad_weight_out = None
-    eye = torch.eye(weight_in.shape[0]).to(weight_in)  # I_r
-
-    def _debug(*args, prefix=""):
-        max_norm = 1e+8
-        norms = [x.norm().item() if isinstance(x, torch.Tensor) else x for x in args]
-        means = [x.mean().item() if isinstance(x, torch.Tensor) else x for x in args]
-        maxs = [x.abs().max().item() if isinstance(x, torch.Tensor) else x for x in args]
-        if any(norm > max_norm for norm in norms):
-            print(prefix, norms)
-            print(prefix, means)
-            print(prefix, maxs)
-            if "q" == input("Very large norm detected, press enter to continue..."):
-                exit(1)
-
-    for i in range(2*(num_iters + 1)):
-        if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
-            # ---------- Weight in ---------- #
-            scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr * lmbd_in))
-            precond_in = scale_out @ weight_out_t.T
-            precond_grad_output_T = precond_in @ grad_output.T
-            grad_weight_in = precond_grad_output_T @ inputs
-
-            if weight_decay_projection:
-                crosscov_out = (weight_out_t.T @ weight_out.mul(mul_decay))
-                if is_proximal_reg:
-                    crosscov_out.add_(eye.mul(lr * lmbd_in))
-                weight_in_wd = (scale_out @ crosscov_out) @ weight_in
-
-            if joint_space_correction and grad_weight_out is not None:
-                grad_weight_in_out = precond_grad_output_T @ precond_input
-                grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
-
-            weight_in_t = weight_in_wd.sub(grad_weight_in, alpha=lr * clip_scale)
-
-            if DEBUG:
-                _debug(scale_out, precond_in, precond_grad_output_T, grad_weight_in, crosscov_out, weight_in_wd, weight_in_t,
-                    prefix=f"{i}: in" + " (mom)" if mul_decay != 1.0 else "")
-        else:
-            # ---------- Weight out ---------- #
-            scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr * lmbd_out))
-            precond_out = weight_in_t.T @ scale_in
-            precond_input = inputs @ precond_out
-            grad_weight_out = grad_output.T @ precond_input
-
-            if weight_decay_projection:
-                crosscov_in = (weight_in.mul(mul_decay) @ weight_in_t.T)
-                if is_proximal_reg:
-                    crosscov_in.add_(eye.mul(lr * lmbd_in))
-                weight_out_wd = weight_out @ (crosscov_in @ scale_in)
-
-            if joint_space_correction and grad_weight_in is not None:
-                grad_weight_in_out = precond_grad_output_T @ precond_input
-                grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
-
-            weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
-
-            if DEBUG:
-                _debug(scale_in, precond_out, precond_input, grad_weight_out, crosscov_in, weight_out_wd, weight_out_t,
-                    prefix=f"{i}: out" + " (mom)" if mul_decay != 1.0 else "")
-    
-    return precond_in, precond_out, weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
-
-
-@torch.no_grad()
-def subspace_iteration_sim(
-    weight_in,
-    weight_out,
-    inputs,
-    grad_output,
-    lr,
-    num_iters=0,
-    lmbd=None,
-    lmbd_in=None,
-    lmbd_out=None,
-    clip_scale=1.0,
-    weight_decay_projection=True,
-    joint_space_correction=False,
-    ) -> tuple[torch.Tensor]:
-    # Handle choice of weight decay param
-    assert (
-        lmbd is not None or (lmbd_in is not None and lmbd_out is not None)
-    ), "either lmbd or (lmbd_in, lmbd_out) must be given."
-    if lmbd_in is None or lmbd_out is None:
-        lmbd_in = lmbd
-        lmbd_out = lmbd
-
-    # Pay extra attention to the _t suffix, these are the lookahead weights
-    weight_in_t = weight_in
-    weight_out_t = weight_out
-
-    # We will apply weight decay projection to the _initial_ weights
-    weight_in_wd = weight_in
-    weight_out_wd = weight_out
-
-    grad_weight_in = None
-    grad_weight_out = None
-    eye = torch.eye(weight_in.shape[0]).to(weight_in)  # I_r
-
-    for i in range(num_iters + 1):
-        # Estimate preconditioned grads of LoRA layers
-        scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr * lmbd_in))
-        scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr * lmbd_out))
-        precond_in = scale_out @ weight_out_t.T
-        precond_out = weight_in_t.T @ scale_in
-        grad_weight_in = (precond_in @ grad_output.T) @ inputs
-        grad_weight_out = grad_output.T @ (inputs @ precond_out)
-
-        if weight_decay_projection:
-            crosscov_in = (weight_in @ weight_in_t.T) + eye.mul(lr * lmbd_out)
-            crosscov_out = (weight_out_t.T @ weight_out) + eye.mul(lr * lmbd_in)
-            weight_in_wd = (scale_out @ crosscov_out) @ weight_in
-            weight_out_wd = weight_out @ (crosscov_in @ scale_in)
-
-        if joint_space_correction:
-            grad_weight_in_out = (precond_in @ grad_output.T) @ (inputs @ precond_out)
-            grad_weight_in -= 0.5 * grad_weight_in_out @ weight_in_t
-            grad_weight_out -= 0.5 * weight_out_t @ grad_weight_in_out
-
-        # Lookahead next iterate based on current grad to refine the preconditioners
-        weight_in_t = weight_in_wd.sub(grad_weight_in, alpha=lr * clip_scale)
-        weight_out_t = weight_out_wd.sub(grad_weight_out, alpha=lr * clip_scale)
-
-    return precond_in, precond_out, weight_in_wd, weight_out_wd, grad_weight_in, grad_weight_out
 
 
 class OPLoRALinearFunction(torch.autograd.Function):
@@ -343,6 +82,7 @@ class OPLoRALinearFunction(torch.autograd.Function):
         pstate = pstate_in
         lr = pstate["effective_lr"]  # * oplora_cfg.get("lookahead_lr_ratio", 1.0)  XXX
         alpha = pstate.get("momentum", 0.0)
+        pstate["t"] = pstate.get("t", 0) + 1
 
         max_grad_norm = pstate.get("max_grad_norm", float("inf"))
         gradnorm = grad_output.norm() * inputs.norm()  # upper bound, exact for batch_size = 1
@@ -360,14 +100,66 @@ class OPLoRALinearFunction(torch.autograd.Function):
             "start_turn": "in",
         }
 
+        # grad_weight = grad_output.T @ inputs
+        batch_size = inputs.shape[0]
+        lora_rank = weight_in.shape[0]
+        momentum_rank = round(lora_rank * 1.0)
+        res_rank = round(lora_rank * 1.0)
+        kfac_rank = round(lora_rank * 1.0)
+        kfac_alpha = 1.0
+        low_rank_sum_lmbd = 1e-5
+        use_momentum_residual = False
 
         # ============================== Grads ============================== #
         # iterative refinement of preconditioners
         if ctx.needs_input_grad[1] and ctx.needs_input_grad[2]:
 
-            # grad_weight = grad_output.T @ inputs
-            lora_rank = weight_in.shape[0]
-            momentum_rank = round(lora_rank * MOMENTUM_RANK_MULT)
+            # if "inputs_buffer_factor" not in pstate_in or "inputs_buffer_factor" not in pstate_out:
+            #     pstate_in["inputs_buffer_factor"] = torch.randn(kfac_rank, inputs.shape[1]).to(weight_in).mul(kfac_rank ** -0.5)
+            #     pstate_out["inputs_buffer_factor"] = torch.zeros(inputs.shape[1], kfac_rank).to(weight_out)
+            # if "grad_output_buffer_factor" not in pstate_in or "grad_output_buffer_factor" not in pstate_out:
+            #     pstate_in["grad_output_buffer_factor"] = torch.randn(kfac_rank, grad_output.shape[1]).to(weight_in).mul(kfac_rank ** -0.5)
+            #     pstate_out["grad_output_buffer_factor"] = torch.zeros(grad_output.shape[1], kfac_rank).to(weight_out)
+
+            # XXX: low-rank KFAC block
+            # pstate_in["inputs_buffer_factor"], pstate_out["inputs_buffer_factor"] = low_rank_sum(
+            #     factors=[
+            #         (pstate_in["inputs_buffer_factor"], pstate_out["inputs_buffer_factor"]),
+            #         (inputs, inputs.T),
+            #     ],
+            #     coefficients=[
+            #         kfac_alpha,
+            #         (1.0 - kfac_alpha),
+            #     ],
+            #     num_iters=oplora_cfg.lookahead_iters,
+            #     lmbd=1e-3,
+            # )
+            # pstate_in["grad_output_buffer_factor"], pstate_out["grad_output_buffer_factor"] = low_rank_sum(
+            #     factors=[
+            #         (pstate_in["grad_output_buffer_factor"], pstate_out["grad_output_buffer_factor"]),
+            #         (grad_output, grad_output.T),
+            #     ],
+            #     coefficients=[
+            #         kfac_alpha,
+            #         (1.0 - kfac_alpha),
+            #     ],
+            #     num_iters=oplora_cfg.lookahead_iters,
+            #     lmbd=1e-3,
+            # )
+
+            # XXX: KFAC block
+            if "inputs2" not in pstate_in:
+                pstate_in["inputs2"] = torch.eye(inputs.shape[1]).to(inputs)
+            if "grad_output2" not in pstate_out:
+                pstate_out["grad_output2"] = torch.eye(grad_output.shape[1]).to(grad_output)
+            input_sq = inputs @ inputs.T * batch_size / inputs.shape[1]
+            grad_output_sq = grad_output @ grad_output.T * batch_size / grad_output.shape[1]
+            pstate_in["inputs2"].mul_(kfac_alpha).add_(
+                inputs.T @ grad_output_sq @ inputs * (1 - kfac_alpha)
+            )
+            pstate_out["grad_output2"].mul_(kfac_alpha).add_(
+                grad_output.T @ input_sq @ grad_output * (1 - kfac_alpha)
+            )
 
             # Get preconditioned gradients from: low_rank_weight - lr * grad_weight
             (
@@ -377,91 +169,114 @@ class OPLoRALinearFunction(torch.autograd.Function):
                 weight_out,
                 inputs,
                 grad_output,
+                pstate_in["inputs2"],
+                pstate_out["grad_output2"],
                 lr,  # lr affects lmbd, so can't multiply by clip_scale here
                 **subspace_iteration_kwargs
             )
 
+            # # XXX: Low rank block
+            # (
+            #     weight_in_t, weight_out_t
+            # ) = low_rank_sum(
+            #     factors=[
+            #         (weight_in, weight_out),
+            #         (inputs, grad_output.T)
+            #     ],
+            #     coefficients=[
+            #         1,
+            #         -lr,
+            #     ],
+            #     num_iters=oplora_cfg.lookahead_iters,
+            #     lmbd=oplora_cfg.eps_in,
+            # )
+            # weight_in_wd, weight_out_wd = weight_in, weight_out
+            # grad_weight_in, grad_weight_out = weight_in.sub(weight_in_t).div(lr), weight_out.sub(weight_out_t).div(lr)
+            # eye = torch.eye(weight_in.shape[0]).to(weight_in)
+            # precond_in = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lr * oplora_cfg.eps_in)) @ weight_out_t.T
+            # precond_out = weight_in_t.T @ safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lr * oplora_cfg.eps_out))
+
+            # Init momentum
             buf_in = pstate_in.get("momentum_buffer", None)
             buf_out = pstate_out.get("momentum_buffer", None)
-            has_momentum = buf_in is not None and buf_out is not None
+            has_momentum = buf_in is not None and buf_out is not None and alpha > 0
+            if has_momentum:
+                # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
+                if "momentum_buffer_factor" not in pstate_in or "momentum_buffer_factor" not in pstate_out:
+                    pstate_in["momentum_buffer_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
+                    pstate_out["momentum_buffer_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
+                buf_factor_in = pstate_in["momentum_buffer_factor"]
+                buf_factor_out = pstate_out["momentum_buffer_factor"]
+                if use_momentum_residual:
+                    if "momentum_residual_factor" not in pstate_in or "momentum_residual_factor" not in pstate_out:
+                        pstate_in["momentum_residual_factor"] = torch.randn(res_rank, weight_in.shape[1]).to(weight_in).mul(res_rank ** -0.5)
+                        pstate_out["momentum_residual_factor"] = torch.zeros(weight_out.shape[0], res_rank).to(weight_out)
+                    res_factor_in = pstate_in["momentum_residual_factor"]
+                    res_factor_out = pstate_out["momentum_residual_factor"]
 
-            # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
-            if "momentum_buffer_factor" not in pstate_in or "momentum_buffer_factor" not in pstate_out:
-                pstate_in["momentum_buffer_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
-                pstate_out["momentum_buffer_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
-                pstate_in["momentum_residual_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
-                pstate_out["momentum_residual_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
-                # pstate_in["momentum_buffer_factor"] = torch.zeros(momentum_rank, weight_in.shape[1]).to(weight_in)
-                # pstate_out["momentum_buffer_factor"] = torch.randn(weight_out.shape[0], momentum_rank).to(weight_out).mul(weight_out.shape[0] ** -0.5)
-            buf_factor_in = pstate_in["momentum_buffer_factor"]
-            buf_factor_out = pstate_out["momentum_buffer_factor"]
-            res_factor_in = pstate_in["momentum_residual_factor"]
-            res_factor_out = pstate_out["momentum_residual_factor"]
+                if SUBSPACE_MOMENTUM:
+                    if DEBUG_MODE == "svd":
+                        U, S, Vt = torch.linalg.svd((buf_factor_out @ buf_factor_in).mul(alpha).add(grad_output.T @ inputs))
+                        buf_factor_in.copy_(torch.diag(S[:momentum_rank]).sqrt() @ Vt[:momentum_rank, :])
+                        buf_factor_out.copy_(U[:, :momentum_rank] @ torch.diag(S[:momentum_rank]).sqrt())
+                    else:
+                        # Get preconditioned low-rank momentum
+                        precond_buf_in = (precond_in @ buf_factor_out) @ buf_factor_in
+                        precond_buf_out = buf_factor_out @ (buf_factor_in @ precond_out)
+                        buf_in.copy_(precond_buf_in)
+                        buf_out.copy_(precond_buf_out)
 
-            if SUBSPACE_MOMENTUM and has_momentum:
-                if DEBUG_MODE == "svd":
-                    U, S, Vt = torch.linalg.svd((buf_factor_out @ buf_factor_in).mul(alpha).add(grad_output.T @ inputs))
-                    buf_factor_in.copy_(torch.diag(S[:momentum_rank]).sqrt() @ Vt[:momentum_rank, :])
-                    buf_factor_out.copy_(U[:, :momentum_rank] @ torch.diag(S[:momentum_rank]).sqrt())
+                        dampening = 0.0
+
+                        # low_rank_momentum <- alpha * low_rank_momentum + grad_weight + residual
+                        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+                            factors=[
+                                (buf_factor_in, buf_factor_out),
+                                (inputs, grad_output.T),
+                            ] + ([(res_factor_in, res_factor_out)] if use_momentum_residual else []),
+                            coefficients=[
+                                alpha,
+                                (1.0 - dampening) * clip_scale,
+                            ] + ([1.0] if use_momentum_residual else []),
+                            # initial_estimate=(buf_in, buf_out),
+                            num_iters=oplora_cfg.lookahead_iters,
+                            lmbd=low_rank_sum_lmbd,
+                        )
+
+                        if use_momentum_residual:
+                            # residual <- residual + alpha * low_rank_momentum + grad_weight - low_rank_momentum_next
+                            res_factor_in_next, res_factor_out_next = low_rank_sum(
+                                factors=[
+                                    (res_factor_in, res_factor_out),
+                                    (buf_factor_in, buf_factor_out),
+                                    (inputs, grad_output.T),
+                                    (buf_factor_in_next, buf_factor_out_next),
+                                ],
+                                coefficients=[
+                                    1.0,
+                                    alpha,
+                                    (1.0 - dampening) * clip_scale,
+                                    -1.0,
+                                ],
+                                num_iters=oplora_cfg.lookahead_iters,
+                                lmbd=low_rank_sum_lmbd,
+                            )
+                            res_factor_in.copy_(res_factor_in_next)
+                            res_factor_out.copy_(res_factor_out_next)
+
+                        buf_factor_in.copy_(buf_factor_in_next)
+                        buf_factor_out.copy_(buf_factor_out_next)
+
                 else:
-                    # Get preconditioned low-rank momentum
-                    precond_buf_in = (precond_in @ buf_factor_out) @ buf_factor_in
-                    precond_buf_out = buf_factor_out @ (buf_factor_in @ precond_out)
-                    buf_in.copy_(precond_buf_in)
-                    buf_out.copy_(precond_buf_out)
-
-                    dampening = 0.0
-
-                    # low_rank_momentum <- alpha * low_rank_momentum + grad_weight + residual
-                    buf_factor_in_next, buf_factor_out_next = low_rank_sum(
-                        factors=[
-                            (buf_factor_in, buf_factor_out),
-                            (inputs, grad_output.T),
-                            (res_factor_in, res_factor_out),
-                        ],
-                        coefficients=[
-                            alpha,
-                            (1.0 - dampening) * clip_scale,
-                            1.0,
-                        ],
-                        num_iters=oplora_cfg.lookahead_iters,
-                        lmbd=1e-4,
-                    )
-
-                    # residual <- residual + alpha * low_rank_momentum + grad_weight - low_rank_momentum_next
-                    res_factor_in_next, res_factor_out_next = low_rank_sum(
-                        factors=[
-                            (res_factor_in, res_factor_out),
-                            (buf_factor_in, buf_factor_out),
-                            (inputs, grad_output.T),
-                            (buf_factor_in_next, buf_factor_out_next),
-                        ],
-                        coefficients=[
-                            1.0,
-                            alpha,
-                            (1.0 - dampening) * clip_scale,
-                            -1.0,
-                        ],
-                        num_iters=oplora_cfg.lookahead_iters,
-                        lmbd=1e-4,
-                    )
-
-                    # Update momentum and residuals
-                    buf_factor_in.copy_(buf_factor_in_next)
-                    buf_factor_out.copy_(buf_factor_out_next)
-                    res_factor_in.copy_(res_factor_in_next)
-                    res_factor_out.copy_(res_factor_out_next)
-
-            elif has_momentum:
-                # Project momentum
-                if "prev" in pstate_in and "prev" in pstate_out:
-                    prev_in, prev_out = pstate_in["prev"], pstate_out["prev"]
-                    proj_buf_in = (precond_in @ prev_out) @ buf_in
-                    proj_buf_out = buf_out @ (prev_in @ precond_out)
-                    buf_in.copy_(proj_buf_in)
-                    buf_out.copy_(proj_buf_out)
-                pstate_in["prev"] = weight_in.clone().detach()
-                pstate_out["prev"] = weight_out.clone().detach()
+                    # Project momentum
+                    if "prev" in pstate_in and "prev" in pstate_out:
+                        prev_in, prev_out = pstate_in["prev"], pstate_out["prev"]
+                        proj_buf_in = (precond_in @ prev_out) @ buf_in
+                        proj_buf_out = buf_out @ (prev_in @ precond_out)
+                        buf_in.copy_(proj_buf_in)
+                        buf_out.copy_(proj_buf_out)
+                    pstate_in["prev"] = weight_in.clone().detach()
+                    pstate_out["prev"] = weight_out.clone().detach()
 
         if ctx.needs_input_grad[0]:
             grad_input = (grad_output @ weight_out) @ weight_in
