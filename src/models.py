@@ -187,7 +187,6 @@ def get_linear_module(cfg):
         # We import OPLoRA lazily
         from .models_oplora import OPLoRALinear
 
-        # XXX
         class DebugOPLoRALinear(OPLoRALinear):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
@@ -204,9 +203,12 @@ def get_linear_module(cfg):
             def project_back(self):
                 # self.svdlora.project_back()
                 self.svdlora.lora_W.zero_()
+                if self.svdlora.lora_bias is not None:
+                    self.svdlora.lora_bias.zero_()
 
-        # LinearModule = partial(OPLoRALinear, rank=cfg.rank)
-        LinearModule = partial(DebugOPLoRALinear, rank=cfg.rank)
+        # XXX
+        LinearModule = partial(OPLoRALinear, rank=cfg.rank)
+        # LinearModule = partial(DebugOPLoRALinear, rank=cfg.rank)
     else:
         raise NotImplementedError(cfg.method)
 

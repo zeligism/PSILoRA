@@ -149,9 +149,9 @@ class OPLoRALinearFunction(torch.autograd.Function):
 
             # XXX: KFAC block
             if "inputs2" not in pstate_in:
-                pstate_in["inputs2"] = torch.eye(inputs.shape[1]).to(inputs)
+                pstate_in["inputs2"] = torch.eye(inputs.shape[1]).to(inputs).mul(1.0)
             if "grad_output2" not in pstate_out:
-                pstate_out["grad_output2"] = torch.eye(grad_output.shape[1]).to(grad_output)
+                pstate_out["grad_output2"] = torch.eye(grad_output.shape[1]).to(grad_output).mul(1.0)
             input_sq = inputs @ inputs.T * batch_size / inputs.shape[1]
             grad_output_sq = grad_output @ grad_output.T * batch_size / grad_output.shape[1]
             pstate_in["inputs2"].mul_(kfac_alpha).add_(
@@ -160,6 +160,12 @@ class OPLoRALinearFunction(torch.autograd.Function):
             pstate_out["grad_output2"].mul_(kfac_alpha).add_(
                 grad_output.T @ input_sq @ grad_output * (1 - kfac_alpha)
             )
+            # pstate_in["inputs2"].mul_(kfac_alpha).add_(
+            #     inputs.T @ inputs * (1 - kfac_alpha) / batch_size
+            # )
+            # pstate_out["grad_output2"].mul_(kfac_alpha).add_(
+            #     grad_output.T @ grad_output * (1 - kfac_alpha) * batch_size
+            # )
 
             # Get preconditioned gradients from: low_rank_weight - lr * grad_weight
             (

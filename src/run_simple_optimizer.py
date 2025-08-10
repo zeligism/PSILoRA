@@ -173,11 +173,12 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
     OmegaConf.save(cfg, config_path)
 
     if cfg.method.startswith("oplora"):
-        if cfg.method != "oplora":
+        if cfg.method.startswith("oplora_"):
             cfg.oplora_config.lookahead_iters = int(cfg.method.split("_")[1])
-        cfg.method = "lora"
-        cfg.optimizer = "oplora"
         logger.info(f"Using OPLoRA with lookahead_iters={cfg.oplora_config.lookahead_iters}")
+        # Use vanilla LoRA but with OPLoRA optimizer
+        cfg.method = "lora"
+        cfg.optimizer = "oplora"  # <---
     else:
         logger.info(f"Using {cfg.method} method with {cfg.optimizer} optimizer")
 
@@ -205,7 +206,7 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
         metric_fns = {"accuracy": accuracy}
 
     # Optimizer
-    if cfg.optimizer == "oplora":
+    if cfg.optimizer == "oplora":  # <---
         from src.oplora.optimizer import OPLoraOptimizer
         optimizer = OPLoraOptimizer(
             model,
@@ -220,6 +221,10 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
 
     trainer = BasicTrainer(model, train_loader, criterion, test_loader, criterion,
                             optimizer, device, metric_fns=metric_fns)
+
+    # XXX
+    for name, param in model.named_parameters():
+        logger.info(f"Parameter: {name}, Shape: {param.shape}, Norm: {param.norm().item()}")
 
     # ----- Train ----- #
     # Load metrics and model

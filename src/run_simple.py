@@ -19,7 +19,7 @@ from src.basic_trainer import BasicTrainer
 from src.models import get_model, get_linear_module
 from src.utils import Metrics, accuracy
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+os.environ["CUDA_VISIBLE_DEVICES"] = "5"
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +231,10 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
 
     trainer = BasicTrainer(model, train_loader, criterion, test_loader, criterion,
                             optimizer, device, metric_fns=metric_fns)
+
+    # XXX
+    for name, param in model.named_parameters():
+        logger.info(f"Parameter: {name}, Shape: {param.shape}, Norm: {param.norm().item()}")
 
     # ----- Train ----- #
     # Load metrics and model
