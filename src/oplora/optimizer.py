@@ -1,3 +1,7 @@
+
+# time python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.1 momentum=0.75 method=oplora_1
+# time python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=1.0 momentum=0.75 method=oplora_1 +oplora_config.scaled=True +oplora_config.beta=0.9995
+
 import logging
 from collections import defaultdict
 
@@ -5,64 +9,62 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from .utils import safe_inv, low_rank_sum
+from .utils import safe_inv, low_rank_sum, scaled_low_rank_sum
 
 logger = logging.getLogger(__name__)
 logger.level = logging.DEBUG
 
 COMBINED_SUBSPACE_ITERATION = True
 MOMENTUM_RANK_MULTIPLIER = 1.0
+INV_FREE = True
 
 
-# TODO: handle bias
-class OPLoraOptimizer(optim.Optimizer):
-    def __init__(
-        self,
-        model: nn.Module,
-        lr: float = 0.001,
-        lookahead_iters: int = 0,
-        lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,
-        momentum: float = 0.0,
-        use_momentum_residual: bool = False,
-        momentum_rank_multiplier: float = MOMENTUM_RANK_MULTIPLIER,
-        start_turn: str = "in",
-    ) -> None:
+class OPLoraOptimizerBase(optim.Optimizer):
+    def __init__(self, model, defaults):
+
         self.model = model
-        if lmbd_momentum is None:
-            lmbd_momentum = lmbd
-        defaults = dict(
-            lr=lr,
-            lookahead_iters=lookahead_iters,
-            lmbd=lmbd,
-            lmbd_momentum=lmbd_momentum,
-            momentum=momentum,
-            use_momentum_residual=use_momentum_residual,
-            momentum_rank_multiplier=momentum_rank_multiplier,
-            start_turn=start_turn,
-        )
         super().__init__(self.model.parameters(), defaults)
-        # sanity checks
-        assert lr > 0.0
-        assert lookahead_iters >= 0
-        assert lmbd >= 0.0
-        self.lora_modules = {}
-        self.other_parameters = {}
-        self.inputs = {}
-        self.grad_outputs = {}
-        self.is_stale_grad_outputs = defaultdict(lambda: True)
-        self._init()
 
-    # XXX: This is a hack to identify LoRA modules.
+        self.lora_modules: dict[str, nn.Module] = {}
+        self.other_parameters: dict[str, nn.Parameter] = {}
+        self.inputs: dict[nn.Module, torch.Tensor] = {}
+        self.grad_outputs: dict[nn.Module, torch.Tensor] = {}
+        self.is_stale_grad_outputs: defaultdict[nn.Module, bool] = defaultdict(lambda: True)
+
+        # Initialize the model and its parameters
+        other_parameters_set = set(self.model.parameters())
+        for name, module in self.model.named_modules():
+            name = "self" + (f".{name}" if name != "" else "")
+            if OPLoraOptimizer._is_lora_module(module):
+                logger.debug(f"Found LoRA module: {name}")
+                # Register hooks to save inputs and gradients
+                self.lora_modules[name] = module
+                module.register_forward_pre_hook(self._save_input)
+                module.register_full_backward_hook(self._save_grad_output)
+                # Remove from other parameters
+                weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+                other_parameters_set -= set([weight_in, weight_out])
+                self._init_buffers(weight_in, weight_out)
+            else:
+                logger.debug(f"Skipping non-LoRA module: {name}")
+
+        for name, param in self.model.named_parameters():
+            if param in other_parameters_set and param.requires_grad:
+                self.other_parameters[name] = param
+
     @staticmethod
     def _is_lora_module(module):
-        return hasattr(module, 'lora_A') and hasattr(module, 'lora_B')
+        return hasattr(module, 'lora_A') and hasattr(module, 'lora_B')  # XXX: This is a hack to identify LoRA modules.
 
     @staticmethod
-    def get_weights(module):
+    def get_lora_weights(module):
         assert OPLoraOptimizer._is_lora_module(module), "Module is not a LoRA module"
-        weight_in = getattr(module.lora_A, "weight", module.lora_A)
-        weight_out = getattr(module.lora_B, "weight", module.lora_B)
+        weight_in = module.lora_A
+        weight_out = module.lora_B
+        weight_in = getattr(weight_in, "default", weight_in)
+        weight_out = getattr(weight_out, "default", weight_out)
+        weight_in = getattr(weight_in, "weight", weight_in)
+        weight_out = getattr(weight_out, "weight", weight_out)
         return weight_in, weight_out
 
     def _save_input(self, module, input):
@@ -71,7 +73,10 @@ class OPLoraOptimizer(optim.Optimizer):
         Whenever an input is passed in grad mode, we save it and mark the grad output as stale.
         """
         if torch.is_grad_enabled():
-            self.inputs[module] = input[0].clone().detach()
+            if len(input) > 1:
+                logger.warning(f"Module {module} received multiple inputs, using the first one.")
+            input = input[0]
+            self.inputs[module] = input.view(-1, input.shape[-1]).clone().detach()
             self.is_stale_grad_outputs[module] = True
 
     def _save_grad_output(self, module, grad_input, grad_output):
@@ -80,28 +85,93 @@ class OPLoraOptimizer(optim.Optimizer):
         grad_output becomes stale when a new input is saved.
         """
         if self.is_stale_grad_outputs[module]:
-            self.grad_outputs[module] = grad_output[0].clone().detach()
+            if len(grad_output) > 1:
+                logger.warning(f"Module {module} received multiple grad outputs, using the first one.")
+            grad_output = grad_output[0]
+            self.grad_outputs[module] = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
             self.is_stale_grad_outputs[module] = False
 
-    def _init(self):
-        other_parameters_set = set(self.model.parameters())
-        for name, module in self.model.named_modules():
-            name = "self" + (f".{name}" if name != "" else "")
-            if OPLoraOptimizer._is_lora_module(module):
-                logger.info(f"Found LoRA module: {name}")
-                # Register hooks to save inputs and gradients
-                self.lora_modules[name] = module
-                module.register_forward_pre_hook(self._save_input)
-                module.register_full_backward_hook(self._save_grad_output)
-                # Remove from other parameters
-                other_parameters_set -= set(OPLoraOptimizer.get_weights(module))
-                self._init_lowrank_momentum_buffers(module)
+    def sgd_step_(self, param, lr, momentum=0.0, dampening=0.0):
+        if param.grad is None:
+            return
+        if momentum > 0.0:
+            pstate = self.state[param]
+            if "momentum_buffer" not in pstate:
+                pstate["momentum_buffer"] = param.grad.clone().detach()
             else:
-                logger.info(f"Skipping non-LoRA module: {name}")
+                pstate["momentum_buffer"].mul_(momentum).add_(param.grad, alpha=1.0 - dampening)
+            param.sub_(pstate["momentum_buffer"], alpha=lr)
+        else:
+            param.sub_(param.grad, alpha=lr)
 
-        for name, param in self.model.named_parameters():
-            if param in other_parameters_set:
-                self.other_parameters[name] = param
+    def adam_step_(self, param, lr, beta1=0.9, beta2=0.999):
+        if param.grad is None:
+            return
+        pstate = self.state[param]
+        if "exp_avg" not in pstate:
+            pstate["exp_avg"] = torch.zeros_like(param)
+        if "exp_avg_sq" not in pstate:
+            pstate["exp_avg_sq"] = torch.zeros_like(param)
+        exp_avg, exp_avg_sq = pstate["exp_avg"], pstate["exp_avg_sq"]
+        exp_avg.mul_(beta1).add_(param.grad, alpha=1 - beta1)
+        exp_avg_sq.mul_(beta2).addcmul_(param.grad, param.grad, value=1 - beta2)
+        denom = exp_avg_sq.sqrt().add_(1e-8)
+        pstate["step"] = pstate.get("step", 0) + 1
+        bias_correction1 = 1 - beta1 ** pstate["step"]
+        bias_correction2 = 1 - beta2 ** pstate["step"]
+        step_size = lr * (bias_correction2 ** 0.5) / bias_correction1
+        param.addcdiv_(exp_avg, denom, value=-step_size)
+
+
+# TODO: handle bias
+class OPLoraOptimizer(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lr: float = 0.001,
+        lookahead_iters: int = 0,
+        lmbd: float = 1e-2,
+        lmbd_momentum: float | None = None,  # TODO: might not be necessary
+        momentum: float = 0.0,
+        dampening: float = 0.0,  # TODO: might not be necessary
+        use_momentum_residual: bool = False,
+        momentum_rank_multiplier: float = MOMENTUM_RANK_MULTIPLIER,
+        start_turn: str = "in",  # TODO: might not be necessary
+    ) -> None:
+        # sanity checks
+        assert lr > 0.0
+        assert lookahead_iters >= 0
+        assert lmbd >= 0.0
+        defaults = dict(
+            lr=lr,
+            lookahead_iters=lookahead_iters,
+            lmbd=lmbd,
+            lmbd_momentum=lmbd_momentum or lmbd,
+            momentum=momentum,
+            dampening=dampening,
+            use_momentum_residual=use_momentum_residual,
+            momentum_rank_multiplier=momentum_rank_multiplier,
+            start_turn=start_turn,
+        )
+        super().__init__(model, defaults)
+
+    def _init_buffers(self, weight_in, weight_out):
+        pstate_in = self.state[weight_in]
+        pstate_out = self.state[weight_out]
+
+        if "momentum_factor" in pstate_in and "momentum_factor" in pstate_out:
+            return
+
+        # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
+        momentum_rank = round(weight_in.shape[0] * self.defaults["momentum_rank_multiplier"])
+        pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
+        pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
+
+        if self.defaults["use_momentum_residual"]:
+            res_rank = weight_out.shape[0]
+            pstate_in["momentum_residual_factor"] = torch.randn(res_rank, weight_in.shape[1]).to(weight_in).mul(res_rank ** -0.5)
+            pstate_out["momentum_residual_factor"] = torch.zeros(weight_out.shape[0], res_rank).to(weight_out)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -111,93 +181,94 @@ class OPLoraOptimizer(optim.Optimizer):
                 loss = closure()
 
         group = self.param_groups[0]
-        momentum = group.get("momentum", 0.0)
         lr = group["lr"]
+        momentum = group.get("momentum", 0.0)
+        dampening = group.get("dampening", 0.0)
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
-            # Get the inputs and gradients for the module
-            input = self.inputs.get(module, None)
-            grad_output = self.grad_outputs.get(module, None)
+            input = self.inputs.pop(module, None)
+            grad_output = self.grad_outputs.pop(module, None)
+            self.is_stale_grad_outputs[module] = True
+
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
             if input is None or grad_output is None:
-                logger.warning(f"Running vanilla SGD step on {name} since one of inputs or gradients are missing.")
-                self.vanilla_step(module, lr)
+                if weight_in.grad is None or weight_out.grad is None:
+                    continue
+                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
+                self.sgd_step_(weight_in, lr)
+                self.sgd_step_(weight_out, lr)
+                continue
+
+            input = input.to(weight_in.dtype)
+            grad_output = grad_output.to(weight_in.dtype)
+
+            # Infer gradient clipping scale
+            if weight_in.grad is not None:
+                effective_norm = torch.norm(weight_in.grad).item()
+                true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
+                clip_scale = effective_norm / true_norm if true_norm > 1e-12 else 1.0
+                grad_output *= clip_scale
+
+            # Step
+            if COMBINED_SUBSPACE_ITERATION and momentum > 0.0:
+                self.subspace_iteration_step_combined(
+                    weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening
+                )
             else:
-                if COMBINED_SUBSPACE_ITERATION:
-                    self.subspace_iteration_step_combined(module, lr, momentum=momentum)
-                else:
-                    self.subspace_iteration_step(module, lr, momentum=momentum)
-                self.update_lowrank_momentum(module, momentum)
+                self.subspace_iteration_step(
+                    weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening
+                )
+
+            # Update momentum
+            self.update_lowrank_momentum(
+                weight_in, weight_out, input, grad_output, momentum, dampening=dampening
+            )
 
         # SGD + momentum step for other parameters
-        dampening = 0.0
         for name, param in self.other_parameters.items():
-            pstate = self.state[param]
-            if param.grad is None:
-                continue
-            if "momentum_buffer" not in pstate:
-                pstate["momentum_buffer"] = param.grad.clone().detach()
-            else:
-                pstate["momentum_buffer"].mul_(momentum).add_(param.grad, alpha=1.0 - dampening)
-            param.sub_(pstate["momentum_buffer"], alpha=lr)
+            self.sgd_step_(param, lr, momentum=momentum, dampening=dampening)
 
         return loss
 
-    def vanilla_step(self, module, lr):
-        weight_in, weight_out = OPLoraOptimizer.get_weights(module)
-        weight_in.sub_(weight_in.grad, alpha=lr)
-        weight_out.sub_(weight_out.grad, alpha=lr)
-
-    def subspace_iteration_step(self, module, lr, momentum=0.0):
-        weight_in, weight_out = OPLoraOptimizer.get_weights(module)
-        input = self.inputs[module]
-        grad_output = self.grad_outputs[module]
-        pstate_in = self.state[weight_in]
-        pstate_out = self.state[weight_out]
-        rank = weight_in.shape[0]
-        pstate_in["prev"] = weight_in.clone().detach()
-        pstate_out["prev"] = weight_out.clone().detach()
-
+    def subspace_iteration_step(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0, dampening=0.0):
         # Preconditioned low-rank gradient descent
         weight_in_t, weight_out_t = low_rank_sum(
             factors=(
                 (weight_in, weight_out),  # weight = weight_out @ weight_in
                 (input, grad_output.T),  # grad_weight = grad_output^T @ input
             ),
-            coefficients=(1.0, -lr),
+            coefficients=(1.0, -lr * (1 - dampening)),
             num_iters=self.defaults["lookahead_iters"],
             lmbd=self.defaults["lmbd"],
+            inv_free=INV_FREE,
         )
         weight_in.copy_(weight_in_t)
         weight_out.copy_(weight_out_t)
 
+        # Preconditioned low-rank momentum
         if momentum > 0.0:
-            # Preconditioned low-rank momentum
-            if (buf_factor_in := pstate_in.get("momentum_factor", None)) is not None \
-                    and (buf_factor_out := pstate_out.get("momentum_factor", None)) is not None:
-                eye = torch.eye(rank).mul(lr * self.defaults["lmbd"]).to(weight_in_t)
-                precond_in = safe_inv(weight_out_t.T @ weight_out_t + eye) @ weight_out_t.T
-                precond_out = weight_in_t.T @ safe_inv(weight_in_t @ weight_in_t.T + eye)
-                weight_in.sub_(
-                    (precond_in @ buf_factor_out) @ buf_factor_in,
-                    alpha=lr * momentum
-                )
-                weight_out.sub_(
-                    buf_factor_out @ (buf_factor_in @ precond_out),
-                    alpha=lr * momentum
-                )
+            buf_factor_in = self.state[weight_in]["momentum_factor"]
+            buf_factor_out = self.state[weight_out]["momentum_factor"]
+            rank = weight_in.shape[0]
+            eye = torch.eye(rank).mul(lr * self.defaults["lmbd"]).to(weight_in_t)
+            precond_in = safe_inv(weight_out_t.T @ weight_out_t + eye) @ weight_out_t.T
+            precond_out = weight_in_t.T @ safe_inv(weight_in_t @ weight_in_t.T + eye)
+            weight_in.sub_(
+                (precond_in @ buf_factor_out) @ buf_factor_in,
+                alpha=lr * momentum
+            )
+            weight_out.sub_(
+                buf_factor_out @ (buf_factor_in @ precond_out),
+                alpha=lr * momentum
+            )
 
-    def subspace_iteration_step_combined(self, module, lr, momentum=0.0):
-        weight_in, weight_out = OPLoraOptimizer.get_weights(module)
-        input = self.inputs[module]
-        grad_output = self.grad_outputs[module]
+    def subspace_iteration_step_combined(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0, dampening=0.0):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
         buf_factor_in = pstate_in["momentum_factor"]
         buf_factor_out = pstate_out["momentum_factor"]
-        pstate_in["prev"] = weight_in.clone().detach()
-        pstate_out["prev"] = weight_out.clone().detach()
 
         # Preconditioned low-rank momentum
         weight_in_t, weight_out_t = low_rank_sum(
@@ -206,63 +277,50 @@ class OPLoraOptimizer(optim.Optimizer):
                 (input, grad_output.T),  # grad_weight = grad_output^T @ input
                 (buf_factor_in, buf_factor_out),  # buf = buf_factor_in @ buf_factor_out
             ),
-            coefficients=(1.0, -lr, -lr * momentum),
+            coefficients=(1.0, -lr * (1 - dampening), -lr * momentum),
             num_iters=self.defaults["lookahead_iters"],
             lmbd=self.defaults["lmbd"],
+            inv_free=INV_FREE,
         )
         weight_in.copy_(weight_in_t)
         weight_out.copy_(weight_out_t)
 
-    def _init_lowrank_momentum_buffers(self, module):
-        # Initialize buffers for momentum and other states
-        weight_in, weight_out = OPLoraOptimizer.get_weights(module)
-        momentum_rank = round(weight_in.shape[0] * self.defaults["momentum_rank_multiplier"])
-        res_rank = weight_out.shape[0]
+    def update_lowrank_momentum(self, weight_in, weight_out, input, grad_output, momentum, dampening=0.0):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
-
-        # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
-        if "momentum_factor" in pstate_in and "momentum_factor" in pstate_out:
-            return
-
-        pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
-        pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
-        if self.defaults["use_momentum_residual"]:
-            pstate_in["momentum_residual_factor"] = torch.randn(res_rank, weight_in.shape[1]).to(weight_in).mul(res_rank ** -0.5)
-            pstate_out["momentum_residual_factor"] = torch.zeros(weight_out.shape[0], res_rank).to(weight_out)
-
-    def update_lowrank_momentum(self, module, momentum):
-        weight_in, weight_out = OPLoraOptimizer.get_weights(module)
-        input = self.inputs[module]
-        grad_output = self.grad_outputs[module]
-        pstate_in = self.state[weight_in]
-        pstate_out = self.state[weight_out]
-
         buf_factor_in = pstate_in["momentum_factor"]
         buf_factor_out = pstate_out["momentum_factor"]
 
-        # low_rank_momentum <- alpha * low_rank_momentum + grad_weight + residual
-        factors = [
-            (buf_factor_in, buf_factor_out),
-            (input, grad_output.T),
-        ]
-        coefficients = [momentum, 1.0]
+        if not self.defaults["use_momentum_residual"]:
+            # low_rank_momentum <- alpha * low_rank_momentum + grad_weight
+            buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+                factors=[
+                    (buf_factor_in, buf_factor_out),
+                    (input, grad_output.T),
+                ],
+                coefficients=[momentum, 1.0 - dampening],
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=self.defaults["lmbd_momentum"],
+                inv_free=INV_FREE,
+            )
+            buf_factor_in.copy_(buf_factor_in_next)
+            buf_factor_out.copy_(buf_factor_out_next)
 
-        if self.defaults["use_momentum_residual"]:
+        else:
             res_factor_in = pstate_in["momentum_residual_factor"]
             res_factor_out = pstate_out["momentum_residual_factor"]
-            factors.append((res_factor_in, res_factor_out))
-            coefficients.append(1.0)
-
-        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
-            factors=factors,
-            coefficients=coefficients,
-            num_iters=self.defaults["lookahead_iters"],
-            lmbd=self.defaults["lmbd_momentum"],
-        )
-
-        # residual feedback
-        if self.defaults["use_momentum_residual"]:
+            # low_rank_momentum <- alpha * low_rank_momentum + grad_weight + residual
+            buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+                factors=[
+                    (buf_factor_in, buf_factor_out),
+                    (input, grad_output.T),
+                    (res_factor_in, res_factor_out)
+                ],
+                coefficients=[momentum, 1.0 - dampening, 1.0],
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=self.defaults["lmbd_momentum"],
+                inv_free=INV_FREE,
+            )
             # residual <- residual + alpha * low_rank_momentum + grad_weight - low_rank_momentum_next
             res_factor_in_next, res_factor_out_next = low_rank_sum(
                 factors=[
@@ -274,9 +332,124 @@ class OPLoraOptimizer(optim.Optimizer):
                 coefficients=(1.0, momentum, 1.0, -1.0),
                 num_iters=self.defaults["lookahead_iters"],
                 lmbd=self.defaults["lmbd_momentum"],
+                inv_free=INV_FREE,
             )
+            buf_factor_in.copy_(buf_factor_in_next)
+            buf_factor_out.copy_(buf_factor_out_next)
             res_factor_in.copy_(res_factor_in_next)
             res_factor_out.copy_(res_factor_out_next)
 
-        buf_factor_in.copy_(buf_factor_in_next)
-        buf_factor_out.copy_(buf_factor_out_next)
+
+class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lr: float = 0.001,
+        lookahead_iters: int = 0,
+        lmbd: float = 1e-2,
+        momentum: float = 0.0,
+        beta: float = 0.99,
+    ) -> None:
+        # sanity checks
+        assert lr > 0.0
+        assert lookahead_iters >= 0
+        assert lmbd >= 0.0
+        defaults = dict(
+            lr=lr,
+            lookahead_iters=lookahead_iters,
+            lmbd=lmbd,
+            momentum=momentum,
+            beta=beta,
+        )
+        super().__init__(model, defaults)
+        self.start_precond_step = 1
+        self.steps = 0
+
+    def _init_buffers(self, weight_in, weight_out):
+        pstate_in = self.state[weight_in]
+        pstate_out = self.state[weight_out]
+
+        if "metric" in pstate_in and "metric" in pstate_out:
+            return
+
+        damp = 1.0
+        pstate_in["metric"] = torch.eye(weight_in.shape[1]).mul(damp).to(weight_in)
+        pstate_out["metric"] = torch.eye(weight_out.shape[0]).mul(damp).to(weight_out)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        group = self.param_groups[0]
+        lr = group["lr"]
+        beta = group.get("beta", 0.0)
+        momentum = group.get("momentum", 0.0)
+        beta1, beta2 = group.get("betas", (0.9, 0.999))
+        self.steps += 1
+
+        # OPLoRA 
+        for name, module in self.lora_modules.items():
+            input = self.inputs.pop(module, None)
+            grad_output = self.grad_outputs.pop(module, None)
+            self.is_stale_grad_outputs[module] = True
+
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+
+            if input is None or grad_output is None:
+                if weight_in.grad is None or weight_out.grad is None:
+                    continue
+                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
+                self.sgd_step_(weight_in, lr)
+                self.sgd_step_(weight_out, lr)
+                continue
+
+            else:
+                input = input.to(weight_in.dtype)
+                grad_output = grad_output.to(weight_in.dtype)
+
+                # Infer gradient clipping scale
+                if weight_in.grad is not None:
+                    effective_norm = torch.norm(weight_in.grad).item()
+                    true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
+                    clip_scale = min(1.0, effective_norm / true_norm) if true_norm > 1e-12 else 1.0
+                    grad_output *= clip_scale
+
+                metric_in = self.state[weight_in]["metric"]
+                metric_out = self.state[weight_out]["metric"]
+                batch_size = input.shape[0]
+                # GtG = input.T @ input / batch_size
+                # GGt = grad_output.T @ grad_output / batch_size
+                GtG = input.T @ (grad_output @ grad_output.T) @ input / batch_size
+                GGt = grad_output.T @ (input @ input.T) @ grad_output / batch_size  # reduction sum or mean??
+                metric_in.mul_(beta).add_(GtG, alpha=1.0 - beta)
+                metric_out.mul_(beta).add_(GGt, alpha=1.0 - beta)
+
+                if self.steps >= self.start_precond_step:
+                    weight_in_t, weight_out_t = scaled_low_rank_sum(
+                        factors=(
+                            (weight_in, weight_out),  # weight = weight_out @ weight_in
+                            (input, grad_output.T),  # grad_weight = grad_output^T @ input
+                        ),
+                        coefficients=(1.0, -lr),
+                        metrics=(metric_in, metric_out),
+                        num_iters=self.defaults["lookahead_iters"],
+                        lmbd=self.defaults["lmbd"],
+                        inv_free=INV_FREE,
+                    )
+                    weight_in.copy_(weight_in_t)
+                    weight_out.copy_(weight_out_t)
+
+                else:
+                    self.adam_step_(weight_in, lr, beta1=beta1, beta2=beta2)
+                    self.adam_step_(weight_out, lr, beta1=beta1, beta2=beta2)
+                    if self.steps == self.start_precond_step - 1:
+                        pass  # TODO: delete stats?
+
+        for name, param in self.other_parameters.items():
+            self.adam_step_(param, lr, beta1=beta1, beta2=beta2)
+
+        return loss

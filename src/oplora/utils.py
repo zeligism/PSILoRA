@@ -103,15 +103,15 @@ def subspace_iteration_alt(
         # print(i)
         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
             # ---------- Weight in ---------- #
-            scale_out = safe_inv(sqrtm_newton_schulz(weight_out_t.T @ D_out @ weight_out_t + eye.mul(lr * lmbd_in)))
+            scale_out = safe_inv((weight_out_t.T @ D_out @ weight_out_t + eye.mul(lr * lmbd_in)))
             precond_in = scale_out @ weight_out_t.T
             precond_grad_output_T = precond_in @ grad_output.T
             grad_weight_in = precond_grad_output_T @ inputs
-            D_in_inv = safe_inv(sqrtm_newton_schulz(D_in + torch.eye(D_in.shape[0]).to(D_in).mul(lr * lmbd_in)))
+            D_in_inv = safe_inv((D_in + torch.eye(D_in.shape[0]).to(D_in).mul(lr * lmbd_in)))
             grad_weight_in = grad_weight_in @ D_in_inv
 
             if weight_decay_projection:
-                crosscov_out = sqrtm_newton_schulz(weight_out_t.T @ D_out @ weight_out + eye.mul(lr * lmbd_in))
+                crosscov_out = (weight_out_t.T @ D_out @ weight_out + eye.mul(lr * lmbd_in))
                 weight_in_wd = (scale_out @ crosscov_out) @ weight_in
 
             if joint_space_correction and grad_weight_out is not None:
@@ -124,15 +124,15 @@ def subspace_iteration_alt(
                 _debug(scale_out, precond_in, precond_grad_output_T, grad_weight_in, crosscov_out, weight_in_wd, weight_in_t)
         else:
             # ---------- Weight out ---------- #
-            scale_in = safe_inv(sqrtm_newton_schulz(weight_in_t @ D_in @ weight_in_t.T + eye.mul(lr * lmbd_out)))
+            scale_in = safe_inv((weight_in_t @ D_in @ weight_in_t.T + eye.mul(lr * lmbd_out)))
             precond_out = weight_in_t.T @ scale_in
             precond_input = inputs @ precond_out
             grad_weight_out = grad_output.T @ precond_input
-            D_out_inv = safe_inv(sqrtm_newton_schulz(D_out + torch.eye(D_out.shape[0]).to(D_out).mul(lr * lmbd_out)))
+            D_out_inv = safe_inv((D_out + torch.eye(D_out.shape[0]).to(D_out).mul(lr * lmbd_out)))
             grad_weight_out = D_out_inv @ grad_weight_out
 
             if weight_decay_projection:
-                crosscov_in = sqrtm_newton_schulz(weight_in @ D_in @ weight_in_t.T + eye.mul(lr * lmbd_out))
+                crosscov_in = (weight_in @ D_in @ weight_in_t.T + eye.mul(lr * lmbd_out))
                 weight_out_wd = weight_out @ (crosscov_in @ scale_in)
 
             if joint_space_correction and grad_weight_in is not None:
@@ -245,62 +245,108 @@ def redistribute_scale(L, R, eps=1e-10, inplace=False):
     return L_rescaled, R_rescaled
 
 
-# @torch.jit.script
+def _spd_solve(A: torch.Tensor, B: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    # Try Cholesky with jitter; fall back to solve, then pinv.
+    n = A.shape[-1]
+    I = torch.eye(n, dtype=A.dtype, device=A.device)
+    for k in range(3):
+        try:
+            L, info = torch.linalg.cholesky_ex(A + (eps * (10**k)) * I)
+            if int(info) == 0:
+                return torch.cholesky_solve(B, L)
+        except RuntimeError:
+            pass
+    # Fallbacks if not SPD enough
+    try:
+        return torch.linalg.solve(A, B)
+    except RuntimeError:
+        return torch.linalg.pinv(A) @ B
+
+
+# def _solve(A, B, inv_free=True):
+#     if inv_free:
+#         return _spd_solve(A, B)
+#     else:
+#         return torch.linalg.inv(A) @ B
+
+
+def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool) -> torch.Tensor:
+    if inv_free:
+        n = A.shape[-1]
+        I = torch.eye(n, dtype=A.dtype, device=A.device)
+        L, info = torch.linalg.cholesky_ex(A + I.mul(1e-6))
+        if int(info) == 0:
+            return torch.cholesky_solve(B, L)
+        # Fallback
+        return torch.linalg.solve(A, B)
+
+    return torch.linalg.inv(A) @ B
+
+
+def _solve_sqrt(A: torch.Tensor, B: torch.Tensor, inv_free: bool) -> torch.Tensor:
+    return _solve(sqrtm_newton_schulz(A), B, inv_free=inv_free)
+
+
+@torch.jit.script
 def low_rank_sum(
     factors: list[tuple[torch.Tensor, torch.Tensor]],
-    coefficients: list[float] | None = None,
-    initial_estimate: tuple[torch.Tensor, torch.Tensor] | None = None,
+    coefficients: list[float],
     start_turn: str = "in",
     num_iters: int = 0,
     lmbd: float = 0.0,
-    lmbd_in: float = 0.0,
-    lmbd_out: float = 0.0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-
-    safe_inv = torch.linalg.inv  # XXX
+    lmbd_in: float = 0.0,  # TODO: remove
+    lmbd_out: float = 0.0,  # TODO: remove
+    tol: float = 0.0,  # TODO: test
+    mix: float = 0.0,  # TODO: remove
+    inv_free: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
 
     # Handle choice of weight decay param
     lmbd_in = max(lmbd_in, lmbd)
     lmbd_out = max(lmbd_out, lmbd)
-    
-    num_factors = len(factors)
-    assert num_factors >= 2, "factors must be a list of at least two tuples (weight_in, weight_out)"
 
-    if coefficients is None:
-        coefficients = [1.0] * num_factors
-    assert len(coefficients) == num_factors, "coefficients must match the number of factors"
+    assert len(factors) >= 2, "factors must be a list of at least two tuples"
+    assert len(factors) == len(coefficients), "coefficients must match the number of factors"
 
     # Pay extra attention to the _t suffix, these are the lookahead weights
     weight_in, weight_out = factors[0]
-    if initial_estimate is not None:
-        weight_in_t, weight_out_t = initial_estimate
-    else:
-        weight_in_t, weight_out_t = weight_in, weight_out
-    rank = weight_in_t.shape[0]
-    eye = torch.eye(rank).to(weight_in_t)
+    weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
+    eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
 
     for i in range(int(2 * (num_iters + 1))):
+        prev_in  = weight_in_t.clone()
+        prev_out = weight_out_t.clone()
+
         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
             # ---------- Weight in ---------- #
-            scale_out = safe_inv((weight_out_t.T @ weight_out_t) + eye.mul(lmbd_in))
             proj_weight_in = weight_in.mul(lmbd_in)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
-                proj_weight_in.add_(coeff * (weight_out_t.T @ factor_out) @ factor_in)
-            weight_in_t = scale_out @ proj_weight_in
+                proj_weight_in.add_((weight_out_t.T @ factor_out) @ factor_in, alpha=coeff)
+            weight_in_sol = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in), proj_weight_in, inv_free=inv_free)
+            weight_in_t = mix * weight_in_t + (1.0 - mix) * weight_in_sol
 
         else:
             # ---------- Weight out ---------- #
-            scale_in = safe_inv((weight_in_t @ weight_in_t.T) + eye.mul(lmbd_out))
-            proj_weight_out = weight_out.mul(lmbd_in)
+            proj_weight_out = weight_out.mul(lmbd_out)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
-                proj_weight_out.add_(coeff * factor_out @ (factor_in @ weight_in_t.T))
-            weight_out_t = proj_weight_out @ scale_in
+                proj_weight_out.add_(factor_out @ (factor_in @ weight_in_t.T), alpha=coeff)
+            weight_out_sol = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(lmbd_out), proj_weight_out.T, inv_free=inv_free).T
+            weight_out_t = mix * weight_out_t + (1.0 - mix) * weight_out_sol
+
+        # ---- Early stop ----
+        if tol > 0:
+            rel_change = max(
+                (weight_in_t - prev_in).norm()  / (prev_in.norm() + 1e-12),
+                (weight_out_t - prev_out).norm() / (prev_out.norm() + 1e-12),
+            )
+            if rel_change < tol:
+                break
 
     return weight_in_t, weight_out_t
 
 
 # @torch.jit.script
-def sqrtm_newton_schulz(A: torch.Tensor, num_iters: int = 6, eps: float = 1e-0) -> torch.Tensor:
+def sqrtm_newton_schulz(A: torch.Tensor, num_iters: int = 6, eps: float = 1e-6) -> torch.Tensor:
     """
     Fast matrix square-root via Newton–Schulz iteration.
     Args
@@ -315,8 +361,7 @@ def sqrtm_newton_schulz(A: torch.Tensor, num_iters: int = 6, eps: float = 1e-0) 
     -------
     (..., n, n)  Matrix square-root of A.
     """
-    return A
-    # return sqrtm_spd(A)
+
     # Add a tiny ridge if the input might be poorly conditioned
     if eps > 0:
         eye = torch.eye(A.shape[-1], dtype=A.dtype, device=A.device)
@@ -372,3 +417,122 @@ def sqrtm_spd(A: torch.Tensor,
         Y = torch.where(small[..., None, None], I, Y)
 
     return Y
+
+
+# @torch.jit.script
+# def scaled_low_rank_sum(
+#     factors: list[tuple[torch.Tensor, torch.Tensor]],
+#     coefficients: list[float],
+#     metrics: tuple[torch.Tensor, torch.Tensor],
+#     start_turn: str = "in",
+#     num_iters: int = 0,
+#     lmbd: float = 0.0,
+#     lmbd_in: float = 0.0,  # TODO: remove
+#     lmbd_out: float = 0.0,  # TODO: remove
+#     tol: float = 0.0,  # TODO: test
+#     mix: float = 0.0,  # TODO: remove
+#     inv_free: bool = True,
+# ) -> tuple[torch.Tensor, torch.Tensor]:
+
+#     # Handle choice of weight decay param
+#     lmbd_in = max(lmbd_in, lmbd)
+#     lmbd_out = max(lmbd_out, lmbd)
+
+#     assert len(factors) >= 2, "factors must be a list of at least two tuples"
+#     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+
+#     # Pay extra attention to the _t suffix, these are the lookahead weights
+#     weight_in, weight_out = factors[0]
+#     weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
+#     eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
+#     metric_in, metric_out = metrics
+
+#     for i in range(int(2 * (num_iters + 1))):
+#         prev_in  = weight_in_t.clone()
+#         prev_out = weight_out_t.clone()
+
+#         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
+#             # ---------- Weight in ---------- #
+#             pivot = weight_in.mul(lmbd_in) + (weight_out_t.T @ weight_out) @ weight_in.mul(coefficients[0])
+#             delta = pivot.clone().zero_()
+#             for coeff, (factor_in, factor_out) in zip(coefficients[1:], factors[1:]):
+#                 delta.add_(coeff * (weight_out_t.T @ factor_out) @ factor_in)
+#             delta = _solve(metric_in, delta.T, inv_free=inv_free).T
+#             sol = _solve(weight_out_t.T @ metric_out @ weight_out_t + eye_r.mul(lmbd_in), pivot.add(delta), inv_free=inv_free)
+#             weight_in_t = mix * weight_in_t + (1.0 - mix) * sol
+
+#         else:
+#             # ---------- Weight out ---------- #
+#             pivot = weight_out.mul(lmbd_out) + weight_out.mul(coefficients[0]) @ (weight_in @ weight_in_t.T)
+#             delta = pivot.clone().zero_()
+#             for coeff, (factor_in, factor_out) in zip(coefficients[1:], factors[1:]):
+#                 delta.add_(coeff * factor_out @ (factor_in @ weight_in_t.T))
+#             delta = _solve(metric_out, delta, inv_free=inv_free)
+#             sol = _solve(weight_in_t @ metric_in @ weight_in_t.T + eye_r.mul(lmbd_out), pivot.add(delta).T, inv_free=inv_free).T
+#             weight_out_t = mix * weight_out_t + (1.0 - mix) * sol
+
+#         # ---- Early stop ----
+#         if tol > 0:
+#             rel_change = max(
+#                 (weight_in_t - prev_in).norm()  / (prev_in.norm() + 1e-12),
+#                 (weight_out_t - prev_out).norm() / (prev_out.norm() + 1e-12),
+#             )
+#             if rel_change < tol:
+#                 break
+
+#     return weight_in_t, weight_out_t
+
+@torch.jit.script
+def scaled_low_rank_sum(
+    factors: list[tuple[torch.Tensor, torch.Tensor]],
+    coefficients: list[float],
+    metrics: tuple[torch.Tensor, torch.Tensor],
+    start_turn: str = "in",
+    num_iters: int = 0,
+    lmbd: float = 0.0,
+    lmbd_in: float = 0.0,  # TODO: remove
+    lmbd_out: float = 0.0,  # TODO: remove
+    tol: float = 0.0,  # TODO: test
+    mix: float = 0.0,  # TODO: remove
+    inv_free: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+
+    # Handle choice of weight decay param
+    lmbd_in = max(lmbd_in, lmbd)
+    lmbd_out = max(lmbd_out, lmbd)
+
+    assert len(factors) >= 2, "factors must be a list of at least two tuples"
+    assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+
+    # Pay extra attention to the _t suffix, these are the lookahead weights
+    weight_in, weight_out = factors[0]
+    input, grad_output_T = factors[1]
+    _, lr = coefficients
+    weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
+    eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
+    metric_in, metric_out = metrics
+
+    # grad = grad_output_T @ input
+    pgrad_output_T = _solve(metric_out, grad_output_T, inv_free=inv_free)
+    pinput = _solve(metric_in, input.T, inv_free=inv_free).T
+
+    for i in range(int(2 * (num_iters + 1))):
+        if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
+            # ---------- Weight in ---------- #
+            pivot = weight_in.mul(lmbd_in) + (weight_out_t.T @ metric_out @ weight_out) @ weight_in
+            weight_in_t = _solve(
+                weight_out_t.T @ metric_out @ weight_out_t + eye_r.mul(lmbd_in),
+                pivot.add((weight_out_t.T @ grad_output_T) @ pinput, alpha=lr),
+                inv_free=inv_free
+            )
+
+        else:
+            # ---------- Weight out ---------- #
+            pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ metric_in @ weight_in_t.T)
+            weight_out_t = _solve(
+                weight_in_t @ metric_in @ weight_in_t.T + eye_r.mul(lmbd_out),
+                pivot.add(pgrad_output_T @ (input @ weight_in_t.T), alpha=lr).T,
+                inv_free=inv_free
+            ).T
+
+    return weight_in_t, weight_out_t

@@ -19,7 +19,7 @@ from src.basic_trainer import BasicTrainer
 from src.models import get_model, get_linear_module
 from src.utils import Metrics, accuracy
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "5"
+os.environ["CUDA_VISIBLE_DEVICES"] = "3"
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ class LinearSyntheticDataset(torch.utils.data.Dataset):
             U, S, Vt = torch.linalg.svd(self.W)
             self.W_opt = U[:, :rank] @ torch.diag(S[:rank]) @ Vt[:rank, :]
             self.fopt = (self.W - self.W_opt).pow(2).sum().item()
-            print(f"Rank-r approximation error (lowest possible) = {self.fopt}")
+            # print(f"Rank-r approximation error (lowest possible) = {self.fopt}")
         elif self.input_type == "random":
             # XXX: not yet sure about this (look up reduced-rank regression)
             _, _, Vt = torch.linalg.svd(self.Y)
@@ -207,24 +207,32 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
 
     # Optimizer
     if cfg.optimizer == "oplora":  # <---
-        from src.oplora.optimizer import OPLoraOptimizer
-        optimizer = OPLoraOptimizer(
-            model,
-            lr=cfg.lr,
-            lookahead_iters=cfg.oplora_config.lookahead_iters,
-            lmbd=cfg.oplora_config.eps_in,
-            momentum=cfg.momentum,
-        )
+        from src.oplora.optimizer import OPLoraOptimizer, ScaledOPLoraOptimizer
+        if cfg.oplora_config.get("scaled", False):
+            logger.info(f"Using Scaled OPLoRA optimizer (beta = {cfg.oplora_config.beta})")
+            optimizer = ScaledOPLoraOptimizer(
+                model,
+                lr=cfg.lr,
+                lookahead_iters=cfg.oplora_config.lookahead_iters,
+                lmbd=cfg.oplora_config.eps_in,
+                momentum=cfg.momentum,
+                beta=cfg.oplora_config.beta,
+            )
+        else:
+            logger.info("Using OPLoRA optimizer")
+            optimizer = OPLoraOptimizer(
+                model,
+                lr=cfg.lr,
+                lookahead_iters=cfg.oplora_config.lookahead_iters,
+                lmbd=cfg.oplora_config.eps_in,
+                momentum=cfg.momentum,
+            )
     else:
         optimizer = get_optimizer(model, cfg)
     scheduler = get_lr_scheduler(optimizer, cfg)
 
     trainer = BasicTrainer(model, train_loader, criterion, test_loader, criterion,
                             optimizer, device, metric_fns=metric_fns)
-
-    # XXX
-    for name, param in model.named_parameters():
-        logger.info(f"Parameter: {name}, Shape: {param.shape}, Norm: {param.norm().item()}")
 
     # ----- Train ----- #
     # Load metrics and model
