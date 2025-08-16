@@ -104,7 +104,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         else:
             param.sub_(param.grad, alpha=lr)
 
-    def adam_step_(self, param, lr, beta1=0.9, beta2=0.999):
+    def adam_step_(self, param, lr, betas=(0.9, 0.999)):
         if param.grad is None:
             return
         pstate = self.state[param]
@@ -113,12 +113,12 @@ class OPLoraOptimizerBase(optim.Optimizer):
         if "exp_avg_sq" not in pstate:
             pstate["exp_avg_sq"] = torch.zeros_like(param)
         exp_avg, exp_avg_sq = pstate["exp_avg"], pstate["exp_avg_sq"]
-        exp_avg.mul_(beta1).add_(param.grad, alpha=1 - beta1)
-        exp_avg_sq.mul_(beta2).addcmul_(param.grad, param.grad, value=1 - beta2)
+        exp_avg.mul_(betas[0]).add_(param.grad, alpha=1 - betas[0])
+        exp_avg_sq.mul_(betas[1]).addcmul_(param.grad, param.grad, value=1 - betas[1])
         denom = exp_avg_sq.sqrt().add_(1e-8)
         pstate["step"] = pstate.get("step", 0) + 1
-        bias_correction1 = 1 - beta1 ** pstate["step"]
-        bias_correction2 = 1 - beta2 ** pstate["step"]
+        bias_correction1 = 1 - betas[0] ** pstate["step"]
+        bias_correction2 = 1 - betas[1] ** pstate["step"]
         step_size = lr * (bias_correction2 ** 0.5) / bias_correction1
         param.addcdiv_(exp_avg, denom, value=-step_size)
 
@@ -350,6 +350,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         lmbd: float = 1e-2,
         momentum: float = 0.0,
         beta: float = 0.99,
+        reduction: str = "mean",
+        kfac: bool = False,
+        start_precond_step: int = 1,
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -361,10 +364,12 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             lmbd=lmbd,
             momentum=momentum,
             beta=beta,
+            reduction=reduction,
+            kfac=kfac,
+            start_precond_step=start_precond_step,
+            step=0,
         )
         super().__init__(model, defaults)
-        self.start_precond_step = 1
-        self.steps = 0
 
     def _init_buffers(self, weight_in, weight_out):
         pstate_in = self.state[weight_in]
@@ -386,10 +391,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
         group = self.param_groups[0]
         lr = group["lr"]
-        beta = group.get("beta", 0.0)
-        momentum = group.get("momentum", 0.0)
-        beta1, beta2 = group.get("betas", (0.9, 0.999))
-        self.steps += 1
+        beta = group["beta"]
+        group["step"] = group.get("step", 0) + 1
 
         # OPLoRA 
         for name, module in self.lora_modules.items():
@@ -421,14 +424,19 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 metric_in = self.state[weight_in]["metric"]
                 metric_out = self.state[weight_out]["metric"]
                 batch_size = input.shape[0]
-                # GtG = input.T @ input / batch_size
-                # GGt = grad_output.T @ grad_output / batch_size
-                GtG = input.T @ (grad_output @ grad_output.T) @ input / batch_size
-                GGt = grad_output.T @ (input @ input.T) @ grad_output / batch_size  # reduction sum or mean??
+                const = 1.0 / batch_size if group["reduction"] == "sum" else batch_size
+                if group["kfac"]:
+                    GtG = input.T @ input / batch_size
+                    GGt = grad_output.T @ grad_output * const
+                else:
+                    GtG = input.T @ (grad_output @ grad_output.T) @ input * const
+                    GGt = grad_output.T @ (input @ input.T) @ grad_output * const
                 metric_in.mul_(beta).add_(GtG, alpha=1.0 - beta)
                 metric_out.mul_(beta).add_(GGt, alpha=1.0 - beta)
+                metric_in = metric_in.add(torch.eye(metric_in.shape[0]).mul(group["lmbd"]).to(metric_in))
+                metric_out = metric_out.add(torch.eye(metric_out.shape[0]).mul(group["lmbd"]).to(metric_out))
 
-                if self.steps >= self.start_precond_step:
+                if group["step"] >= group["start_precond_step"]:
                     weight_in_t, weight_out_t = scaled_low_rank_sum(
                         factors=(
                             (weight_in, weight_out),  # weight = weight_out @ weight_in
@@ -436,20 +444,20 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                         ),
                         coefficients=(1.0, -lr),
                         metrics=(metric_in, metric_out),
-                        num_iters=self.defaults["lookahead_iters"],
-                        lmbd=self.defaults["lmbd"],
+                        num_iters=group["lookahead_iters"],
+                        lmbd=group["lmbd"],
                         inv_free=INV_FREE,
                     )
                     weight_in.copy_(weight_in_t)
                     weight_out.copy_(weight_out_t)
 
                 else:
-                    self.adam_step_(weight_in, lr, beta1=beta1, beta2=beta2)
-                    self.adam_step_(weight_out, lr, beta1=beta1, beta2=beta2)
-                    if self.steps == self.start_precond_step - 1:
+                    self.adam_step_(weight_in, lr)
+                    self.adam_step_(weight_out, lr)
+                    if group["step"] == group["start_precond_step"] - 1:
                         pass  # TODO: delete stats?
 
         for name, param in self.other_parameters.items():
-            self.adam_step_(param, lr, beta1=beta1, beta2=beta2)
+            self.adam_step_(param, lr)
 
         return loss
