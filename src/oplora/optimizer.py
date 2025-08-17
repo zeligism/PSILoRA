@@ -167,13 +167,14 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             return
 
         # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
+        # XXX: How to initialize buffers?
         momentum_rank = round(weight_in.shape[0] * self.defaults["momentum_rank_multiplier"])
-        pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in).mul(momentum_rank ** -0.5)
+        pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)#.mul(momentum_rank ** -0.5)
         pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
 
         if self.defaults["use_momentum_residual"]:
             res_rank = weight_out.shape[0]
-            pstate_in["momentum_residual_factor"] = torch.randn(res_rank, weight_in.shape[1]).to(weight_in).mul(res_rank ** -0.5)
+            pstate_in["momentum_residual_factor"] = torch.randn(res_rank, weight_in.shape[1]).to(weight_in)#.mul(res_rank ** -0.5)
             pstate_out["momentum_residual_factor"] = torch.zeros(weight_out.shape[0], res_rank).to(weight_out)
 
     @torch.no_grad()
