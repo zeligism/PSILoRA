@@ -536,3 +536,8 @@ def scaled_low_rank_sum(
             ).T
 
     return weight_in_t, weight_out_t
+
+
+def naive_orthogonalize(G) -> torch.Tensor:
+    U, S, Vt = torch.linalg.svd(G, full_matrices=False)
+    return U, Vt

@@ -1,6 +1,7 @@
 
 # time python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.1 momentum=0.75 method=oplora_1
 # time python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=1.0 momentum=0.75 method=oplora_1 +oplora_config.scaled=True +oplora_config.beta=0.9995
+# time python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_1
 
 import logging
 from collections import defaultdict
@@ -9,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from .utils import safe_inv, low_rank_sum, scaled_low_rank_sum
+from .utils import _solve, safe_inv, low_rank_sum, scaled_low_rank_sum, naive_orthogonalize
 
 logger = logging.getLogger(__name__)
 logger.level = logging.DEBUG
@@ -18,6 +19,8 @@ COMBINED_SUBSPACE_ITERATION = True
 MOMENTUM_RANK_MULTIPLIER = 1.0
 INV_FREE = True
 
+
+# TODO: handle bias
 
 class OPLoraOptimizerBase(optim.Optimizer):
     def __init__(self, model, defaults):
@@ -104,7 +107,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         else:
             param.sub_(param.grad, alpha=lr)
 
-    def adam_step_(self, param, lr, betas=(0.9, 0.999)):
+    def adam_step_(self, param, lr, betas=(0.9, 0.999), eps=1e-8):
         if param.grad is None:
             return
         pstate = self.state[param]
@@ -115,7 +118,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         exp_avg, exp_avg_sq = pstate["exp_avg"], pstate["exp_avg_sq"]
         exp_avg.mul_(betas[0]).add_(param.grad, alpha=1 - betas[0])
         exp_avg_sq.mul_(betas[1]).addcmul_(param.grad, param.grad, value=1 - betas[1])
-        denom = exp_avg_sq.sqrt().add_(1e-8)
+        denom = exp_avg_sq.sqrt().add_(eps)
         pstate["step"] = pstate.get("step", 0) + 1
         bias_correction1 = 1 - betas[0] ** pstate["step"]
         bias_correction2 = 1 - betas[1] ** pstate["step"]
@@ -123,7 +126,6 @@ class OPLoraOptimizerBase(optim.Optimizer):
         param.addcdiv_(exp_avg, denom, value=-step_size)
 
 
-# TODO: handle bias
 class OPLoraOptimizer(OPLoraOptimizerBase):
     def __init__(
         self,
@@ -143,6 +145,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert lmbd >= 0.0
+
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
@@ -241,7 +244,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             ),
             coefficients=(1.0, -lr * (1 - dampening)),
             num_iters=self.defaults["lookahead_iters"],
-            lmbd=self.defaults["lmbd"],
+            lmbd=lr * self.defaults["lmbd"],
             inv_free=INV_FREE,
         )
         weight_in.copy_(weight_in_t)
@@ -270,16 +273,21 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         buf_factor_in = pstate_in["momentum_factor"]
         buf_factor_out = pstate_out["momentum_factor"]
 
+        # M = grad_output.T @ input + momentum * (buf_factor_out @ buf_factor_in)
+        # U, Vt = naive_orthogonalize(M)
+
         # Preconditioned low-rank momentum
         weight_in_t, weight_out_t = low_rank_sum(
             factors=(
                 (weight_in, weight_out),  # weight = weight_out @ weight_in
                 (input, grad_output.T),  # grad_weight = grad_output^T @ input
                 (buf_factor_in, buf_factor_out),  # buf = buf_factor_in @ buf_factor_out
+                # (Vt, U),
             ),
             coefficients=(1.0, -lr * (1 - dampening), -lr * momentum),
+            # coefficients=(1.0, -lr),
             num_iters=self.defaults["lookahead_iters"],
-            lmbd=self.defaults["lmbd"],
+            lmbd=lr * self.defaults["lmbd"],
             inv_free=INV_FREE,
         )
         weight_in.copy_(weight_in_t)
@@ -300,7 +308,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
                 ],
                 coefficients=[momentum, 1.0 - dampening],
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=self.defaults["lmbd_momentum"],
+                lmbd=self.defaults["lr"] * self.defaults["lmbd_momentum"],
                 inv_free=INV_FREE,
             )
             buf_factor_in.copy_(buf_factor_in_next)
@@ -318,7 +326,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
                 ],
                 coefficients=[momentum, 1.0 - dampening, 1.0],
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=self.defaults["lmbd_momentum"],
+                lmbd=self.defaults["lr"] * self.defaults["lmbd_momentum"],
                 inv_free=INV_FREE,
             )
             # residual <- residual + alpha * low_rank_momentum + grad_weight - low_rank_momentum_next
@@ -331,13 +339,147 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
                 ],
                 coefficients=(1.0, momentum, 1.0, -1.0),
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=self.defaults["lmbd_momentum"],
+                lmbd=self.defaults["lr"] * self.defaults["lmbd_momentum"],
                 inv_free=INV_FREE,
             )
             buf_factor_in.copy_(buf_factor_in_next)
             buf_factor_out.copy_(buf_factor_out_next)
             res_factor_in.copy_(res_factor_in_next)
             res_factor_out.copy_(res_factor_out_next)
+
+
+class OPLoraOptimizerProj(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lr: float = 0.001,
+        lookahead_iters: int = 0,
+        lmbd: float = 1e-2,
+        lmbd_momentum: float | None = None,  # TODO: might not be necessary
+        momentum: float = 0.0,
+        dampening: float = 0.0,  # TODO: might not be necessary
+        use_momentum_residual: bool = False,
+        momentum_rank_multiplier: float = MOMENTUM_RANK_MULTIPLIER,
+        start_turn: str = "in",  # TODO: might not be necessary
+    ) -> None:
+        # sanity checks
+        assert lr > 0.0
+        assert lookahead_iters >= 0
+        assert lmbd >= 0.0
+        defaults = dict(
+            lr=lr,
+            lookahead_iters=lookahead_iters,
+            lmbd=lmbd,
+            lmbd_momentum=lmbd_momentum or lmbd,
+            momentum=momentum,
+            dampening=dampening,
+            use_momentum_residual=use_momentum_residual,
+            momentum_rank_multiplier=momentum_rank_multiplier,
+            start_turn=start_turn,
+        )
+        super().__init__(model, defaults)
+
+    def _init_buffers(self, weight_in, weight_out):
+        return
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        group = self.param_groups[0]
+        lr = group["lr"]
+        momentum = group.get("momentum", 0.0)
+        dampening = group.get("dampening", 0.0)
+
+        # OPLoRA + momentum step
+        for name, module in self.lora_modules.items():
+            input = self.inputs.pop(module, None)
+            grad_output = self.grad_outputs.pop(module, None)
+            self.is_stale_grad_outputs[module] = True
+
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+
+            if input is None or grad_output is None:
+                if weight_in.grad is None or weight_out.grad is None:
+                    continue
+                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
+                self.sgd_step_(weight_in, lr)
+                self.sgd_step_(weight_out, lr)
+                continue
+
+            input = input.to(weight_in.dtype)
+            grad_output = grad_output.to(weight_in.dtype)
+
+            # Infer gradient clipping scale
+            if weight_in.grad is not None:
+                effective_norm = torch.norm(weight_in.grad).item()
+                true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
+                clip_scale = effective_norm / true_norm if true_norm > 1e-12 else 1.0
+                grad_output *= clip_scale
+
+            # Preconditioned low-rank gradient descent
+            weight_in_t, weight_out_t = low_rank_sum(
+                factors=(
+                    (weight_in, weight_out),  # weight = weight_out @ weight_in
+                    (input, grad_output.T),  # grad_weight = grad_output^T @ input
+                ),
+                coefficients=(1.0, -lr * (1 - dampening)),
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=lr * self.defaults["lmbd"],
+                inv_free=INV_FREE,
+            )
+            weight_in.copy_(weight_in_t)
+            weight_out.copy_(weight_out_t)
+
+            self.proj_momentum_and_apply(
+                weight_in, weight_out, input, grad_output, lr, momentum, dampening=dampening
+            )
+
+        # SGD + momentum step for other parameters
+        for name, param in self.other_parameters.items():
+            self.sgd_step_(param, lr, momentum=momentum, dampening=dampening)
+
+        return loss
+
+    def proj_momentum_and_apply(self, weight_in, weight_out, input, grad_output, lr, momentum, dampening=0.0):
+        pstate_in = self.state[weight_in]
+        pstate_out = self.state[weight_out]
+
+        # Compute preconditioned gradients
+        eye = torch.eye(weight_in.shape[0]).mul(lr * self.defaults["lmbd"]).to(weight_in)
+        precond_in = _solve(weight_out.T @ weight_out + eye, weight_out.T, inv_free=INV_FREE)
+        precond_out = _solve(weight_in @ weight_in.T + eye, weight_in, inv_free=INV_FREE).T
+        grad_weight_in = (precond_in @ grad_output.T) @ input
+        grad_weight_out = grad_output.T @ (input @ precond_out)
+
+        if "prev" not in pstate_in and "prev" not in pstate_out:
+            pstate_in["momentum_buffer"] = grad_weight_in.clone().detach()
+            pstate_out["momentum_buffer"] = grad_weight_out.clone().detach()
+            pstate_in["prev"] = weight_in.clone().detach()
+            pstate_out["prev"] = weight_out.clone().detach()
+            return
+
+        # Project momentum
+        buf_in, buf_out = pstate_in["momentum_buffer"], pstate_out["momentum_buffer"]
+        prev_in, prev_out = pstate_in["prev"], pstate_out["prev"]
+        proj_buf_in = (precond_in @ prev_out) @ buf_in
+        proj_buf_out = buf_out @ (prev_in @ precond_out)
+        buf_in.copy_(
+            proj_buf_in.mul(momentum).add_(grad_weight_in, alpha=1.0 - dampening)
+        )
+        buf_out.copy_(
+            proj_buf_out.mul(momentum).add_(grad_weight_out, alpha=1.0 - dampening)
+        )
+        pstate_in["prev"] = weight_in.clone().detach()
+        pstate_out["prev"] = weight_out.clone().detach()
+
+        # Apply
+        weight_in.sub_(proj_buf_in, alpha=lr * momentum)
+        weight_out.sub_(proj_buf_out, alpha=lr * momentum)
 
 
 class ScaledOPLoraOptimizer(OPLoraOptimizerBase):

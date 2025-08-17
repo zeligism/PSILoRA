@@ -207,7 +207,7 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
 
     # Optimizer
     if cfg.optimizer == "oplora":  # <---
-        from src.oplora.optimizer import OPLoraOptimizer, ScaledOPLoraOptimizer
+        from src.oplora.optimizer import OPLoraOptimizer, OPLoraOptimizerProj, ScaledOPLoraOptimizer
         if cfg.oplora_config.get("scaled", False):
             logger.info(f"Using Scaled OPLoRA optimizer (beta = {cfg.oplora_config.beta})")
             optimizer = ScaledOPLoraOptimizer(
