@@ -39,8 +39,9 @@ class BasicTrainer:
             loss.backward()
             self.optimizer.step()
 
-            if hasattr(self.model, "project_back"):
-                self.model.project_back()
+            for m in self.model.modules():
+                if hasattr(m, "project_back"):
+                    m.project_back()
 
             avg_meters.update({"loss": loss.item()})
             for metric_key, metric_fn in self.metric_fns.items():
