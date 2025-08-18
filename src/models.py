@@ -33,34 +33,66 @@ class LeNet5(nn.Module):
         return x
 
 
-class NeuralNet(nn.Module):
-    def __init__(self, hidden_size, num_channels=1, img_size=32, num_hidden_layers=10, num_classes=10, dropout_p=0.1, LinearModule=nn.Linear):
+class ResidualMLPBlock(nn.Module):
+    def __init__(self, dim, hidden_mult=4, p=0.1, LinearModule=nn.Linear):
         super().__init__()
-
-        self.feature_extractor = nn.Sequential(
-            nn.Flatten(1),
-            LinearModule(num_channels * img_size * img_size, hidden_size),
-            nn.ReLU(inplace=True),
-            nn.Dropout(p=dropout_p),
-        )
-        self.hidden_layers = []
-        for _ in range(num_hidden_layers):
-            self.hidden_layers.append(nn.Sequential(
-                LinearModule(hidden_size, hidden_size),
-                nn.ReLU(inplace=True),
-                nn.Dropout(p=dropout_p),
-            ))
-        self.hidden_layers = nn.Sequential(*self.hidden_layers)
-
-        self.classifier = nn.Sequential(
-            LinearModule(hidden_size, num_classes),
-        )
+        self.norm = nn.LayerNorm(dim)
+        self.activation = nn.GELU()
+        self.dropout = nn.Dropout(p)
+        self.fc1  = LinearModule(dim, dim * hidden_mult)
+        self.fc2  = LinearModule(dim * hidden_mult, dim)
 
     def forward(self, x):
-        x = self.feature_extractor(x)
-        x = self.hidden_layers(x)
-        x = self.classifier(x)
-        return x
+        h = self.norm(x)
+        h = self.activation(self.fc1(h))
+        h = self.dropout(self.fc2(h))
+        return x + h
+
+
+class PatchMLP(nn.Module):
+    def __init__(
+        self,
+        img_size=32,
+        patch_dim=4,
+        num_channels=3,
+        hidden_dim=256,
+        depth=4,
+        num_classes=10,
+        mlp_ratio=2,
+        dropout_p=0.1,
+        LinearModule=nn.Linear,
+    ):
+        super().__init__()
+        assert img_size % patch_dim == 0
+        self.grid_size = img_size // patch_dim
+        num_tokens = self.grid_size * self.grid_size
+
+        self.patchify = nn.Conv2d(
+            num_channels, hidden_dim, kernel_size=patch_dim, stride=patch_dim, bias=True
+        )
+        self.pos_embed = nn.Parameter(torch.zeros(1, num_tokens, hidden_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+        self.blocks = nn.ModuleList([
+            ResidualMLPBlock(
+                hidden_dim, hidden_mult=mlp_ratio, p=dropout_p, LinearModule=LinearModule
+            )
+            for _ in range(depth)
+        ])
+
+        self.norm = nn.LayerNorm(hidden_dim)
+        self.head = LinearModule(hidden_dim, num_classes)
+
+    def forward(self, x):
+        # x: (N, C, H, W)
+        x = self.patchify(x)  # (N, hidden_dim, kh, kw)
+        x = x.flatten(2).transpose(1, 2)  # (N, T, hidden_dim)
+        x = x + self.pos_embed
+        for block in self.blocks:
+            x = block(x)
+        x = self.norm(x)
+        x = x.mean(dim=1)  # average tokens -> (N, hidden_dim)
+        return self.head(x)  # (N, num_classes)
 
 
 class LoRALinear(nn.Linear):
@@ -100,7 +132,7 @@ class LoRALinear(nn.Linear):
 
     def forward(self, x: torch.Tensor):
         result = nn.functional.linear(x, self.weight, bias=self.bias)
-        result += x @ self.lora_A.transpose(0, 1) @ self.lora_B.transpose(0, 1)
+        result += x @ self.lora_A.T @ self.lora_B.T
         if self.bias is not None:
             result += self.lora_bias.view(1, -1)
         return result
@@ -148,9 +180,9 @@ class SVDLoRALinear(nn.Linear):
 
     @torch.no_grad()
     def project(self, W):
-        rank = self.rank
+        r = self.rank
         U, S, Vt = torch.linalg.svd(W)
-        self.lora_W.copy_(U[:, :rank] @ torch.diag(S[:rank]) @ Vt[:rank, :])
+        self.lora_W.copy_(U[:, :r] @ torch.diag(S[:r]) @ Vt[:r, :])
 
     @torch.no_grad()
     def project_back(self):
@@ -167,8 +199,10 @@ def get_model(model_name, model_config, dataset_name, LinearModule=nn.Linear):
     num_classes = 100 if "cifar100" in dataset_name else 10
     if model_name == "lenet5":
         model = LeNet5(num_channels=num_channels, num_classes=num_classes, LinearModule=LinearModule)
-    elif model_name == "nn":
-        model = NeuralNet(model_config.hidden_size, num_channels=num_channels, num_classes=num_classes, LinearModule=LinearModule)
+    elif model_name == "patchmlp":
+        model = PatchMLP(
+            num_channels=num_channels, num_classes=num_classes, LinearModule=LinearModule
+        )
     elif model_name == "linear":
         # W_0 is basically a kaiming_unform initialized weight
         W_0 = nn.Linear(model_config.in_features, model_config.out_features, bias=False).weight.data.detach().clone()
