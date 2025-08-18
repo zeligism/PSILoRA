@@ -2,6 +2,7 @@
 # time python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.1 momentum=0.75 method=oplora_1
 # time python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=1.0 momentum=0.75 method=oplora_1 +oplora_config.scaled=True +oplora_config.beta=0.9995
 # time python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_1
+# time python -m src.run_simple_optimizer dataset=mnist model=patchmlp num_epochs=11 identifier=hello optimizer=sgd lr=0.02 momentum=0.9 method=oplora_0 oplora_config.eps_in=1e-1
 
 import logging
 from collections import defaultdict
@@ -17,10 +18,9 @@ logger.level = logging.DEBUG
 
 COMBINED_SUBSPACE_ITERATION = True
 MOMENTUM_RANK_MULTIPLIER = 1.0
+USE_MOMENTUM_RESIDUAL = False
 INV_FREE = True
 
-
-# TODO: handle bias
 
 class OPLoraOptimizerBase(optim.Optimizer):
     def __init__(self, model, defaults):
@@ -57,7 +57,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
 
     @staticmethod
     def _is_lora_module(module):
-        return hasattr(module, 'lora_A') and hasattr(module, 'lora_B')  # XXX: This is a hack to identify LoRA modules.
+        # TODO: This is a hack to identify LoRA modules. Is there a better way?
+        return hasattr(module, 'lora_A') and hasattr(module, 'lora_B')
 
     @staticmethod
     def get_lora_weights(module):
@@ -126,6 +127,10 @@ class OPLoraOptimizerBase(optim.Optimizer):
         param.addcdiv_(exp_avg, denom, value=-step_size)
 
 
+# ================================================================
+# ====================== OPLoRA Optimizers ======================
+# ================================================================
+
 class OPLoraOptimizer(OPLoraOptimizerBase):
     def __init__(
         self,
@@ -134,10 +139,10 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 0,
         lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # TODO: might not be necessary
+        lmbd_momentum: float | None = None,  # XXX
         momentum: float = 0.0,
         dampening: float = 0.0,  # TODO: might not be necessary
-        use_momentum_residual: bool = False,
+        use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
         momentum_rank_multiplier: float = MOMENTUM_RANK_MULTIPLIER,
         start_turn: str = "in",  # TODO: might not be necessary
     ) -> None:
@@ -150,7 +155,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             lr=lr,
             lookahead_iters=lookahead_iters,
             lmbd=lmbd,
-            lmbd_momentum=lmbd_momentum or lmbd,
+            lmbd_momentum=lmbd if lmbd_momentum is None else lmbd_momentum,
             momentum=momentum,
             dampening=dampening,
             use_momentum_residual=use_momentum_residual,
@@ -188,6 +193,8 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         lr = group["lr"]
         momentum = group.get("momentum", 0.0)
         dampening = group.get("dampening", 0.0)
+        # group["step"] = group.get("step", 0) + 1
+        # self.defaults["lmbd"] = max(1e-6 / lr, self.defaults["lmbd"] * (1 / group["step"]))
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
@@ -294,6 +301,14 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         weight_in.copy_(weight_in_t)
         weight_out.copy_(weight_out_t)
 
+        # # XXX: DEBUG
+        # G = grad_output.T @ input
+        # M = G.add(buf_factor_out @ buf_factor_in, alpha=momentum)
+        # U, S, Vt = torch.linalg.svd((weight_out @ weight_in).sub(M, alpha=lr))
+        # r = weight_in.shape[0]
+        # weight_in.copy_(torch.diag(S[:r]) @ Vt[:r, :])
+        # weight_out.copy_(U[:, :r])
+
     def update_lowrank_momentum(self, weight_in, weight_out, input, grad_output, momentum, dampening=0.0):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
@@ -314,6 +329,15 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             )
             buf_factor_in.copy_(buf_factor_in_next)
             buf_factor_out.copy_(buf_factor_out_next)
+
+            # # XXX: DEBUG
+            # M = (grad_output.T @ input).add(buf_factor_out @ buf_factor_in, alpha=momentum)
+            # # U, S, Vt = torch.linalg.svd(M)
+            # # r = buf_factor_in.shape[0]
+            # # buf_factor_in.copy_(torch.diag(S[:r] ** 0.5) @ Vt[:r, :])
+            # # buf_factor_out.copy_(U[:, :r] @ torch.diag(S[:r] ** 0.5))
+            # pstate_in["momentum_factor"] = M
+            # pstate_out["momentum_factor"] = torch.eye(M.shape[0]).to(M)
 
         else:
             res_factor_in = pstate_in["momentum_residual_factor"]
@@ -482,6 +506,10 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
         weight_in.sub_(proj_buf_in, alpha=lr * momentum)
         weight_out.sub_(proj_buf_out, alpha=lr * momentum)
 
+
+# ================================================================
+# =================== Scaled OPLoRA Optimizers ===================
+# ================================================================
 
 class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
     def __init__(
