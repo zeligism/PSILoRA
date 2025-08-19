@@ -2,7 +2,7 @@
 # python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.1 momentum=0.75 method=oplora_1
 # python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.5 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.6 oplora_config.beta2=0.9995
 # python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_1
-# python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.05 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.0 oplora_config.beta2=0.9995
+# python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.9 oplora_config.beta2=0.999
 # python -m src.run_simple_optimizer dataset=mnist model=patchmlp num_epochs=11 identifier=hello optimizer=sgd lr=0.02 momentum=0.9 method=oplora_0 oplora_config.lmbd=1e-1
 
 import logging
@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from .utils import _solve, safe_inv, low_rank_sum, scaled_low_rank_sum, naive_orthogonalize
+from .utils import _solve, safe_inv, low_rank_sum, scaled_low_rank_sum, naive_orthogonalize, sqrtm_newton_schulz
 
 logger = logging.getLogger(__name__)
 logger.level = logging.DEBUG
@@ -524,6 +524,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         betas: float = (0.9, 0.999),
         reduction: str = "mean",
         kfac: bool = True,
+        sqrt_metric: bool = True,
         start_precond_step: int = 1,
     ) -> None:
         # sanity checks
@@ -538,8 +539,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             betas=betas,
             reduction=reduction,
             kfac=kfac,
+            sqrt_metric=sqrt_metric,
             start_precond_step=start_precond_step,
-            step=0,
         )
         super().__init__(model, defaults)
 
@@ -597,6 +598,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     clip_scale = min(1.0, effective_norm / true_norm) if true_norm > 1e-12 else 1.0
                     grad_output *= clip_scale
 
+                # Compute K-FAC and Shampoo-like preconditioners
                 metric_in = self.state[weight_in]["metric"]
                 metric_out = self.state[weight_out]["metric"]
                 batch_size = input.shape[0]
@@ -609,10 +611,15 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     GGt = grad_output.T @ (input @ input.T) @ grad_output * const
                 metric_in.mul_(beta2).add_(GtG, alpha=1.0 - beta2)
                 metric_out.mul_(beta2).add_(GGt, alpha=1.0 - beta2)
-                metric_in = metric_in.add(torch.eye(metric_in.shape[0]).mul(group["lmbd"]).to(metric_in))
-                metric_out = metric_out.add(torch.eye(metric_out.shape[0]).mul(group["lmbd"]).to(metric_out))
 
                 if group["step"] >= group["start_precond_step"]:
+                    # metric_in = metric_in.add(torch.eye(metric_in.shape[0]).mul(lr * group["lmbd"]).to(metric_in))
+                    # metric_out = metric_out.add(torch.eye(metric_out.shape[0]).mul(lr * group["lmbd"]).to(metric_out))
+                    if group["sqrt_metric"]:
+                        metric_in = sqrtm_newton_schulz(metric_in)
+                        metric_out = sqrtm_newton_schulz(metric_out)
+
+                    # Scaled OPLoRA step
                     buf_factor_in = self.state[weight_in]["momentum_factor"]
                     buf_factor_out = self.state[weight_out]["momentum_factor"]
                     weight_in_t, weight_out_t = scaled_low_rank_sum(
@@ -621,7 +628,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                             (input, grad_output.T),  # grad_weight = grad_output^T @ input
                             (buf_factor_in, buf_factor_out),
                         ],
-                        coefficients=(1.0, -lr, -lr * (1 - beta1) * beta1),
+                        coefficients=(1.0, -lr, -lr * (1 - beta1) * beta1),  # XXX: (1)
                         metrics=(metric_in, metric_out),
                         num_iters=group["lookahead_iters"],
                         lmbd=lr * group["lmbd"],
@@ -644,19 +651,18 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     buf_factor_in.copy_(buf_factor_in_next)
                     buf_factor_out.copy_(buf_factor_out_next)
 
-                    if group["step"] % 100 == 0:
-                        print(name, metric_in.mean().item(), torch.trace(metric_in).item(), metric_out.mean().item(), torch.trace(metric_out).item())
+                    # if group["step"] % 100 == 0:
+                    #     print(name, torch.trace(metric_in).item(), torch.trace(metric_out).item())
 
                 else:
-                    self.adam_step_(weight_in, lr)
-                    self.adam_step_(weight_out, lr)
+                    self.adam_step_(weight_in, lr, betas=(beta1, beta2))
+                    self.adam_step_(weight_out, lr, betas=(beta1, beta2))
                     if group["step"] == group["start_precond_step"] - 1:
                         pass  # TODO: delete stats?
 
         for name, param in self.other_parameters.items():
-            # XXX
+            # XXX: (2)
             # self.adam_step_(param, lr, betas=(beta1, beta2))
-            # self.adam_step_(param, lr)
             self.sgd_step_(param, lr, momentum=beta1)
 
         return loss

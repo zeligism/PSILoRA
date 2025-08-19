@@ -451,7 +451,6 @@ def scaled_low_rank_sum(
     weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
     eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
     metric_in, metric_out = metrics
-    metric_in, metric_out = sqrtm_newton_schulz(metric_in), sqrtm_newton_schulz(metric_out)  # XXX
 
     # # grad = grad_output_T @ input
     # pinput = _solve(metric_in, input.T, inv_free=inv_free).T
