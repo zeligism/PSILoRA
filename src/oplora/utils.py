@@ -482,6 +482,7 @@ def sqrtm_spd(A: torch.Tensor,
 
 #     return weight_in_t, weight_out_t
 
+
 @torch.jit.script
 def scaled_low_rank_sum(
     factors: list[tuple[torch.Tensor, torch.Tensor]],
@@ -506,32 +507,51 @@ def scaled_low_rank_sum(
 
     # Pay extra attention to the _t suffix, these are the lookahead weights
     weight_in, weight_out = factors[0]
-    input, grad_output_T = factors[1]
-    _, lr = coefficients
+    # input, grad_output_T = factors[1]
+    # _, lr = coefficients
     weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
     eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
     metric_in, metric_out = metrics
 
-    # grad = grad_output_T @ input
-    pgrad_output_T = _solve(metric_out, grad_output_T, inv_free=inv_free)
-    pinput = _solve(metric_in, input.T, inv_free=inv_free).T
+    # # grad = grad_output_T @ input
+    # pinput = _solve(metric_in, input.T, inv_free=inv_free).T
+    # pgrad_output_T = _solve(metric_out, grad_output_T, inv_free=inv_free)
+    pfactors = [
+        (
+            _solve(metric_in, factor_in.T, inv_free=inv_free).T,
+            _solve(metric_out, factor_out, inv_free=inv_free),
+        )
+        for factor_in, factor_out in factors[1:]
+    ]
 
     for i in range(int(2 * (num_iters + 1))):
         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
             # ---------- Weight in ---------- #
             pivot = weight_in.mul(lmbd_in) + (weight_out_t.T @ metric_out @ weight_out) @ weight_in
+            for coeff, (factor_in, factor_out), (pfactor_in, pfactor_out) in zip(coefficients[1:], factors[1:], pfactors):
+                pivot.add_(
+                    (weight_out_t.T @ factor_out) @ pfactor_in,
+                    alpha=coeff
+                )
             weight_in_t = _solve(
                 weight_out_t.T @ metric_out @ weight_out_t + eye_r.mul(lmbd_in),
-                pivot.add((weight_out_t.T @ grad_output_T) @ pinput, alpha=lr),
+                # pivot.add((weight_out_t.T @ grad_output_T) @ pinput, alpha=lr),
+                pivot,
                 inv_free=inv_free
             )
 
         else:
             # ---------- Weight out ---------- #
             pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ metric_in @ weight_in_t.T)
+            for coeff, (factor_in, factor_out), (pfactor_in, pfactor_out) in zip(coefficients[1:], factors[1:], pfactors):
+                pivot.add_(
+                    pfactor_out @ (factor_in @ weight_in_t.T),
+                    alpha=coeff
+                )
             weight_out_t = _solve(
                 weight_in_t @ metric_in @ weight_in_t.T + eye_r.mul(lmbd_out),
-                pivot.add(pgrad_output_T @ (input @ weight_in_t.T), alpha=lr).T,
+                # pivot.add(pgrad_output_T @ (input @ weight_in_t.T), alpha=lr).T,
+                pivot.T,
                 inv_free=inv_free
             ).T
 

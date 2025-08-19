@@ -49,6 +49,36 @@ class ResidualMLPBlock(nn.Module):
         return x + h
 
 
+class MixerBlock(nn.Module):
+    def __init__(self, num_tokens, hidden_dim, mlp_dim_token=128, mlp_dim_channel=512, p=0.1, LinearModule=nn.Linear):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.token_mlp = nn.Sequential(
+            LinearModule(num_tokens, mlp_dim_token),
+            nn.GELU(),
+            nn.Dropout(p),
+            LinearModule(mlp_dim_token, num_tokens),
+            nn.Dropout(p),
+        )
+        self.norm2 = nn.LayerNorm(hidden_dim)
+        self.channel_mlp = nn.Sequential(
+            LinearModule(hidden_dim, mlp_dim_channel),
+            nn.GELU(),
+            nn.Dropout(p),
+            LinearModule(mlp_dim_channel, hidden_dim),
+            nn.Dropout(p),
+        )
+
+    def forward(self, x):
+        # x: (N, T, D)
+        y = self.norm1(x)
+        y = self.token_mlp(y.transpose(1, 2)).transpose(1, 2)
+        x = x + y
+        y = self.norm2(x)
+        y = self.channel_mlp(y)
+        return x + y
+
+
 class PatchMLP(nn.Module):
     def __init__(
         self,
@@ -58,7 +88,7 @@ class PatchMLP(nn.Module):
         hidden_dim=256,
         depth=4,
         num_classes=10,
-        mlp_ratio=2,
+        hidden_mult=2,
         dropout_p=0.1,
         LinearModule=nn.Linear,
     ):
@@ -75,8 +105,16 @@ class PatchMLP(nn.Module):
 
         self.blocks = nn.ModuleList([
             ResidualMLPBlock(
-                hidden_dim, hidden_mult=mlp_ratio, p=dropout_p, LinearModule=LinearModule
+                hidden_dim, hidden_mult=hidden_mult, p=dropout_p, LinearModule=LinearModule
             )
+            # MixerBlock(
+            #     num_tokens=num_tokens,
+            #     hidden_dim=hidden_dim,
+            #     # mlp_dim_token=int(num_tokens * hidden_mult),
+            #     # mlp_dim_channel=int(hidden_dim * hidden_mult),
+            #     p=dropout_p,
+            #     LinearModule=LinearModule
+            # )
             for _ in range(depth)
         ])
 
@@ -194,19 +232,25 @@ class SVDLoRALinear(nn.Linear):
 
 
 
-def get_model(model_name, model_config, dataset_name, LinearModule=nn.Linear):
-    num_channels = 1 if "mnist" in dataset_name else 3
-    num_classes = 100 if "cifar100" in dataset_name else 10
-    if model_name == "lenet5":
+def get_model(cfg, LinearModule=nn.Linear):
+    num_channels = 1 if "mnist" in cfg.dataset else 3
+    num_classes = 100 if "cifar100" in cfg.dataset else 10
+    if cfg.model == "lenet5":
         model = LeNet5(num_channels=num_channels, num_classes=num_classes, LinearModule=LinearModule)
-    elif model_name == "patchmlp":
+    elif cfg.model == "patchmlp":
         model = PatchMLP(
             num_channels=num_channels, num_classes=num_classes, LinearModule=LinearModule
         )
-    elif model_name == "linear":
+    elif cfg.model == "linear":
         # W_0 is basically a kaiming_unform initialized weight
-        W_0 = nn.Linear(model_config.in_features, model_config.out_features, bias=False).weight.data.detach().clone()
-        model = LinearModule(model_config.in_features, model_config.out_features, bias=False, inital_lora_weight=W_0, zero_base_weight=True)
+        full_model = nn.Linear(cfg.dataset_config.in_features, cfg.dataset_config.out_features, bias=False)
+        if cfg.method == "full":
+            model = full_model
+        else:
+            W_0 = full_model.weight.clone().detach()
+            model = LinearModule(
+                cfg.dataset_config.in_features, cfg.dataset_config.out_features, bias=False, inital_lora_weight=W_0, zero_base_weight=True
+            )
     return model
 
 
@@ -218,31 +262,10 @@ def get_linear_module(cfg):
     elif cfg.method == "svdlora":
         LinearModule = partial(SVDLoRALinear, rank=cfg.rank)
     elif cfg.method == "oplora":
+        raise NotImplementedError("Deprecated: Use lora with OPLoRAOptimizer instead.")
         # We import OPLoRA lazily
         from .models_oplora import OPLoRALinear
-
-        class DebugOPLoRALinear(OPLoRALinear):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.svdlora = SVDLoRALinear(*args, **kwargs)
-                with torch.no_grad():
-                    nn.init.zeros_(self.svdlora.lora_W)
-
-            def forward(self, x: torch.Tensor):
-                result = nn.functional.linear(x, self.weight + self.svdlora.lora_W, bias=self.bias)
-                result += oplora_linear(x, self.lora_A, self.lora_B, bias=self.lora_bias, oplora_config=self.oplora_config)
-                return result
-
-            @torch.no_grad()
-            def project_back(self):
-                # self.svdlora.project_back()
-                self.svdlora.lora_W.zero_()
-                if self.svdlora.lora_bias is not None:
-                    self.svdlora.lora_bias.zero_()
-
-        # XXX
         LinearModule = partial(OPLoRALinear, rank=cfg.rank)
-        # LinearModule = partial(DebugOPLoRALinear, rank=cfg.rank)
     else:
         raise NotImplementedError(cfg.method)
 

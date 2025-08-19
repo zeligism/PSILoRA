@@ -1,0 +1,23 @@
+task_name: ${task.model}_${task.dataset}
+dataset: linear
+model: linear
+dataset_config:
+  in_features: 200
+  out_features: 600
+  rank: ${rank}
+  input_type: eye  # eye or random
+
+num_epochs: 100
+batch_size: 64
+test_batch_size: 512
+num_workers: 2
+
+optimizer: sgd
+lr: 0.01
+momentum: 0.9
+target_metric: test_loss
+
+lora_rank: 8
+oplora_config:
+  lookahead_iters: 0
+  lmbd: 1e-2

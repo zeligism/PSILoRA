@@ -1,8 +1,8 @@
 
-# time python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.1 momentum=0.75 method=oplora_1
-# time python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=1.0 momentum=0.75 method=oplora_1 +oplora_config.scaled=True +oplora_config.beta=0.9995
-# time python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_1
-# time python -m src.run_simple_optimizer dataset=mnist model=patchmlp num_epochs=11 identifier=hello optimizer=sgd lr=0.02 momentum=0.9 method=oplora_0 oplora_config.eps_in=1e-1
+# python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.1 momentum=0.75 method=oplora_1
+# python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.5 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.6 oplora_config.beta2=0.9995
+# python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_1
+# python -m src.run_simple_optimizer dataset=mnist model=patchmlp num_epochs=11 identifier=hello optimizer=sgd lr=0.02 momentum=0.9 method=oplora_0 oplora_config.lmbd=1e-1
 
 import logging
 from collections import defaultdict
@@ -80,7 +80,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
             if len(input) > 1:
                 logger.warning(f"Module {module} received multiple inputs, using the first one.")
             input = input[0]
-            self.inputs[module] = input.view(-1, input.shape[-1]).clone().detach()
+            self.inputs[module] = input.contiguous().view(-1, input.shape[-1]).clone().detach()
             self.is_stale_grad_outputs[module] = True
 
     def _save_grad_output(self, module, grad_input, grad_output):
@@ -520,7 +520,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         lookahead_iters: int = 0,
         lmbd: float = 1e-2,
         momentum: float = 0.0,
-        beta: float = 0.99,
+        betas: float = (0.9, 0.9995),
         reduction: str = "mean",
         kfac: bool = False,
         start_precond_step: int = 1,
@@ -534,7 +534,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             lookahead_iters=lookahead_iters,
             lmbd=lmbd,
             momentum=momentum,
-            beta=beta,
+            betas=betas,
             reduction=reduction,
             kfac=kfac,
             start_precond_step=start_precond_step,
@@ -553,6 +553,10 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         pstate_in["metric"] = torch.eye(weight_in.shape[1]).mul(damp).to(weight_in)
         pstate_out["metric"] = torch.eye(weight_out.shape[0]).mul(damp).to(weight_out)
 
+        momentum_rank = round(weight_in.shape[0] * MOMENTUM_RANK_MULTIPLIER)
+        pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
+        pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = None
@@ -562,7 +566,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
         group = self.param_groups[0]
         lr = group["lr"]
-        beta = group["beta"]
+        beta1, beta2 = group["betas"]
         group["step"] = group.get("step", 0) + 1
 
         # OPLoRA 
@@ -602,18 +606,21 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 else:
                     GtG = input.T @ (grad_output @ grad_output.T) @ input * const
                     GGt = grad_output.T @ (input @ input.T) @ grad_output * const
-                metric_in.mul_(beta).add_(GtG, alpha=1.0 - beta)
-                metric_out.mul_(beta).add_(GGt, alpha=1.0 - beta)
+                metric_in.mul_(beta2).add_(GtG, alpha=1.0 - beta2)
+                metric_out.mul_(beta2).add_(GGt, alpha=1.0 - beta2)
                 metric_in = metric_in.add(torch.eye(metric_in.shape[0]).mul(group["lmbd"]).to(metric_in))
                 metric_out = metric_out.add(torch.eye(metric_out.shape[0]).mul(group["lmbd"]).to(metric_out))
 
                 if group["step"] >= group["start_precond_step"]:
+                    buf_factor_in = self.state[weight_in]["momentum_factor"]
+                    buf_factor_out = self.state[weight_out]["momentum_factor"]
                     weight_in_t, weight_out_t = scaled_low_rank_sum(
-                        factors=(
+                        factors=[
                             (weight_in, weight_out),  # weight = weight_out @ weight_in
                             (input, grad_output.T),  # grad_weight = grad_output^T @ input
-                        ),
-                        coefficients=(1.0, -lr),
+                            (buf_factor_in, buf_factor_out),
+                        ],
+                        coefficients=(1.0, -lr, -lr * beta1),
                         metrics=(metric_in, metric_out),
                         num_iters=group["lookahead_iters"],
                         lmbd=group["lmbd"],
@@ -621,6 +628,20 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     )
                     weight_in.copy_(weight_in_t)
                     weight_out.copy_(weight_out_t)
+
+                    # low_rank_momentum <- alpha * low_rank_momentum + grad_weight
+                    buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+                        factors=[
+                            (buf_factor_in, buf_factor_out),
+                            (input, grad_output.T),
+                        ],
+                        coefficients=[beta1, 1.0],
+                        num_iters=group["lookahead_iters"],
+                        lmbd=group["lr"] * group["lmbd"],
+                        inv_free=INV_FREE,
+                    )
+                    buf_factor_in.copy_(buf_factor_in_next)
+                    buf_factor_out.copy_(buf_factor_out_next)
 
                 else:
                     self.adam_step_(weight_in, lr)

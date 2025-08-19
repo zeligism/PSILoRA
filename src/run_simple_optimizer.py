@@ -91,7 +91,8 @@ def get_data_loaders(
     elif dataset_name == "cifar10":
         transform = transforms.Compose([
             transforms.ToTensor(),
-            transforms.Normalize((0.4914, 0.4822, 0.4465), (0.247, 0.243, 0.261))
+            transforms.Normalize((0.4914, 0.4822, 0.4465), (0.247, 0.243, 0.261)),
+            # transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ])
         train_dataset = torchvision.datasets.CIFAR10(
             root=data_dir, train=True,download=True, transform=transform
@@ -191,7 +192,7 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
     # Ensure they all runs start from the same point XXX: is this necessary?
     if cfg.dataset == "linear":
         init_seed(cfg.seed)
-    model = get_model(cfg.model, cfg.model_config, cfg.dataset, LinearModule).to(device)
+    model = get_model(cfg, LinearModule).to(device)
 
     # Loss
     if cfg.dataset == "linear":
@@ -209,14 +210,15 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
     if cfg.optimizer == "oplora":  # <---
         from src.oplora.optimizer import OPLoraOptimizer, OPLoraOptimizerProj, ScaledOPLoraOptimizer
         if cfg.oplora_config.get("scaled", False):
-            logger.info(f"Using Scaled OPLoRA optimizer (beta = {cfg.oplora_config.beta})")
+            betas = (cfg.oplora_config.beta1, cfg.oplora_config.beta2)
+            logger.info(f"Using Scaled OPLoRA optimizer (betas = {betas})")
             optimizer = ScaledOPLoraOptimizer(
                 model,
                 lr=cfg.lr,
                 lookahead_iters=cfg.oplora_config.lookahead_iters,
-                lmbd=cfg.oplora_config.eps_in,
+                lmbd=cfg.oplora_config.lmbd,
                 momentum=cfg.momentum,
-                beta=cfg.oplora_config.beta,
+                betas=betas,
                 reduction="sum" if cfg.dataset == "linear" else "mean"
             )
         else:
@@ -225,7 +227,7 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
                 model,
                 lr=cfg.lr,
                 lookahead_iters=cfg.oplora_config.lookahead_iters,
-                lmbd=cfg.oplora_config.eps_in,
+                lmbd=cfg.oplora_config.lmbd,
                 momentum=cfg.momentum,
             )
     else:
