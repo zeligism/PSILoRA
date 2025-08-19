@@ -245,31 +245,6 @@ def redistribute_scale(L, R, eps=1e-10, inplace=False):
     return L_rescaled, R_rescaled
 
 
-def _spd_solve(A: torch.Tensor, B: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    # Try Cholesky with jitter; fall back to solve, then pinv.
-    n = A.shape[-1]
-    I = torch.eye(n, dtype=A.dtype, device=A.device)
-    for k in range(3):
-        try:
-            L, info = torch.linalg.cholesky_ex(A + (eps * (10**k)) * I)
-            if int(info) == 0:
-                return torch.cholesky_solve(B, L)
-        except RuntimeError:
-            pass
-    # Fallbacks if not SPD enough
-    try:
-        return torch.linalg.solve(A, B)
-    except RuntimeError:
-        return torch.linalg.pinv(A) @ B
-
-
-# def _solve(A, B, inv_free=True):
-#     if inv_free:
-#         return _spd_solve(A, B)
-#     else:
-#         return torch.linalg.inv(A) @ B
-
-
 def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool) -> torch.Tensor:
     if inv_free:
         n = A.shape[-1]
@@ -381,42 +356,6 @@ def sqrtm_newton_schulz(A: torch.Tensor, num_iters: int = 6, eps: float = 1e-6) 
         Z = T @ Z                     # (..., n, n)
 
     return Y * torch.sqrt(normA)[..., None, None]   # rescale
-
-
-# @torch.jit.script
-def sqrtm_spd(A: torch.Tensor,
-              num_iters: int = 6,
-              eps: float = 1e-5) -> torch.Tensor:
-    """
-    Newton-Schulz √ with built-in guards against tiny / bad inputs.
-    Returns I when ‖A‖_F is essentially zero.
-    """
-    n = A.shape[-1]
-    I = torch.eye(n, dtype=A.dtype, device=A.device)
-
-    # 1. Symmetrise – tolerates the usual fp noise
-    A = 0.5 * (A + A.mT)
-
-    # 2. Ensure there is *some* energy to scale by
-    frob = A.flatten(-2).norm(dim=-1)          # (...)
-    small = frob < 10 * eps
-    frob = torch.where(small, torch.ones_like(frob), frob)
-
-    # 3. Normal Newton–Schulz
-    Y = A / frob[..., None, None] + eps * I
-    Z = I.expand_as(Y)
-    for _ in range(num_iters):
-        T = 0.5 * (3. * I - Z @ Y)
-        Y = Y @ T
-        Z = T @ Z
-
-    Y = Y * torch.sqrt(frob)[..., None, None]
-
-    # 4. For the truly zero matrices just hand back I
-    if small.any():
-        Y = torch.where(small[..., None, None], I, Y)
-
-    return Y
 
 
 # @torch.jit.script
