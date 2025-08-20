@@ -97,20 +97,24 @@ class OPLoraOptimizerBase(optim.Optimizer):
             self.grad_outputs[module] = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
             self.is_stale_grad_outputs[module] = False
 
-    def sgd_step_(self, param, lr, momentum=0.0, dampening=0.0):
+    @torch.no_grad()
+    def sgd_step_(self, param, lr, momentum=0.0, dampening=0.0, weight_decay=0.0):
         if param.grad is None:
             return
+        g = param.grad
         if momentum > 0.0:
             pstate = self.state[param]
             if "momentum_buffer" not in pstate:
                 pstate["momentum_buffer"] = param.grad.clone().detach()
             else:
                 pstate["momentum_buffer"].mul_(momentum).add_(param.grad, alpha=1.0 - dampening)
-            param.sub_(pstate["momentum_buffer"], alpha=lr)
-        else:
-            param.sub_(param.grad, alpha=lr)
+            g = pstate["momentum_buffer"]
+        if weight_decay > 0.0:
+            param.sub_(param, alpha=lr * weight_decay)
+        param.sub_(g, alpha=lr)
 
-    def adam_step_(self, param, lr, betas=(0.9, 0.999), eps=1e-8):
+    @torch.no_grad()
+    def adam_step_(self, param, lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0):
         if param.grad is None:
             return
         pstate = self.state[param]
@@ -126,6 +130,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
         bias_correction1 = 1 - betas[0] ** pstate["step"]
         bias_correction2 = 1 - betas[1] ** pstate["step"]
         step_size = lr * (bias_correction2 ** 0.5) / bias_correction1
+        if weight_decay > 0.0:
+            param.sub_(param, alpha=lr * weight_decay)
         param.addcdiv_(exp_avg, denom, value=-step_size)
 
 
@@ -525,8 +531,10 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         betas: float = (0.9, 0.999),
         reduction: str = "mean",
         kfac: bool = True,
-        sqrt_metric: bool = True,
-        start_precond_step: int = 1,
+        sqrt_metric: bool = False,
+        damping: float = 0.1,
+        diagonal_preconditioner: bool = False,
+        start_precond_step: int = 0,
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -541,6 +549,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             reduction=reduction,
             kfac=kfac,
             sqrt_metric=sqrt_metric,
+            damping=damping,
+            diagonal_preconditioner=diagonal_preconditioner,
             start_precond_step=start_precond_step,
         )
         super().__init__(model, defaults)
@@ -552,9 +562,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         if "metric" in pstate_in and "metric" in pstate_out:
             return
 
-        damp = 1.0
-        pstate_in["metric"] = torch.eye(weight_in.shape[1]).mul(damp).to(weight_in)
-        pstate_out["metric"] = torch.eye(weight_out.shape[0]).mul(damp).to(weight_out)
+        damping = self.defaults["damping"]
+        pstate_in["metric"] = torch.eye(weight_in.shape[1]).mul(damping).to(weight_in)
+        pstate_out["metric"] = torch.eye(weight_out.shape[0]).mul(damping).to(weight_out)
 
         momentum_rank = round(weight_in.shape[0] * MOMENTUM_RANK_MULTIPLIER)
         pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
@@ -615,11 +625,13 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
                 if group["step"] >= group["start_precond_step"]:
                     # Adding a damping term to the metrics is important
-                    metric_in = metric_in.add(torch.eye(metric_in.shape[0]).mul(group["lmbd"]).to(metric_in))
-                    metric_out = metric_out.add(torch.eye(metric_out.shape[0]).mul(group["lmbd"]).to(metric_out))
+                    eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
+                    eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
                     if group["sqrt_metric"]:
-                        metric_in = sqrtm_newton_schulz(metric_in)
-                        metric_out = sqrtm_newton_schulz(metric_out)
+                        metric_in, metric_out = metric_in.add(eye_in ** 2), metric_out.add(eye_out ** 2)
+                        metric_in, metric_out = sqrtm_newton_schulz(metric_in), sqrtm_newton_schulz(metric_out)
+                    else:
+                        metric_in, metric_out = metric_in.add(eye_in), metric_out.add(eye_out)
 
                     # Scaled OPLoRA step
                     buf_factor_in = self.state[weight_in]["momentum_factor"]
