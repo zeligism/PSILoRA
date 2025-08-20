@@ -1,6 +1,7 @@
 
 # python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.1 momentum=0.75 method=oplora_1
 # python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.5 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.6 oplora_config.beta2=0.9995
+# python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.5 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.75 oplora_config.beta2=0.999
 # python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_1
 # python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.9 oplora_config.beta2=0.999
 # python -m src.run_simple_optimizer dataset=mnist model=patchmlp num_epochs=11 identifier=hello optimizer=sgd lr=0.02 momentum=0.9 method=oplora_0 oplora_config.lmbd=1e-1
@@ -140,7 +141,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 0,
         lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # XXX
+        lmbd_momentum: float | None = None,  # TODO: remove this?
         momentum: float = 0.0,
         dampening: float = 0.0,  # TODO: might not be necessary
         use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
@@ -613,8 +614,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 metric_out.mul_(beta2).add_(GGt, alpha=1.0 - beta2)
 
                 if group["step"] >= group["start_precond_step"]:
-                    # metric_in = metric_in.add(torch.eye(metric_in.shape[0]).mul(lr * group["lmbd"]).to(metric_in))
-                    # metric_out = metric_out.add(torch.eye(metric_out.shape[0]).mul(lr * group["lmbd"]).to(metric_out))
+                    # Adding a damping term to the metrics is important
+                    metric_in = metric_in.add(torch.eye(metric_in.shape[0]).mul(group["lmbd"]).to(metric_in))
+                    metric_out = metric_out.add(torch.eye(metric_out.shape[0]).mul(group["lmbd"]).to(metric_out))
                     if group["sqrt_metric"]:
                         metric_in = sqrtm_newton_schulz(metric_in)
                         metric_out = sqrtm_newton_schulz(metric_out)
@@ -628,7 +630,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                             (input, grad_output.T),  # grad_weight = grad_output^T @ input
                             (buf_factor_in, buf_factor_out),
                         ],
-                        coefficients=(1.0, -lr, -lr * (1 - beta1) * beta1),  # XXX: (1)
+                        coefficients=[1.0, -lr * (1.0 - beta1), -lr * beta1],
                         metrics=(metric_in, metric_out),
                         num_iters=group["lookahead_iters"],
                         lmbd=lr * group["lmbd"],
@@ -637,19 +639,20 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     weight_in.copy_(weight_in_t)
                     weight_out.copy_(weight_out_t)
 
-                    # low_rank_momentum <- alpha * low_rank_momentum + grad_weight
-                    buf_factor_in_next, buf_factor_out_next = low_rank_sum(
-                        factors=[
-                            (buf_factor_in, buf_factor_out),
-                            (input, grad_output.T),
-                        ],
-                        coefficients=[beta1, 1 - beta1],
-                        num_iters=group["lookahead_iters"],
-                        lmbd=lr * group["lmbd"],
-                        inv_free=INV_FREE,
-                    )
-                    buf_factor_in.copy_(buf_factor_in_next)
-                    buf_factor_out.copy_(buf_factor_out_next)
+                    if beta1 > 0.0:
+                        # low_rank_momentum <- alpha * low_rank_momentum + grad_weight
+                        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+                            factors=[
+                                (buf_factor_in, buf_factor_out),
+                                (input, grad_output.T),
+                            ],
+                            coefficients=[beta1, 1 - beta1],
+                            num_iters=group["lookahead_iters"],
+                            lmbd=lr * group["lmbd"],
+                            inv_free=INV_FREE,
+                        )
+                        buf_factor_in.copy_(buf_factor_in_next)
+                        buf_factor_out.copy_(buf_factor_out_next)
 
                     # if group["step"] % 100 == 0:
                     #     print(name, torch.trace(metric_in).item(), torch.trace(metric_out).item())
@@ -661,8 +664,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                         pass  # TODO: delete stats?
 
         for name, param in self.other_parameters.items():
-            # XXX: (2)
-            # self.adam_step_(param, lr, betas=(beta1, beta2))
-            self.sgd_step_(param, lr, momentum=beta1)
+            self.adam_step_(param, 1e-3, betas=(beta1, beta2))
+            # self.sgd_step_(param, lr, momentum=beta1)
 
         return loss
