@@ -63,4 +63,6 @@ oplora_config:
   lookahead_iters: 0
   scaled: false
   beta1: 0.9
-  beta2: 0.9995
+  beta2: 0.999
+  damping: 0.1
+  metric_type: lowrank  # dense, diagonal, or lowrank

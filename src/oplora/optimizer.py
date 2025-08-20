@@ -3,7 +3,10 @@
 # python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.5 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.6 oplora_config.beta2=0.9995
 # python -m src.run_simple_optimizer dataset=linear model=linear num_epochs=70 identifier=hello optimizer=sgd lr=0.5 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.75 oplora_config.beta2=0.999
 # python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 momentum=0.9 method=oplora_1
-# python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.9 oplora_config.beta2=0.999
+# python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.9 oplora_config.beta2=0.999 oplora_config.damping=0.1 oplora_config.metric_type=dense
+# python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.01 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.0 oplora_config.beta2=0.999 oplora_config.damping=0.1 oplora_config.metric_type=diagonal
+# python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.001 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.0 oplora_config.beta2=0.999 oplora_config.damping=0.1 oplora_config.metric_type=lowrank
+# python -m src.run_simple_optimizer dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.003 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.0 oplora_config.beta2=0.995 oplora_config.damping=0.1 oplora_config.metric_type=lowrank
 # python -m src.run_simple_optimizer dataset=mnist model=patchmlp num_epochs=11 identifier=hello optimizer=sgd lr=0.02 momentum=0.9 method=oplora_0 oplora_config.lmbd=1e-1
 
 import logging
@@ -19,7 +22,7 @@ logger = logging.getLogger(__name__)
 logger.level = logging.DEBUG
 
 COMBINED_SUBSPACE_ITERATION = True
-MOMENTUM_RANK_MULTIPLIER = 1.0
+RANK_MULTIPLIER = 1.0
 USE_MOMENTUM_RESIDUAL = False
 INV_FREE = True
 
@@ -97,6 +100,16 @@ class OPLoraOptimizerBase(optim.Optimizer):
             self.grad_outputs[module] = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
             self.is_stale_grad_outputs[module] = False
 
+    @staticmethod
+    @torch.no_grad()
+    def infer_clip_scale(weight_in, weight_out, input, grad_output):
+        if weight_in.grad is None:
+            return None
+        # Infer gradient clipping scale from (clipped) grad
+        effective_norm = torch.norm(weight_in.grad).item()
+        true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
+        return effective_norm / true_norm if true_norm > 1e-12 else 1.0
+
     @torch.no_grad()
     def sgd_step_(self, param, lr, momentum=0.0, dampening=0.0, weight_decay=0.0):
         if param.grad is None:
@@ -147,12 +160,12 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 0,
         lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # TODO: remove this?
+        lmbd_momentum: float | None = None,  # XXX: remove this?
         momentum: float = 0.0,
-        dampening: float = 0.0,  # TODO: might not be necessary
+        dampening: float = 0.0,  # XXX: might not be necessary
         use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
-        momentum_rank_multiplier: float = MOMENTUM_RANK_MULTIPLIER,
-        start_turn: str = "in",  # TODO: might not be necessary
+        momentum_rank_multiplier: float = RANK_MULTIPLIER,
+        start_turn: str = "in",  # XXX: might not be necessary
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -211,6 +224,8 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             self.is_stale_grad_outputs[module] = True
 
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+            if (s := self.infer_clip_scale(weight_in, weight_out, input, grad_output)) is not None:
+                grad_output *= s
 
             if input is None or grad_output is None:
                 if weight_in.grad is None or weight_out.grad is None:
@@ -222,13 +237,6 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
 
             input = input.to(weight_in.dtype)
             grad_output = grad_output.to(weight_in.dtype)
-
-            # Infer gradient clipping scale
-            if weight_in.grad is not None:
-                effective_norm = torch.norm(weight_in.grad).item()
-                true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
-                clip_scale = effective_norm / true_norm if true_norm > 1e-12 else 1.0
-                grad_output *= clip_scale
 
             # Step
             if COMBINED_SUBSPACE_ITERATION and momentum > 0.0:
@@ -389,12 +397,12 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 0,
         lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # TODO: might not be necessary
+        lmbd_momentum: float | None = None,
         momentum: float = 0.0,
-        dampening: float = 0.0,  # TODO: might not be necessary
+        dampening: float = 0.0,
         use_momentum_residual: bool = False,
-        momentum_rank_multiplier: float = MOMENTUM_RANK_MULTIPLIER,
-        start_turn: str = "in",  # TODO: might not be necessary
+        momentum_rank_multiplier: float = RANK_MULTIPLIER,
+        start_turn: str = "in",
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -435,6 +443,8 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
             self.is_stale_grad_outputs[module] = True
 
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+            if (s := self.infer_clip_scale(weight_in, weight_out, input, grad_output)) is not None:
+                grad_output *= s
 
             if input is None or grad_output is None:
                 if weight_in.grad is None or weight_out.grad is None:
@@ -446,13 +456,6 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
 
             input = input.to(weight_in.dtype)
             grad_output = grad_output.to(weight_in.dtype)
-
-            # Infer gradient clipping scale
-            if weight_in.grad is not None:
-                effective_norm = torch.norm(weight_in.grad).item()
-                true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
-                clip_scale = effective_norm / true_norm if true_norm > 1e-12 else 1.0
-                grad_output *= clip_scale
 
             # Preconditioned low-rank gradient descent
             weight_in_t, weight_out_t = low_rank_sum(
@@ -520,53 +523,69 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
 # ================================================================
 
 class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
+    METRIC_TYPES = ("dense", "diagonal", "lowrank")
+
     def __init__(
         self,
         model: nn.Module,
         *,
         lr: float = 0.001,
         lookahead_iters: int = 0,
-        lmbd: float = 1e-2,
+        lmbd: float = 0.01,
         momentum: float = 0.0,
         betas: float = (0.9, 0.999),
-        reduction: str = "mean",
-        kfac: bool = True,
-        sqrt_metric: bool = False,
         damping: float = 0.1,
-        diagonal_preconditioner: bool = False,
-        start_precond_step: int = 0,
+        metric_type: str = "lowrank",
+        kfac_metric: bool = True,
+        sqrt_metric: bool = False,
+        loss_reduction: str = "mean",
+        start_precondition_step: int = 0,
     ) -> None:
         # sanity checks
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert lmbd >= 0.0
+        assert metric_type in self.METRIC_TYPES
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
             lmbd=lmbd,
             momentum=momentum,
             betas=betas,
-            reduction=reduction,
-            kfac=kfac,
-            sqrt_metric=sqrt_metric,
             damping=damping,
-            diagonal_preconditioner=diagonal_preconditioner,
-            start_precond_step=start_precond_step,
+            kfac_metric=kfac_metric,
+            sqrt_metric=sqrt_metric,
+            metric_type=metric_type,
+            loss_reduction=loss_reduction,
+            start_precondition_step=start_precondition_step,
         )
         super().__init__(model, defaults)
 
     def _init_buffers(self, weight_in, weight_out):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
+        group = self.param_groups[0]
 
         if "metric" in pstate_in and "metric" in pstate_out:
             return
 
-        damping = self.defaults["damping"]
-        pstate_in["metric"] = torch.eye(weight_in.shape[1]).mul(damping).to(weight_in)
-        pstate_out["metric"] = torch.eye(weight_out.shape[0]).mul(damping).to(weight_out)
+        damping = group["damping"]
+        if group["metric_type"] == "dense":
+            pstate_in["metric"] = torch.eye(weight_in.shape[1]).mul(damping).to(weight_in)
+            pstate_out["metric"] = torch.eye(weight_out.shape[0]).mul(damping).to(weight_out)
+        elif group["metric_type"] == "diagonal":
+            pstate_in["metric"] = torch.ones(weight_in.shape[1]).mul(damping).to(weight_in)
+            pstate_out["metric"] = torch.ones(weight_out.shape[0]).mul(damping).to(weight_out)
+        elif group["metric_type"] == "lowrank":
+            metric_rank = round(weight_in.shape[0] * RANK_MULTIPLIER)
+            pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
+            pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().mul(damping / metric_rank)
+            pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
+            pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().mul(damping / metric_rank)
+        else:
+            raise ValueError(f"Unknown metric type: {group['metric_type']}")
 
-        momentum_rank = round(weight_in.shape[0] * MOMENTUM_RANK_MULTIPLIER)
+        momentum_rank = round(weight_in.shape[0] * RANK_MULTIPLIER)
         pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
         pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
 
@@ -582,13 +601,15 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         beta1, beta2 = group["betas"]
         group["step"] = group.get("step", 0) + 1
 
-        # OPLoRA 
+        # OPLoRA
         for name, module in self.lora_modules.items():
             input = self.inputs.pop(module, None)
             grad_output = self.grad_outputs.pop(module, None)
             self.is_stale_grad_outputs[module] = True
 
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+            if (s := self.infer_clip_scale(weight_in, weight_out, input, grad_output)) is not None:
+                grad_output *= s
 
             if input is None or grad_output is None:
                 if weight_in.grad is None or weight_out.grad is None:
@@ -598,85 +619,184 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 self.sgd_step_(weight_out, lr)
                 continue
 
-            else:
-                input = input.to(weight_in.dtype)
-                grad_output = grad_output.to(weight_in.dtype)
+            input = input.to(weight_in.dtype)
+            grad_output = grad_output.to(weight_in.dtype)
 
-                # Infer gradient clipping scale
-                if weight_in.grad is not None:
-                    effective_norm = torch.norm(weight_in.grad).item()
-                    true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
-                    clip_scale = min(1.0, effective_norm / true_norm) if true_norm > 1e-12 else 1.0
-                    grad_output *= clip_scale
+            metric_in, metric_out = self.compute_metrics_and_update(
+                weight_in, weight_out, input, grad_output
+            )
 
-                # Compute K-FAC and Shampoo-like preconditioners
-                metric_in = self.state[weight_in]["metric"]
-                metric_out = self.state[weight_out]["metric"]
-                batch_size = input.shape[0]
-                const = 1.0 / batch_size if group["reduction"] == "sum" else batch_size
-                if group["kfac"]:
-                    GtG = input.T @ input / batch_size
-                    GGt = grad_output.T @ grad_output * const
-                else:
-                    GtG = input.T @ (grad_output @ grad_output.T) @ input * const
-                    GGt = grad_output.T @ (input @ input.T) @ grad_output * const
-                metric_in.mul_(beta2).add_(GtG, alpha=1.0 - beta2)
-                metric_out.mul_(beta2).add_(GGt, alpha=1.0 - beta2)
+            if group["step"] < group["start_precondition_step"]:
+                self.adam_step_(weight_in, lr, betas=(beta1, beta2))
+                self.adam_step_(weight_out, lr, betas=(beta1, beta2))
+                if group["step"] == group["start_precondition_step"] - 1:
+                    pass  # TODO: delete stats?
+                continue
 
-                if group["step"] >= group["start_precond_step"]:
-                    # Adding a damping term to the metrics is important
-                    eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
-                    eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
-                    if group["sqrt_metric"]:
-                        metric_in, metric_out = metric_in.add(eye_in ** 2), metric_out.add(eye_out ** 2)
-                        metric_in, metric_out = sqrtm_newton_schulz(metric_in), sqrtm_newton_schulz(metric_out)
-                    else:
-                        metric_in, metric_out = metric_in.add(eye_in), metric_out.add(eye_out)
+            # Scaled OPLoRA step
+            buf_factor_in = self.state[weight_in]["momentum_factor"]
+            buf_factor_out = self.state[weight_out]["momentum_factor"]
+            weight_in_t, weight_out_t = scaled_low_rank_sum(
+                factors=[
+                    (weight_in, weight_out),  # weight = weight_out @ weight_in
+                    (input, grad_output.T),  # grad_weight = grad_output^T @ input
+                    (buf_factor_in, buf_factor_out),
+                ],
+                coefficients=[1.0, -lr * (1.0 - beta1), -lr * beta1],
+                metrics=(metric_in, metric_out),
+                num_iters=group["lookahead_iters"],
+                lmbd=lr * group["lmbd"],
+                inv_free=INV_FREE,
+            )
+            weight_in.copy_(weight_in_t)
+            weight_out.copy_(weight_out_t)
 
-                    # Scaled OPLoRA step
-                    buf_factor_in = self.state[weight_in]["momentum_factor"]
-                    buf_factor_out = self.state[weight_out]["momentum_factor"]
-                    weight_in_t, weight_out_t = scaled_low_rank_sum(
-                        factors=[
-                            (weight_in, weight_out),  # weight = weight_out @ weight_in
-                            (input, grad_output.T),  # grad_weight = grad_output^T @ input
-                            (buf_factor_in, buf_factor_out),
-                        ],
-                        coefficients=[1.0, -lr * (1.0 - beta1), -lr * beta1],
-                        metrics=(metric_in, metric_out),
-                        num_iters=group["lookahead_iters"],
-                        lmbd=lr * group["lmbd"],
-                        inv_free=INV_FREE,
-                    )
-                    weight_in.copy_(weight_in_t)
-                    weight_out.copy_(weight_out_t)
+            # Update low-rank momentum, if any
+            if beta1 > 0.0:
+                self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
 
-                    if beta1 > 0.0:
-                        # low_rank_momentum <- alpha * low_rank_momentum + grad_weight
-                        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
-                            factors=[
-                                (buf_factor_in, buf_factor_out),
-                                (input, grad_output.T),
-                            ],
-                            coefficients=[beta1, 1 - beta1],
-                            num_iters=group["lookahead_iters"],
-                            lmbd=lr * group["lmbd"],
-                            inv_free=INV_FREE,
-                        )
-                        buf_factor_in.copy_(buf_factor_in_next)
-                        buf_factor_out.copy_(buf_factor_out_next)
-
-                    # if group["step"] % 100 == 0:
-                    #     print(name, torch.trace(metric_in).item(), torch.trace(metric_out).item())
-
-                else:
-                    self.adam_step_(weight_in, lr, betas=(beta1, beta2))
-                    self.adam_step_(weight_out, lr, betas=(beta1, beta2))
-                    if group["step"] == group["start_precond_step"] - 1:
-                        pass  # TODO: delete stats?
+            # XXX: DEBUG
+            # if group["step"] % 100 == 0:
+            #     print(name, torch.trace(metric_in).item(), torch.trace(metric_out).item())
 
         for name, param in self.other_parameters.items():
-            self.adam_step_(param, 1e-3, betas=(beta1, beta2))
+            # TODO: make other parameters' optimizer step configurable
+            self.adam_step_(param, 1e-3, betas=(0.9, 0.999))
             # self.sgd_step_(param, lr, momentum=beta1)
 
         return loss
+
+    def compute_metrics_and_update(
+            self,
+            weight_in: torch.Tensor,
+            weight_out: torch.Tensor,
+            input: torch.Tensor,
+            grad_output: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+
+        group = self.param_groups[0]
+        _, beta2 = group["betas"]
+        batch_size = input.shape[0]
+        const = 1.0 / batch_size if group["loss_reduction"] == "sum" else batch_size
+
+        if group["metric_type"] == "dense":
+            metric_in = self.state[weight_in]["metric"]
+            metric_out = self.state[weight_out]["metric"]
+
+            # Compute EMA of K-FAC or Shampoo-like preconditioners
+            if group["kfac_metric"]:
+                GtG = input.T @ input / batch_size
+                GGt = grad_output.T @ grad_output * const
+            else:
+                GtG = input.T @ (grad_output @ grad_output.T) @ input * const
+                GGt = grad_output.T @ (input @ input.T) @ grad_output * const
+            metric_in.mul_(beta2).add_(GtG, alpha=1.0 - beta2)
+            metric_out.mul_(beta2).add_(GGt, alpha=1.0 - beta2)
+
+            # Adding a damping term to the metrics is important
+            eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
+            eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
+            if group["sqrt_metric"]:
+                metric_in = sqrtm_newton_schulz(metric_in.add(eye_in ** 2))
+                metric_out = sqrtm_newton_schulz(metric_out.add(eye_out ** 2))
+            else:
+                metric_in = metric_in.add(eye_in)
+                metric_out = metric_out.add(eye_out)
+
+            return metric_in, metric_out
+
+        elif group["metric_type"] == "diagonal":
+            metric_in = self.state[weight_in]["metric"]
+            metric_out = self.state[weight_out]["metric"]
+
+            # Diagonal metric: just use the diagonal of the outer product
+            assert group["kfac_metric"], "Diagonal metric only supports K-FAC metric"
+            metric_in.mul_(beta2).add_(input.square().sum(0), alpha=(1.0 - beta2) / batch_size)
+            metric_out.mul_(beta2).add_(grad_output.square().sum(0), alpha=(1.0 - beta2) * const)
+            if group["sqrt_metric"]:
+                metric_in = metric_in.add(group["damping"] ** 2).sqrt()
+                metric_out = metric_out.add(group["damping"] ** 2).sqrt()
+            else:
+                metric_in = metric_in.add(group["damping"])
+                metric_out = metric_out.add(group["damping"])
+
+            # Unnecessary but consistent with dense metric
+            # TODO: adjust scaled_low_rank_sum to handle diag metric in vector format
+            return torch.diag(metric_in), torch.diag(metric_out)
+
+        elif group["metric_type"] == "lowrank":
+            # Low-rank metric: use a low-rank approximation of the K-FAC metric
+            assert group["kfac_metric"], "Low-rank metric only supports K-FAC metric"
+
+            metric_in_A, metric_in_B = self.state[weight_in]["metric_A"], self.state[weight_in]["metric_B"]
+            metric_out_A, metric_out_B = self.state[weight_out]["metric_A"], self.state[weight_out]["metric_B"]
+
+            metric_in_A_next, metric_in_B_next = low_rank_sum(
+                factors=[
+                    (metric_in_A, metric_in_B),
+                    (input, input.T),
+                ],
+                coefficients=[beta2, (1 - beta2) / batch_size],
+                num_iters=group["lookahead_iters"],
+                lmbd=group["lr"] * group["lmbd"],
+                inv_free=INV_FREE,
+            )
+            metric_out_A_next, metric_out_B_next = low_rank_sum(
+                factors=[
+                    (metric_out_A, metric_out_B),
+                    (grad_output, grad_output.T),
+                ],
+                coefficients=[beta2, (1 - beta2) * const],
+                num_iters=group["lookahead_iters"],
+                lmbd=group["lr"] * group["lmbd"],
+                inv_free=INV_FREE,
+            )
+
+            metric_in_A.copy_(metric_in_A_next)
+            metric_in_B.copy_(metric_in_B_next)
+            metric_out_A.copy_(metric_out_A_next)
+            metric_out_B.copy_(metric_out_B_next)
+
+            metric_in = metric_in_B @ metric_in_A
+            metric_out = metric_out_B @ metric_out_A
+
+            # Adding a damping term to the metrics is important
+            eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
+            eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
+            if group["sqrt_metric"]:
+                metric_in = sqrtm_newton_schulz(metric_in.add(eye_in ** 2))
+                metric_out = sqrtm_newton_schulz(metric_out.add(eye_out ** 2))
+            else:
+                metric_in = metric_in.add(eye_in)
+                metric_out = metric_out.add(eye_out)
+
+            return metric_in, metric_out
+
+        else:
+            raise ValueError(f"Unknown metric type: {group['metric_type']}")
+
+    def update_lowrank_exp_avg(
+            self,
+            weight_in,
+            weight_out,
+            input,
+            grad_output
+        ):
+
+        buf_factor_in = self.state[weight_in]["momentum_factor"]
+        buf_factor_out = self.state[weight_out]["momentum_factor"]
+        group = self.param_groups[0]
+        beta1, _ = group["betas"]
+
+        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+            factors=[
+                (buf_factor_in, buf_factor_out),
+                (input, grad_output.T),
+            ],
+            coefficients=[beta1, 1 - beta1],
+            num_iters=group["lookahead_iters"],
+            lmbd=group["lr"] * group["lmbd"],
+            inv_free=INV_FREE,
+        )
+        buf_factor_in.copy_(buf_factor_in_next)
+        buf_factor_out.copy_(buf_factor_out_next)

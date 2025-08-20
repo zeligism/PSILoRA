@@ -219,7 +219,9 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
                 lmbd=cfg.oplora_config.lmbd,
                 momentum=cfg.momentum,
                 betas=betas,
-                reduction="sum" if cfg.dataset == "linear" else "mean"
+                loss_reduction="sum" if cfg.dataset == "linear" else "mean",
+                damping=cfg.oplora_config.damping,
+                metric_type=cfg.oplora_config.metric_type,
             )
         else:
             logger.info("Using OPLoRA optimizer")
