@@ -1,8 +1,27 @@
 import json
-import torch
 from typing import Any, Optional
 from collections import defaultdict
 from pathlib import Path
+import random
+
+import torch
+import numpy as np
+
+
+def init_device():
+    return torch.device(
+        "cuda" if torch.cuda.is_available()
+        else "mps" if torch.backends.mps.is_available()
+        else "cpu"
+    )
+
+
+def init_seed(seed: int):
+    torch.manual_seed(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 class Metrics:

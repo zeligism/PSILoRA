@@ -1,20 +1,28 @@
-task_name: ${task.model}_${task.dataset}
-dataset: linear
-model: linear
-dataset_config:
-  in_features: 200
-  out_features: 600
+task_name: linear
+
+train_dataset:
+  _target_: src.datasets.LinearDataset
+  in_features: ${dataset_config.in_features}
+  out_features: ${dataset_config.out_features}
   rank: ${rank}
-  input_type: eye  # eye or random
+  input_type: ${dataset_config.input_type}
+
+model: ${linear_module}
+
+linear_module:
+  _partial_: true
+  _target_: torch.nn.Linear
+
+optimizer:
+  _partial_: true
+  _target_: torch.optim.SGD
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0
 
 num_epochs: 100
 batch_size: 64
 test_batch_size: 512
-num_workers: 2
-
-optimizer: sgd
-lr: 0.01
-momentum: 0.9
 target_metric: test_loss
 
 lora_rank: 8

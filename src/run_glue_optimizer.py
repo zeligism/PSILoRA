@@ -91,17 +91,11 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_oplora: bool = field(
         default=False, metadata={"help": "whether to finetune using OPLoRA"}
     )
-    oplora_eps_in: float = field(
-        default=1e-4, metadata={"help": "OPLoRA's eps_in"}
-    )
-    oplora_eps_out: float = field(
-        default=1e-4, metadata={"help": "OPLoRA's eps_out"}
-    )
-    oplora_lookahead_lr: float = field(
-        default=1e-5, metadata={"help": "OPLoRA's lookahead_lr"}
+    oplora_lmbd: float = field(
+        default=1e-2, metadata={"help": "OPLoRA's eps_in"}
     )
     oplora_lookahead_iters: int = field(
-        default=1, metadata={"help": "OPLoRA's lookahead_iters"}
+        default=1, metadata={"help": "OPLoRA's lookahead_iters (>= 0)"}
     )
     momentum: float = field(
         default=0.9, metadata={"help": "SGD's momentum"}
@@ -610,15 +604,13 @@ def main():
         assert training_args.optim.startswith("sgd"), "OPLoRA only supports SGD optimizer for now."  # XXX
         assert training_args.weight_decay == 0.0, "OPLoRA doesn't support weight decay yet."  # XXX
         from oplora.optimizer import OPLoraOptimizer
-        from functools import partial
         optimizer_cls_and_kwargs = (
             OPLoraOptimizer,
             {
                 "model": model,
                 "lr": training_args.learning_rate,
-                # "lr": training_args.oplora_lookahead_lr,  # XXX
                 "lookahead_iters": training_args.oplora_lookahead_iters,
-                "lmbd": training_args.oplora_eps_in,
+                "lmbd": training_args.oplora_lmbd,
                 "momentum": training_args.momentum,
             }
         )

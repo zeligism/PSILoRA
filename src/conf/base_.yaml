@@ -1,0 +1,46 @@
+defaults:
+  - task: linear
+
+# ----- Meta Config ----- #
+data_dir: ${oc.env:DATA_DIR,.}/data
+output_dir: ${oc.env:OUTPUT_DIR,.}/output
+
+task_name: ${model}_${dataset}
+experiment: test_${task_name}_${method}
+identifier: identifier
+
+continue_training: false
+save_model: true
+
+hydra:
+  run:
+    dir: ${output_dir}/${experiment}/${identifier}
+  sweep:
+    dir: ${output_dir}/${experiment}
+    subdir: ${hydra.job.override_dirname}
+  sweeper:
+    params: ???  # should be overriden from command line (e.g., hydra/sweeper=some_sweeper)
+
+
+# ----- Training Config ----- #
+
+method: full  # full, lora, or svdlora
+dataset: cifar10  # mnist or cifar10 or cifar100
+model: lenet5  # linear, nn, or lenet5
+
+linear_dataset_config:
+  in_features: 200
+  out_features: 600
+  rank: ${rank}
+  input_type: eye  # eye or random
+
+seed: 0
+num_epochs: 15
+batch_size: 64
+test_batch_size: 512
+num_workers: 2
+lr: 0.01
+
+lr_scheduler: null
+
+target_metric: ???  # optuna will tune the hyperparameters for this metric

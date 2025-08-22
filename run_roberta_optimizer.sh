@@ -17,15 +17,14 @@ momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.99
 adam_epsilon=1e-8
-max_grad_norm=10.0
 weight_decay=0.0
+max_grad_norm=1.0
 
 # LoRA
 lora_rank=8
 lora_alpha=8
-oplora_lookahead_lr=9e-88
-oplora_lookahead_iters=2
-oplora_eps_in=1e-3
+oplora_lookahead_iters=1
+oplora_lmbd=1e-2
 
 # Default command
 cmd=(
@@ -90,12 +89,11 @@ elif [[ $lora == "svd" ]]; then
 elif [[ $lora == "oplora" ]]; then
   cmd+=(
     --use_oplora
-    --oplora_lookahead_lr $oplora_lookahead_lr \
     --oplora_lookahead_iters $oplora_lookahead_iters \
-    --oplora_eps_in $oplora_eps_in --oplora_eps_out $oplora_eps_in
+    --oplora_lmbd $oplora_lmbd
   )
   # This is not readable because bash
-  lora_id="oplora(rank=${lora_rank}_alpha=${lora_alpha}_lookahead=${oplora_lookahead_iters}x${oplora_lookahead_lr}_eps=${oplora_eps_in})"
+  lora_id="oplora(rank=${lora_rank}_alpha=${lora_alpha}_iters=${oplora_lookahead_iters}_lmbd=${oplora_lmbd})"
 fi
 
 # Create output dir and add output dir args

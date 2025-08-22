@@ -2,8 +2,8 @@
 data_dir: ${oc.env:DATA_DIR,.}/data
 output_dir: ${oc.env:OUTPUT_DIR,.}/output
 
-task: ${model}_${dataset}
-experiment: test_${task}_${method}
+task_name: ${model}_${dataset}
+experiment: test_${task_name}_${method}
 identifier: identifier
 
 continue_training: false
@@ -20,40 +20,31 @@ hydra:
 
 
 # ----- Training Config ----- #
-method: full  # full, lora, svdlora, or oplora
-
+method: full  # full, lora, or svdlora
 dataset: cifar10  # mnist or cifar10 or cifar100
-dataset_config:
-  # 'linear'
+model: lenet5  # linear, nn, or lenet5
+
+linear_dataset_config:
   in_features: 200
   out_features: 600
   rank: ${rank}
   input_type: eye  # eye or random
 
-model: lenet5  # linear, nn, or lenet5
-model_config:
-  hidden_size: 64
-  # 'linear'
-  method: ${method}
-  in_features: ${dataset_config.in_features}
-  out_features: ${dataset_config.out_features}
-  rank: ${rank}
-
 seed: 0
 num_epochs: 15
-
 batch_size: 64
 test_batch_size: 512
 num_workers: 2
 
+# Optimizer
 optimizer: sgd
 lr: 0.01
 momentum: 0.9
 adam_beta1: 0.9
 adam_beta2: 0.999
 adam_epsilon: 1e-8
-lr_scheduler: null
 
+lr_scheduler: null
 target_metric: ???  # optuna will tune the hyperparameters for this metric
 
 # ----- LoRA Config ----- #
@@ -65,4 +56,4 @@ oplora_config:
   beta1: 0.9
   beta2: 0.999
   damping: 0.1
-  metric_type: lowrank  # dense, diagonal, or lowrank
+  metric_type: dense  # dense, diagonal, or lowrank

@@ -245,11 +245,11 @@ def redistribute_scale(L, R, eps=1e-10, inplace=False):
     return L_rescaled, R_rescaled
 
 
-def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool) -> torch.Tensor:
+def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool, eps: float = 1e-6) -> torch.Tensor:
     if inv_free:
         n = A.shape[-1]
-        I = torch.eye(n, dtype=A.dtype, device=A.device)
-        L, info = torch.linalg.cholesky_ex(A + I.mul(1e-6))
+        I = torch.eye(n).to(A)
+        L, info = torch.linalg.cholesky_ex(A + I.mul(eps))
         if int(info) == 0:
             return torch.cholesky_solve(B, L)
         # Fallback

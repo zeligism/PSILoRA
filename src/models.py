@@ -2,8 +2,7 @@ import math
 import torch
 import torch.nn as nn
 from functools import partial
-from src.oplora import configure_oplora, OPLoRAConfig, GlobalOPLoRAConfig
-from src.oplora.linear_fn import oplora_linear
+from src.utils import init_seed
 
 
 class LeNet5(nn.Module):
@@ -243,14 +242,36 @@ def get_model(cfg, LinearModule=nn.Linear):
         )
     elif cfg.model == "linear":
         # W_0 is basically a kaiming_unform initialized weight
-        full_model = nn.Linear(cfg.dataset_config.in_features, cfg.dataset_config.out_features, bias=False)
-        if cfg.method == "full":
-            model = full_model
+        linear_cfg = cfg.linear_dataset_config
+        init_seed(cfg.seed)
+        full_model = nn.Linear(linear_cfg.in_features, linear_cfg.out_features, bias=False)
+        if True:
+            model = LinearModule(linear_cfg.in_features, linear_cfg.out_features, bias=False)
+            # TODO: No need for zero_base_weight and inital_lora_weight here, remove from LinearModule
+            with torch.no_grad():
+                if cfg.method != "full":
+                    r = cfg.rank
+                    U, S, Vt = torch.linalg.svd(full_model.weight)
+                    if hasattr(model, "lora_A") and hasattr(model, "lora_B"):
+                        model.lora_A.copy_(torch.diag(S[:r] ** 0.5) @ Vt[:r, :])
+                        model.lora_B.copy_(U[:, :r] @ torch.diag(S[:r] ** 0.5))
+                    if hasattr(model, "lora_W"):
+                        model.lora_W.copy_(U[:, :r] @ torch.diag(S[:r]) @ Vt[:r, :])
+                    # Zero base weights
+                    nn.init.zeros_(model.weight)
+                    if model.bias is not None:
+                        nn.init.zeros_(model.bias)
         else:
-            W_0 = full_model.weight.clone().detach()
-            model = LinearModule(
-                cfg.dataset_config.in_features, cfg.dataset_config.out_features, bias=False, inital_lora_weight=W_0, zero_base_weight=True
-            )
+            if cfg.method == "full":
+                model = full_model
+            else:
+                model = LinearModule(
+                    linear_cfg.in_features,
+                    linear_cfg.out_features,
+                    bias=False,
+                    inital_lora_weight=full_model.weight.clone().detach(),
+                    zero_base_weight=True
+                )
     return model
 
 
@@ -263,9 +284,6 @@ def get_linear_module(cfg):
         LinearModule = partial(SVDLoRALinear, rank=cfg.rank)
     elif cfg.method == "oplora":
         raise NotImplementedError("Deprecated: Use lora with OPLoRAOptimizer instead.")
-        # We import OPLoRA lazily
-        from .models_oplora import OPLoRALinear
-        LinearModule = partial(OPLoRALinear, rank=cfg.rank)
     else:
         raise NotImplementedError(cfg.method)
 

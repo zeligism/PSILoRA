@@ -17,7 +17,7 @@ from typing import Optional, Any
 
 from src.basic_trainer import BasicTrainer
 from src.models import get_model, get_linear_module
-from src.utils import Metrics, accuracy
+from src.utils import init_device, init_seed, Metrics, accuracy
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "3"
 
@@ -63,7 +63,7 @@ class LinearSyntheticDataset(torch.utils.data.Dataset):
 
 def get_data_loaders(
         dataset_name,
-        dataset_config,
+        linear_cfg,
         data_dir,
         batch_size=64,
         test_batch_size=512,
@@ -108,10 +108,10 @@ def get_data_loaders(
         )
 
     elif dataset_name == "linear":
-        test_batch_size = max(dataset_config.in_features, dataset_config.out_features)
+        test_batch_size = max(linear_cfg.in_features, linear_cfg.out_features)
         dataset = LinearSyntheticDataset(
-            dataset_config.in_features, dataset_config.out_features,
-            dataset_config.rank, dataset_config.input_type
+            linear_cfg.in_features, linear_cfg.out_features,
+            linear_cfg.rank, linear_cfg.input_type
         )
         train_loader = DataLoader(
             dataset, batch_size=batch_size, shuffle=True, num_workers=0
@@ -124,22 +124,6 @@ def get_data_loaders(
         raise NotImplementedError(dataset_name)
 
     return train_loader, test_loader
-
-
-def init_device():
-    return torch.device(
-        "cuda" if torch.cuda.is_available()
-        else "mps" if torch.backends.mps.is_available()
-        else "cpu"
-    )
-
-
-def init_seed(seed: int):
-    torch.manual_seed(seed)
-    random.seed(seed)
-    np.random.seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 def get_optimizer(model: torch.nn.Module, args: DictConfig) -> optim.Optimizer:
@@ -185,13 +169,11 @@ def train(cfg: DictConfig, device: torch.device, save_path: Path) -> Any:
 
     # Model & Data
     train_loader, test_loader = get_data_loaders(
-        cfg.dataset, cfg.dataset_config, Path(cfg.data_dir), batch_size=cfg.batch_size,
+        cfg.dataset, cfg.linear_dataset_config, Path(cfg.data_dir), batch_size=cfg.batch_size,
         test_batch_size=cfg.test_batch_size, num_workers=cfg.num_workers
     )
     LinearModule = get_linear_module(cfg)
     # Ensure they all runs start from the same point XXX: is this necessary?
-    if cfg.dataset == "linear":
-        init_seed(cfg.seed)
     model = get_model(cfg, LinearModule).to(device)
 
     # Loss
