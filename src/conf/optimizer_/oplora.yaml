@@ -1,6 +1,0 @@
-_target_: src.oplora.optimizer.OploraOptimizer
-_partial_: True
-lr: ${lr}
-momentum: 0.9
-lmbd: 0.01
-lookahead_iters: 1

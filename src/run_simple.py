@@ -25,11 +25,12 @@ logger = logging.getLogger(__name__)
 
 
 class LinearSyntheticDataset(torch.utils.data.Dataset):
-    def __init__(self, in_features, out_features, rank, input_type):
+    def __init__(self, in_features, out_features, rank, input_type, seed=0):
         self.in_features = in_features
         self.out_features = out_features
         self.input_type = input_type
 
+        init_seed(seed)
         self.W = torch.randn(self.in_features, self.out_features)
 
         if self.input_type == "eye":

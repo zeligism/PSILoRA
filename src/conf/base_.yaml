@@ -1,16 +1,18 @@
 defaults:
   - task: linear
+  - method: full
+  - optimizer: sgd
+  - _self_
 
 # ----- Meta Config ----- #
 data_dir: ${oc.env:DATA_DIR,.}/data
 output_dir: ${oc.env:OUTPUT_DIR,.}/output
 
-task_name: ${model}_${dataset}
-experiment: test_${task_name}_${method}
+experiment: test_${task.name}_${method.name}
 identifier: identifier
 
 continue_training: false
-save_model: true
+save_model_every_epoch: true
 
 hydra:
   run:
@@ -24,23 +26,30 @@ hydra:
 
 # ----- Training Config ----- #
 
-method: full  # full, lora, or svdlora
-dataset: cifar10  # mnist or cifar10 or cifar100
-model: lenet5  # linear, nn, or lenet5
-
-linear_dataset_config:
-  in_features: 200
-  out_features: 600
-  rank: ${rank}
-  input_type: eye  # eye or random
-
 seed: 0
-num_epochs: 15
-batch_size: 64
-test_batch_size: 512
-num_workers: 2
-lr: 0.01
 
-lr_scheduler: null
+num_epochs: ${task.default_hyperparams.num_epochs}
+num_workers: ${task.default_hyperparams.num_workers}
+batch_size: ${task.default_hyperparams.batch_size}
+test_batch_size: ${task.default_hyperparams.test_batch_size}
 
-target_metric: ???  # optuna will tune the hyperparameters for this metric
+lr: ${task.default_hyperparams.lr}
+momentum: ${task.default_hyperparams.momentum}
+lora_rank: ${task.default_hyperparams.lora_rank}
+target_metric: ${task.default_hyperparams.target_metric}
+
+linear_module: ${method.linear_module}
+
+device:
+  _target_: src.utils.init_device
+
+trainer:
+  _target_: src.basic_trainer.BasicTrainer
+  model: ${task.model}
+  train_loader: ${task.train_dataloader}
+  train_criterion: ${task.loss_fn}
+  test_loader: ${task.test_dataloader}
+  test_criterion: ${task.loss_fn}
+  optimizer: ${optimizer}
+  device: ${device}
+  metric_fns: ${task.metric_fns}

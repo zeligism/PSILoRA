@@ -1,4 +1,0 @@
-_target_: src.models.LeNet5
-num_channels: ${num_channels}
-num_classes: ${num_classes}
-LinearModule: ${linear_module}

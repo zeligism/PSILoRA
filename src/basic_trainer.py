@@ -1,11 +1,22 @@
-from tqdm import tqdm
+import logging
+from pathlib import Path
+from typing import Callable
+
 import torch
 from torch.utils.data import DataLoader
-from .utils import AverageMeters
-from typing import Callable
+from tqdm import tqdm
+
+from .utils import AverageMeters, Metrics, ExcessMSELoss
+from .datasets import LinearSyntheticDataset
+
+logger = logging.getLogger(__name__)
 
 LossFn   = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 MetricFn = Callable[[torch.Tensor, torch.Tensor], float]
+
+METRICS_FILENAME = "metrics.json"
+MODEL_FILENAME = "model.pth"
+
 
 class BasicTrainer:
     def __init__(self,
@@ -15,17 +26,36 @@ class BasicTrainer:
                  test_loader: DataLoader,
                  test_criterion: LossFn,
                  optimizer: torch.optim.Optimizer,
+                 lr_scheduler: torch.optim.lr_scheduler._LRScheduler = None,
                  device: torch.device = torch.device("cpu"),
+                 seed: int = 0,
                  metric_fns: dict[str, MetricFn] = {}
                  ) -> None:
-        self.model: torch.nn.Module = model
+        
+        self.model = model.to(device)
         self.train_loader = train_loader
-        self.train_criterion = train_criterion
+        self.train_criterion = train_criterion.to(device)
         self.test_loader = test_loader
-        self.test_criterion = test_criterion
-        self.optimizer = optimizer
+        self.test_criterion = test_criterion.to(device)
+
         self.device = device
+        self.seed = seed
         self.metric_fns = metric_fns
+
+        # XXX: hacky way to support OPLoRA optimizers
+        if "OPLora" in optimizer.func.__name__:
+            self.optimizer = optimizer(self.model)
+        else:
+            self.optimizer = optimizer(self.model.parameters())  # TODO: rename
+        self.lr_scheduler = lr_scheduler
+
+        # XXX
+        if isinstance(self.train_loader.dataset, LinearSyntheticDataset):
+            min_loss = self.train_loader.dataset.fopt
+            logger.info(f"Using min_loss = {min_loss} from linear dataset")
+            loss_fn = ExcessMSELoss(reduction="sum", min_loss=min_loss).to(device)
+            self.train_criterion = loss_fn
+            self.test_criterion = loss_fn
 
     def train(self) -> dict[str, float]:
         self.model.train()
@@ -48,20 +78,6 @@ class BasicTrainer:
                 metric_val = metric_fn(outputs, labels)
                 avg_meters.update({metric_key: metric_val})
 
-            # XXX
-            if "Debug" in self.model.__class__.__name__ \
-                    and "momentum_buffer" in self.optimizer.state[self.model.lora_A]:
-                with torch.no_grad():
-                    mom_A = self.optimizer.state[self.model.lora_A]["momentum_buffer"]
-                    mom_B = self.optimizer.state[self.model.lora_B]["momentum_buffer"]
-                    mom_W = self.optimizer.state[self.model.svdlora.lora_W]["momentum_buffer"]
-                    from .oplora.utils import safe_inv
-                    P = safe_inv(self.model.lora_B.T @ self.model.lora_B) @ self.model.lora_B.T
-                    diff_A = torch.norm(mom_A - P @ mom_W).div(self.model.lora_B.norm()).item()  # TODO: precond
-                    P = self.model.lora_A.T @ safe_inv(self.model.lora_A @ self.model.lora_A.T)
-                    diff_B = torch.norm(mom_B - mom_W @ P).div(self.model.lora_A.norm()).item()
-                    avg_meters.update({"diff_A": diff_A, "diff_B": diff_B})
-
         return avg_meters.asdict(prefix="train_")
 
     @torch.no_grad()
@@ -80,3 +96,59 @@ class BasicTrainer:
                 avg_meters.update({metric_key: metric_val})
 
         return avg_meters.asdict(prefix="test_")
+
+    def scheduler_step(self):
+        if self.lr_scheduler is not None:
+            self.lr_scheduler.step()
+
+    def run(self,
+            num_epochs: int,
+            output_dir: Path,
+            continue_training: bool = False,
+            target_metric: str = "test_loss",
+            save_model_every_epoch: bool = True
+            ) -> float:
+        # Load metrics and model
+        metrics = Metrics()
+        metrics_path = output_dir / METRICS_FILENAME
+        model_path = output_dir / MODEL_FILENAME
+        epochs_done = 0
+
+        if continue_training:
+            # Load recorded metrics and check last epoch
+            if metrics_path.exists():
+                metrics.load(metrics_path)
+                epochs_done = metrics.get_last_index()
+            if num_epochs <= epochs_done:
+                logger.info("Run already done.")  # this helps skip run during sweeps
+                return metrics.get(-1, target_metric)
+
+            # Load model
+            if model_path.exists():
+                logger.info(f"Loading model from: {model_path}")
+                self.model.load_state_dict(torch.load(model_path, weights_only=True))
+                logger.info(f"Continue training from epoch {epochs_done + 1}")
+            else:
+                logger.info("Failed! Model not found!")
+                logger.info(f"Training from scratch for {num_epochs} epochs")
+                metrics = Metrics()
+                epochs_done = 0
+
+        # Training loop
+        for epoch in range(epochs_done + 1, num_epochs + 1):
+            train_metrics = self.train()
+            test_metrics = self.evaluate()
+            self.scheduler_step()
+            metrics.update(epoch, {**train_metrics, **test_metrics})
+            metrics.save(metrics_path)
+            logger.info(f"Train | Epoch {epoch}/{num_epochs} | " +\
+                        '\t'.join([f"{key}: {val:.4f}" for key, val in train_metrics.items()]))
+            logger.info(f"Test  | Epoch {epoch}/{num_epochs} | " +\
+                        '\t'.join([f"{key}: {val:.4f}" for key, val in test_metrics.items()]))
+            if save_model_every_epoch:
+                torch.save(self.model.state_dict(), model_path)
+
+        try:
+            return metrics.get(-1, target_metric)
+        except:
+            return float('nan')

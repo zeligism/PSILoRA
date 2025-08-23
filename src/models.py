@@ -230,6 +230,26 @@ class SVDLoRALinear(nn.Linear):
         return self.weight + self.lora_W
 
 
+def get_linear_model(in_features, out_features, method, rank, LinearModule=nn.Linear, seed=0):
+    # W_0 is basically a kaiming_unform initialized weight
+    init_seed(seed)
+    full_model = nn.Linear(in_features, out_features, bias=False)
+    model = LinearModule(in_features, out_features, bias=False)
+    with torch.no_grad():
+        if method != "full":
+            U, S, Vt = torch.linalg.svd(full_model.weight)
+            if hasattr(model, "lora_A") and hasattr(model, "lora_B"):
+                model.lora_A.copy_(torch.diag(S[:rank] ** 0.5) @ Vt[:rank, :])
+                model.lora_B.copy_(U[:, :rank] @ torch.diag(S[:rank] ** 0.5))
+            if hasattr(model, "lora_W"):
+                model.lora_W.copy_(U[:, :rank] @ torch.diag(S[:rank]) @ Vt[:rank, :])
+            # Zero base weights
+            nn.init.zeros_(model.weight)
+            if model.bias is not None:
+                nn.init.zeros_(model.bias)
+    
+    return model
+
 
 def get_model(cfg, LinearModule=nn.Linear):
     num_channels = 1 if "mnist" in cfg.dataset else 3

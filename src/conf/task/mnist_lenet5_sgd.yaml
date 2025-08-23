@@ -1,6 +1,19 @@
 task_name: lenet5_mnist
 
-mnist:  &mnist
+default_hyperparams:
+  num_epochs: 100
+  lr: 0.01
+  momentum: 0.9
+  batch_size: 64
+  test_batch_size: 512
+  num_workers: 2
+  in_features: 200
+  out_features: 600
+  target_metric: accuracy
+  lora_rank: 8
+
+
+dataset: &dataset
   _target_: torchvision.datasets.MNIST
   root: ${data_dir}
   train: ???
@@ -16,23 +29,23 @@ mnist:  &mnist
         std: [0.3081]
 
 train_dataset:
-  <<: *mnist
+  <<: *dataset
   train: true
 
 test_dataset:
-  <<: *mnist
+  <<: *dataset
   train: false
 
 train_dataloader:
   _target_: torch.utils.data.DataLoader
-  dataset: ${train_dataset}
+  dataset: ${task.train_dataset}
   batch_size: ${batch_size}
   shuffle: true
   num_workers: ${num_workers}
 
 test_dataloader:
   _target_: torch.utils.data.DataLoader
-  dataset: ${test_dataset}
+  dataset: ${task.test_dataset}
   batch_size: ${test_batch_size}
   shuffle: false
   num_workers: ${num_workers}
@@ -43,24 +56,10 @@ model:
   num_channels: 1
   LinearModule: ${linear_module}
 
-linear_module:
-  _partial_: true
-  _target_: torch.nn.Linear
+loss_fn:
+  _target_: torch.nn.CrossEntropyLoss
 
-optimizer:
-  _partial_: true
-  _target_: torch.optim.SGD
-  lr: ${lr}
-  momentum: 0.9
-  weight_decay: 0.0
-
-trainer
-num_epochs: 20
-batch_size: 64
-test_batch_size: 512
-target_metric: accuracy
-
-lora_rank: 8
-oplora_config:
-  lookahead_iters: 0
-  lmbd: 1e-2
+metric_fns:
+  accuracy:
+    _target_: src.utils.accuracy
+    _partial_: true

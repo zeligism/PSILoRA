@@ -1,6 +1,6 @@
 _target_: torch.optim.SGD
 _partial_: True
 lr: ${lr}
-momentum: 0.9
-weight_decay: 0.0
+momentum: ${momentum}
+weight_decay: ${weight_decay}
 nesterov: false

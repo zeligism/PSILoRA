@@ -1,0 +1,15 @@
+_target_: src.oplora.optimizer.ScaledOPLoraOptimizer
+_partial_: True
+lr: ${lr}
+lmbd: 0.01
+lookahead_iters: 0
+
+damping: 0.1
+betas:
+  - 0.0
+  - 0.999
+kfac_metric: true
+sqrt_metric: false
+metric_type: dense  # dense, diagonal, or lowrank
+loss_reduction: ${oc.select:task.loss_fn,mean}
+start_precondition_step: 0

@@ -5,6 +5,7 @@ from pathlib import Path
 import random
 
 import torch
+import torch.nn as nn
 import numpy as np
 
 
@@ -101,3 +102,12 @@ class AverageMeters:
 def accuracy(outputs: torch.Tensor, labels: torch.Tensor) -> float:
     _, predicted = outputs.max(1)
     return predicted.eq(labels).float().mean().item()
+
+
+class ExcessMSELoss(nn.MSELoss):
+    def __init__(self, size_average=None, reduce=None, reduction = "mean", min_loss: float = 0.0):
+        super().__init__(size_average=size_average, reduce=reduce, reduction=reduction)
+        self.min_loss = min_loss
+
+    def forward(self, input: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return super().forward(input, target) - self.min_loss
