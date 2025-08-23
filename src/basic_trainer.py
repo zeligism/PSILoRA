@@ -42,6 +42,8 @@ class BasicTrainer:
         self.seed = seed
         self.metric_fns = metric_fns
 
+        logger.info(f"Using device: {device}")
+
         # XXX: hacky way to support OPLoRA optimizers
         if "OPLora" in optimizer.func.__name__:
             self.optimizer = optimizer(self.model)

@@ -1,14 +1,12 @@
-task_name: lenet5_mnist
+name: lenet5_mnist
 
 default_hyperparams:
-  num_epochs: 100
+  num_epochs: 20
   lr: 0.01
   momentum: 0.9
   batch_size: 64
   test_batch_size: 512
   num_workers: 2
-  in_features: 200
-  out_features: 600
   target_metric: accuracy
   lora_rank: 8
 
@@ -22,7 +20,7 @@ dataset: &dataset
     _target_: torchvision.transforms.Compose
     transforms:
       - _target_: torchvision.transforms.Resize
-        size: (32, 32)
+        size: [32, 32]
       - _target_: torchvision.transforms.ToTensor
       - _target_: torchvision.transforms.Normalize
         mean: [0.1307]
