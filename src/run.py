@@ -45,7 +45,7 @@ def run(cfg: DictConfig, output_dir: Path) -> float:
     )
 
 
-@hydra.main(version_base=None, config_path="conf", config_name="base_")
+@hydra.main(version_base=None, config_path="conf", config_name="base")
 def main(cfg):
     hydra_cfg = HydraConfig.get()
     output_dir = Path(hydra_cfg.runtime.output_dir)
