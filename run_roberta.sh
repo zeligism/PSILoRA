@@ -2,7 +2,7 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=2
+export CUDA_VISIBLE_DEVICES=6
 
 # Experiment configuration
 model=roberta
@@ -17,31 +17,18 @@ momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.99
 adam_epsilon=1e-8
-max_grad_norm=1.0
 weight_decay=0.0
+max_grad_norm=1.0
 
 # LoRA
-lora_rank=1
-lora_alpha=1
-oplora_lookahead_lr=8e-88
+lora_rank=8
+lora_alpha=8
 oplora_lookahead_iters=1
-oplora_eps_in=1e-3
-oplora_eps_out=1e-3
-oplora_full_proj=true
-oplora_corrected_proj=false
-oplora_alternating=true
-lora_nonzero_init_and_subtract=false
-
-# XXX: temp override
-# lora=svd
-# optim=adam
-# lr=5e-5
-# max_grad_norm=1.0
-# lora_nonzero_init_and_subtract=false
+oplora_lmbd=1e-2
 
 # Default command
 cmd=(
-  python src/run_glue.py \
+  python src/run_glue_optimizer.py \
     --model_name_or_path roberta-base \
     --task_name $task \
     --target_modules "query, value" \
@@ -55,6 +42,7 @@ cmd=(
     --num_train_epochs $num_train_epochs \
     --bf16 \
     --lr_scheduler_type "linear" \
+    --warmup_ratio 0.00 \
     --use_lora \
     --lora_rank $lora_rank \
     --lora_alpha $lora_alpha \
@@ -101,21 +89,11 @@ elif [[ $lora == "svd" ]]; then
 elif [[ $lora == "oplora" ]]; then
   cmd+=(
     --use_oplora
-    --oplora_lookahead_lr $oplora_lookahead_lr \
     --oplora_lookahead_iters $oplora_lookahead_iters \
-    --oplora_eps_in $oplora_eps_in \
-    --oplora_eps_out $oplora_eps_out
+    --oplora_lmbd $oplora_lmbd
   )
-  [[ $oplora_full_proj == "true" ]] && cmd+=(--oplora_full_proj)
-  [[ $oplora_corrected_proj == "true" ]] && cmd+=(--oplora_corrected_proj)
-  [[ $oplora_alternating == "true" ]] && cmd+=(--oplora_alternating)
-  # This is not readable because shell
-  lora_id="oplora(rank=${lora_rank}_alpha=${lora_alpha}_lookahead=${oplora_lookahead_iters}x${oplora_lookahead_lr}_eps=${oplora_eps_in},${oplora_eps_out}_fullproj=${oplora_full_proj}_corrproj=${oplora_corrected_proj}_alternating=${oplora_alternating})"
-fi
-
-if [[ $lora_nonzero_init_and_subtract == "true" ]]; then
-  cmd+=(--lora_nonzero_init_and_subtract)
-  lora_id="randominit_${lora_id}"
+  # This is not readable because bash
+  lora_id="oplora(rank=${lora_rank}_alpha=${lora_alpha}_iters=${oplora_lookahead_iters}_lmbd=${oplora_lmbd})"
 fi
 
 # Create output dir and add output dir args

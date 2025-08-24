@@ -1,10 +1,12 @@
 import torch
 import torch.nn as nn
 from peft.tuners.lora import Linear
-from transformers import TrainerCallback
 
 
 class SVDLoRALinear(Linear, nn.Module):
+    """
+    LoRA layer implemented using SVD decomposition for huggingface.
+    """
     # Lora implemented in a dense layer
     def __init__(self, base_layer, adapter_name: str, **kwargs):
         super().__init__(base_layer, adapter_name, **kwargs)

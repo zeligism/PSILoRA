@@ -1,7 +1,6 @@
 import math
 import torch
 import torch.nn as nn
-from functools import partial
 from src.utils import init_seed
 
 
@@ -138,33 +137,22 @@ class LoRALinear(nn.Linear):
         in_features: int, 
         out_features: int, 
         rank: int = 0,
-        zero_base_weight: bool = False,
-        inital_lora_weight: torch.Tensor = None,
         **kwargs
         ):
         nn.Linear.__init__(self, in_features, out_features, **kwargs)
         self.weight.requires_grad = False
-        if zero_base_weight:
-            nn.init.zeros_(self.weight)
 
         self.rank = rank
         self.lora_A = nn.Parameter(torch.empty((rank, in_features)))
         self.lora_B = nn.Parameter(torch.empty((out_features, rank)))
 
         with torch.no_grad():
-            if inital_lora_weight is not None:
-                U, S, Vt = torch.linalg.svd(inital_lora_weight)
-                self.lora_A.copy_(torch.diag(S[:rank] ** 0.5) @ Vt[:rank, :])
-                self.lora_B.copy_(U[:, :rank] @ torch.diag(S[:rank] ** 0.5))
-            else:
-                nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
-                nn.init.zeros_(self.lora_B)
+            nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+            nn.init.zeros_(self.lora_B)
 
         self.lora_bias = None
         if self.bias is not None:
             self.bias.requires_grad = False
-            if zero_base_weight:
-                nn.init.zeros_(self.bias)
             self.lora_bias = nn.Parameter(torch.zeros((out_features)))
 
     def forward(self, x: torch.Tensor):
@@ -185,28 +173,17 @@ class SVDLoRALinear(nn.Linear):
         in_features: int, 
         out_features: int, 
         rank: int = 0,
-        zero_base_weight: bool = False,
-        inital_lora_weight: torch.Tensor = None,
         **kwargs
         ):
         nn.Linear.__init__(self, in_features, out_features, **kwargs)
         self.weight.requires_grad = False
-        if zero_base_weight:
-            nn.init.zeros_(self.weight)
 
         self.rank = rank
         self.lora_W = nn.Parameter(torch.empty((out_features, in_features)))
-
-        with torch.no_grad():
-            if inital_lora_weight is not None:
-                self.project(inital_lora_weight)
-            else:
-                nn.init.zeros_(self.lora_W)
+        nn.init.zeros_(self.lora_W)
 
         if self.bias is not None:
             self.bias.requires_grad = False
-            if zero_base_weight:
-                nn.init.zeros_(self.bias)
             self.lora_bias = nn.Parameter(torch.zeros((out_features)))
 
     def forward(self, x: torch.Tensor):
@@ -249,62 +226,3 @@ def get_linear_model(in_features, out_features, method, rank, LinearModule=nn.Li
                 nn.init.zeros_(model.bias)
     
     return model
-
-
-def get_model(cfg, LinearModule=nn.Linear):
-    num_channels = 1 if "mnist" in cfg.dataset else 3
-    num_classes = 100 if "cifar100" in cfg.dataset else 10
-    if cfg.model == "lenet5":
-        model = LeNet5(num_channels=num_channels, num_classes=num_classes, LinearModule=LinearModule)
-    elif cfg.model == "patchmlp":
-        model = PatchMLP(
-            num_channels=num_channels, num_classes=num_classes, LinearModule=LinearModule
-        )
-    elif cfg.model == "linear":
-        # W_0 is basically a kaiming_unform initialized weight
-        linear_cfg = cfg.linear_dataset_config
-        init_seed(cfg.seed)
-        full_model = nn.Linear(linear_cfg.in_features, linear_cfg.out_features, bias=False)
-        if True:
-            model = LinearModule(linear_cfg.in_features, linear_cfg.out_features, bias=False)
-            # TODO: No need for zero_base_weight and inital_lora_weight here, remove from LinearModule
-            with torch.no_grad():
-                if cfg.method != "full":
-                    r = cfg.rank
-                    U, S, Vt = torch.linalg.svd(full_model.weight)
-                    if hasattr(model, "lora_A") and hasattr(model, "lora_B"):
-                        model.lora_A.copy_(torch.diag(S[:r] ** 0.5) @ Vt[:r, :])
-                        model.lora_B.copy_(U[:, :r] @ torch.diag(S[:r] ** 0.5))
-                    if hasattr(model, "lora_W"):
-                        model.lora_W.copy_(U[:, :r] @ torch.diag(S[:r]) @ Vt[:r, :])
-                    # Zero base weights
-                    nn.init.zeros_(model.weight)
-                    if model.bias is not None:
-                        nn.init.zeros_(model.bias)
-        else:
-            if cfg.method == "full":
-                model = full_model
-            else:
-                model = LinearModule(
-                    linear_cfg.in_features,
-                    linear_cfg.out_features,
-                    bias=False,
-                    inital_lora_weight=full_model.weight.clone().detach(),
-                    zero_base_weight=True
-                )
-    return model
-
-
-def get_linear_module(cfg):
-    if cfg.method == "full":
-        LinearModule = nn.Linear
-    elif cfg.method == "lora":
-        LinearModule = partial(LoRALinear, rank=cfg.rank)
-    elif cfg.method == "svdlora":
-        LinearModule = partial(SVDLoRALinear, rank=cfg.rank)
-    elif cfg.method == "oplora":
-        raise NotImplementedError("Deprecated: Use lora with OPLoRAOptimizer instead.")
-    else:
-        raise NotImplementedError(cfg.method)
-
-    return LinearModule
