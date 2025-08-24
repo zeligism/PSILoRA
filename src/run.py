@@ -29,6 +29,11 @@ def run(cfg: DictConfig, output_dir: Path) -> float:
     # Save config
     OmegaConf.save(cfg, output_dir / "config.yaml")
 
+
+    assert not (cfg.optimizer.name == "oplora" and cfg.method.name != "lora"), (
+        "Optimizer 'oplora' requires method 'lora'."
+    )
+
     trainer: BasicTrainer = instantiate(cfg.trainer)
 
     return trainer.run(

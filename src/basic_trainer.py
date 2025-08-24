@@ -1,5 +1,6 @@
 import logging
 from pathlib import Path
+import time
 from typing import Callable
 
 import torch
@@ -25,8 +26,8 @@ class BasicTrainer:
                  train_criterion: LossFn,
                  test_loader: DataLoader,
                  test_criterion: LossFn,
-                 optimizer: torch.optim.Optimizer,
-                 lr_scheduler: torch.optim.lr_scheduler._LRScheduler = None,
+                 optimizer: torch.optim.Optimizer | Callable[..., torch.optim.Optimizer],
+                 lr_scheduler: torch.optim.lr_scheduler.LRScheduler = None,
                  device: torch.device = torch.device("cpu"),
                  seed: int = 0,
                  metric_fns: dict[str, MetricFn] = {}
@@ -44,11 +45,14 @@ class BasicTrainer:
 
         logger.info(f"Using device: {device}")
 
-        # XXX: hacky way to support OPLoRA optimizers
-        if "OPLora" in optimizer.func.__name__:
-            self.optimizer = optimizer(self.model)
-        else:
-            self.optimizer = optimizer(self.model.parameters())  # TODO: rename
+        # XXX: hacky way to support lora optimizers
+        if callable(optimizer):
+            params = self.model if "Lora" in optimizer.func.__name__ else self.model.parameters()
+            optimizer = optimizer(params)
+        self.optimizer = optimizer
+
+        if lr_scheduler is not None:
+            lr_scheduler = lr_scheduler(self.optimizer)
         self.lr_scheduler = lr_scheduler
 
         # XXX
@@ -65,22 +69,27 @@ class BasicTrainer:
         for inputs, labels in tqdm(self.train_loader, desc="Training", leave=False):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
 
+            start_time = time.time()
             self.optimizer.zero_grad()
             outputs = self.model(inputs)
             loss = self.train_criterion(outputs, labels)
             loss.backward()
             self.optimizer.step()
+            step_time = time.time() - start_time
 
+            # XXX: hacky way to support SVDLoRA
             for m in self.model.modules():
                 if hasattr(m, "project_back"):
                     m.project_back()
 
+            # Metrics
             avg_meters.update({"loss": loss.item()})
             for metric_key, metric_fn in self.metric_fns.items():
                 metric_val = metric_fn(outputs, labels)
                 avg_meters.update({metric_key: metric_val})
+            avg_meters.update({"step_time": step_time})
 
-        return avg_meters.asdict(prefix="train_")
+        return avg_meters.asdict(prefix="train/")
 
     @torch.no_grad()
     def evaluate(self) -> dict[str, float]:
@@ -89,15 +98,18 @@ class BasicTrainer:
         for inputs, labels in tqdm(self.test_loader, desc="Testing", leave=False):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
 
+            start_time = time.time()
             outputs = self.model(inputs)
             loss = self.test_criterion(outputs, labels)
+            step_time = time.time() - start_time
 
             avg_meters.update({"loss": loss.item()})
             for metric_key, metric_fn in self.metric_fns.items():
                 metric_val = metric_fn(outputs, labels)
                 avg_meters.update({metric_key: metric_val})
+            avg_meters.update({"step_time": step_time})
 
-        return avg_meters.asdict(prefix="test_")
+        return avg_meters.asdict(prefix="test/")
 
     def scheduler_step(self):
         if self.lr_scheduler is not None:

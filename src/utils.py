@@ -28,7 +28,7 @@ def init_seed(seed: int):
 class Metrics:
     """
     This utility class stores the metrics per epoch.
-    
+
     The update takes a dict of values and append them to self.
     We make an index mandatory instead of appending to a list
     (which is helpful for continuing interrupted runs).

@@ -1,4 +1,4 @@
-name: lenet5_mnist
+name: mnist_lenet5
 
 default_hyperparams:
   num_epochs: 20

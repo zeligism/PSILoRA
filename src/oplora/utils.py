@@ -262,6 +262,39 @@ def _solve_sqrt(A: torch.Tensor, B: torch.Tensor, inv_free: bool) -> torch.Tenso
     return _solve(sqrtm_newton_schulz(A), B, inv_free=inv_free)
 
 
+@torch.no_grad()
+@torch.jit.script
+def precond_lora_grad_(
+    weight_in: torch.Tensor,
+    weight_out: torch.Tensor,
+    lmbd: float = 0.0,
+    lmbd_in: float = 0.0,  # TODO: remove
+    lmbd_out: float = 0.0,  # TODO: remove
+    inv_free: bool = True,
+) -> None:
+
+    # Handle choice of weight decay param
+    lmbd_in = max(lmbd_in, lmbd)
+    lmbd_out = max(lmbd_out, lmbd)
+
+    eye_r = torch.eye(weight_in.shape[0]).to(weight_in)
+
+    if weight_in.grad is None:
+        weight_in.grad = _solve(
+            weight_out.T @ weight_out + eye_r.mul(lmbd_in),
+            weight_in.grad,
+            inv_free=inv_free
+        )
+    if weight_out.grad is None:
+        weight_out.grad = _solve(
+            weight_in @ weight_in.T + eye_r.mul(lmbd_out),
+            weight_out.grad.T,
+            inv_free=inv_free
+        ).T
+
+
+
+
 @torch.jit.script
 def low_rank_sum(
     factors: list[tuple[torch.Tensor, torch.Tensor]],
@@ -294,18 +327,18 @@ def low_rank_sum(
 
         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
             # ---------- Weight in ---------- #
-            proj_weight_in = weight_in.mul(lmbd_in)
+            sum_in = weight_in.mul(lmbd_in)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
-                proj_weight_in.add_((weight_out_t.T @ factor_out) @ factor_in, alpha=coeff)
-            weight_in_sol = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in), proj_weight_in, inv_free=inv_free)
+                sum_in.add_((weight_out_t.T @ factor_out) @ factor_in, alpha=coeff)
+            weight_in_sol = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in), sum_in, inv_free=inv_free)
             weight_in_t = mix * weight_in_t + (1.0 - mix) * weight_in_sol
 
         else:
             # ---------- Weight out ---------- #
-            proj_weight_out = weight_out.mul(lmbd_out)
+            sum_out = weight_out.mul(lmbd_out)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
-                proj_weight_out.add_(factor_out @ (factor_in @ weight_in_t.T), alpha=coeff)
-            weight_out_sol = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(lmbd_out), proj_weight_out.T, inv_free=inv_free).T
+                sum_out.add_(factor_out @ (factor_in @ weight_in_t.T), alpha=coeff)
+            weight_out_sol = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(lmbd_out), sum_out.T, inv_free=inv_free).T
             weight_out_t = mix * weight_out_t + (1.0 - mix) * weight_out_sol
 
         # ---- Early stop ----

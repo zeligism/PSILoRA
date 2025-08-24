@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from .utils import _solve, safe_inv, low_rank_sum, scaled_low_rank_sum, naive_orthogonalize, sqrtm_newton_schulz
+from .utils import _solve, safe_inv, low_rank_sum, scaled_low_rank_sum, naive_orthogonalize, sqrtm_newton_schulz, precond_lora_grad_
 
 logger = logging.getLogger(__name__)
 logger.level = logging.DEBUG
@@ -49,13 +49,16 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 # Remove from other parameters
                 weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
                 other_parameters_set -= set([weight_in, weight_out])
-                self._init_buffers(weight_in, weight_out)
+                self._init_buffers(weight_in, weight_out)  # XXX: remove, init at first step
             else:
                 logger.debug(f"Skipping non-LoRA module: {name}")
 
         for name, param in self.model.named_parameters():
             if param in other_parameters_set and param.requires_grad:
                 self.other_parameters[name] = param
+
+    def _init_buffers(self, weight_in, weight_out):
+        pass
 
     @staticmethod
     def _is_lora_module(module):
@@ -190,14 +193,13 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             return
 
         # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
-        # XXX: How to initialize buffers?
         momentum_rank = round(weight_in.shape[0] * self.defaults["momentum_rank_multiplier"])
-        pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)#.mul(momentum_rank ** -0.5)
+        pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
         pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
 
         if self.defaults["use_momentum_residual"]:
             res_rank = weight_out.shape[0]
-            pstate_in["momentum_residual_factor"] = torch.randn(res_rank, weight_in.shape[1]).to(weight_in)#.mul(res_rank ** -0.5)
+            pstate_in["momentum_residual_factor"] = torch.randn(res_rank, weight_in.shape[1]).to(weight_in)
             pstate_out["momentum_residual_factor"] = torch.zeros(weight_out.shape[0], res_rank).to(weight_out)
 
     @torch.no_grad()
@@ -793,3 +795,99 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         )
         buf_factor_in.copy_(buf_factor_in_next)
         buf_factor_out.copy_(buf_factor_out_next)
+
+
+# ================================================================
+# ================ Preconditioned LoRA Optimizers ================
+# ================================================================
+class SGDWithPreconditionedLora(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lr: float = 0.001,
+        lmbd: float = 1e-2,
+        momentum: float = 0.0,
+        dampening: float = 0.0,
+        weight_decay: float = 0.0,
+    ) -> None:
+
+        defaults = dict(
+            lr=lr,
+            lmbd=lmbd,
+            momentum=momentum,
+            dampening=dampening,
+            weight_decay=weight_decay,
+        )
+        super().__init__(model, defaults)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        group = self.param_groups[0]
+        lr = group["lr"]
+        momentum = group["momentum"]
+        dampening = group["dampening"]
+        weight_decay = group["weight_decay"]
+
+        # OPLoRA + momentum step
+        for name, module in self.lora_modules.items():
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"], inv_free=INV_FREE)
+            self.sgd_step_(weight_in, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
+            self.sgd_step_(weight_out, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
+
+        # SGD + momentum step for other parameters
+        for name, param in self.other_parameters.items():
+            self.sgd_step_(param, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
+
+        return loss
+
+
+class AdamWWithPreconditionedLora(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lr: float = 0.001,
+        lmbd: float = 1e-2,
+        betas: tuple[float, float] = (0.9, 0.999),
+        weight_decay: float = 1e-4,
+    ) -> None:
+
+        defaults = dict(
+            lr=lr,
+            lmbd=lmbd,
+            betas=betas,
+            weight_decay=weight_decay,
+        )
+        super().__init__(model, defaults)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        group = self.param_groups[0]
+        lr = group["lr"]
+        betas = group["betas"]
+        weight_decay = group["weight_decay"]
+
+        # OPLoRA + momentum step
+        for name, module in self.lora_modules.items():
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"], inv_free=INV_FREE)
+            self.adam_step_(weight_in, lr, betas=betas, weight_decay=weight_decay)
+            self.adam_step_(weight_out, lr, betas=betas, weight_decay=weight_decay)
+
+        # SGD + momentum step for other parameters
+        for name, param in self.other_parameters.items():
+            self.adam_step_(param, lr, betas=betas, weight_decay=weight_decay)
+
+        return loss

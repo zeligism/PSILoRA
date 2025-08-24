@@ -1,6 +1,9 @@
-_target_: src.oplora.optimizer.OPLoraOptimizer
-_partial_: True
-lr: ${lr}
-momentum: 0.9
-lmbd: 0.01
-lookahead_iters: 0
+name: oplora
+
+optimizer:
+  _target_: src.oplora.optimizer.OPLoraOptimizer
+  _partial_: True
+  lr: ${lr}
+  momentum: ${momentum}
+  lmbd: ${oplora_lmbd}
+  lookahead_iters: ${oplora_iters}
