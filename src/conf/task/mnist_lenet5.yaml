@@ -7,7 +7,7 @@ default_hyperparams:
   batch_size: 64
   test_batch_size: 512
   num_workers: 2
-  target_metric: accuracy
+  target_metric: test/accuracy
   lora_rank: 8
 
 

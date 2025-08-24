@@ -15,7 +15,7 @@ sampler:
 n_trials: 10000
 
 # This should be decided depending on the 'target_metric'
-direction: minimize
+direction: maximize
 
 storage: null
 study_name: ${experiment}
@@ -25,12 +25,10 @@ search_space: null
 custom_search_space: null
 
 params:
-  # seed: range(3)
-  model: choice(linear)
-  dataset: choice(linear)
-  optimizer: choice(sgd)
-  momentum: choice(0.0)
-  lr: choice(0.5, 0.01)
-  method: choice(lora, svdlora, oplora, oplora_1, oplora_2, oplora_8, oplora_32)
-  target_metric: test_loss
+  task: choice(linear)
+  # method: choice(lora)
+  # optimizer: choice(sgd)
+  seed: range(3)
+  lr: choice(0.5, 0.2, 0.1, 0.05)
+  momentum: choice(0.65, 0.7, 0.75, 0.8)
   continue_training: true

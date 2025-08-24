@@ -9,7 +9,7 @@ default_hyperparams:
   num_workers: 0
   in_features: 200
   out_features: 600
-  target_metric: test_loss
+  target_metric: test/loss
   lora_rank: 8
 
 dataset: &dataset

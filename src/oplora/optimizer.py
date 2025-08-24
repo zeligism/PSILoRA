@@ -158,7 +158,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         model: nn.Module,
         *,
         lr: float = 0.001,
-        lookahead_iters: int = 0,
+        lookahead_iters: int = 1,
         lmbd: float = 1e-2,
         lmbd_momentum: float | None = None,  # XXX: remove this?
         momentum: float = 0.0,
@@ -169,7 +169,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
     ) -> None:
         # sanity checks
         assert lr > 0.0
-        assert lookahead_iters >= 0
+        assert lookahead_iters >= 1
         assert lmbd >= 0.0
 
         defaults = dict(
@@ -393,7 +393,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
         model: nn.Module,
         *,
         lr: float = 0.001,
-        lookahead_iters: int = 0,
+        lookahead_iters: int = 1,
         lmbd: float = 1e-2,
         lmbd_momentum: float | None = None,
         momentum: float = 0.0,
@@ -404,7 +404,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
     ) -> None:
         # sanity checks
         assert lr > 0.0
-        assert lookahead_iters >= 0
+        assert lookahead_iters >= 1
         assert lmbd >= 0.0
         defaults = dict(
             lr=lr,
@@ -527,9 +527,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         model: nn.Module,
         *,
         lr: float = 0.001,
-        lookahead_iters: int = 0,
+        lookahead_iters: int = 1,
         lmbd: float = 0.01,
-        momentum: float = 0.0,
         betas: float = (0.9, 0.999),
         damping: float = 0.1,
         metric_type: str = "lowrank",
@@ -540,14 +539,13 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
     ) -> None:
         # sanity checks
         assert lr > 0.0
-        assert lookahead_iters >= 0
+        assert lookahead_iters >= 1
         assert lmbd >= 0.0
         assert metric_type in self.METRIC_TYPES
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
             lmbd=lmbd,
-            # momentum=momentum,
             betas=betas,
             damping=damping,
             kfac_metric=kfac_metric,

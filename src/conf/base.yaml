@@ -8,7 +8,7 @@ defaults:
 data_dir: ${oc.env:DATA_DIR,.}/data
 output_dir: ${oc.env:OUTPUT_DIR,.}/output
 
-experiment: test_${task.name}_${method.name}_${optimizer.name}
+experiment: test_${task.name}
 identifier: identifier
 
 continue_training: false
