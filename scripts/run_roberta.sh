@@ -28,7 +28,7 @@ oplora_lmbd=1e-2
 
 # Default command
 cmd=(
-  python src/run_glue_optimizer.py \
+  python src/run_glue.py \
     --model_name_or_path roberta-base \
     --task_name $task \
     --target_modules "query, value" \
