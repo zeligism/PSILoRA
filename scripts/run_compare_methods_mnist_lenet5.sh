@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Train on linear dataset with a full-batch gradient and no momentum
+# Train on mnist dataset with LeNet5
 
 set -euo pipefail
 
