@@ -7,19 +7,20 @@ set -euo pipefail
 TASK=mnist_lenet5
 EXPERIMENT="compare_methods_mnist_lenet5"
 RUN_CMD="python -m src.run"
+# RUN_CMD="python -m src.run experiment=${EXPERIMENT} task=${TASK} continue_training=true"
 EXTRA_ARGS="$*"
 
 # Baseline method arguments
 # TODO(zelig): tune lr
-SVDLORA_ARGS="method=svdlora optimizer=sgd lr=0.1"
-FULL_ARGS="method=full optimizer=sgd lr=0.1"
-LORA_SGD_ARGS="method=lora optimizer=sgd lr=0.005"
-LORA_ADAM_ARGS="method=lora optimizer=adamw lr=0.1"
-PRECOND_LORA_SGD_ARGS="method=lora optimizer=sgd_precond_lora lr=0.1"
-PRECOND_LORA_ADAM_ARGS="method=lora optimizer=adamw_precond_lora lr=0.1"
-OPLORA_1_ARGS="method=lora optimizer=oplora oplora_iters=1 lr=0.1"
-OPLORA_2_ARGS="method=lora optimizer=oplora oplora_iters=2 lr=0.1"
-OPLORA_8_ARGS="method=lora optimizer=oplora oplora_iters=8 lr=0.1"
+SVDLORA_ARGS="method=svdlora optimizer=sgd lr=0.01"
+FULL_ARGS="method=full optimizer=sgd lr=0.05"
+LORA_SGD_ARGS="method=lora optimizer=sgd lr=0.002"
+LORA_ADAM_ARGS="method=lora optimizer=adamw lr=0.002"
+PRECOND_LORA_SGD_ARGS="method=lora optimizer=sgd_precond_lora lr=0.02"
+PRECOND_LORA_ADAM_ARGS="method=lora optimizer=adamw_precond_lora lr=0.02"
+OPLORA_1_ARGS="method=lora optimizer=oplora oplora_iters=1 lr=0.02"
+OPLORA_2_ARGS="method=lora optimizer=oplora oplora_iters=2 lr=0.02"
+OPLORA_8_ARGS="method=lora optimizer=oplora oplora_iters=8 lr=0.02"
 
 # Loops
 SEEDS=(0 1 2)
