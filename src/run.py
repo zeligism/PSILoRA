@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 def run(cfg: DictConfig, output_dir: Path) -> float:
 
     # Save config
-    OmegaConf.save(cfg, output_dir / "config.yaml")
+    OmegaConf.save(cfg, output_dir / "config.yaml", resolve=True)
 
 
     assert not (cfg.optimizer.name == "oplora" and cfg.method.name != "lora"), (
