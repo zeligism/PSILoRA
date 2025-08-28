@@ -1,0 +1,10 @@
+defaults:
+  - cifar10_patchmlp
+
+name: cifar100_patchmlp
+
+dataset: &dataset
+  _target_: torchvision.datasets.CIFAR100
+
+model:
+  num_classes: 100
