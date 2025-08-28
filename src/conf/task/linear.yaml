@@ -13,7 +13,7 @@ default_hyperparams:
   lora_rank: 8
 
 dataset: &dataset
-  _target_: src.datasets.LinearSyntheticDataset
+  _target_: src.linear_dataset.LinearSyntheticDataset
   in_features: ${task.default_hyperparams.in_features}
   out_features: ${task.default_hyperparams.out_features}
   rank: ${lora_rank}
