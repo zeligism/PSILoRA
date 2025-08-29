@@ -1,30 +1,31 @@
 #!/bin/bash
+# Runs RoBERTa on GLUE tasks.
+# Try to change only optim, lora, and lr.
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=6
+export CUDA_VISIBLE_DEVICES=3
 
 # Experiment configuration
 model=roberta
 task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
-optim=sgd  # 'sgd' or 'adam'
-lora=oplora  # 'lora', 'oplora', or 'svd'
+optim=sgd  # sgd or adamw
+lora=svdlora  # lora, oplora, svdlora, or full
 num_train_epochs=3
 
 # Optim
-lr=5e-3  # 1e-2 for sgd and 5e-5 for adam
+lr=2e-3  # sgd (1e-2 for lora, 2e-3 for full), adamw (5e-5 for lora, ...)
 momentum=0.9
 adam_beta1=0.9
-adam_beta2=0.99
+adam_beta2=0.999
 adam_epsilon=1e-8
 weight_decay=0.0
 max_grad_norm=1.0
 
 # LoRA
 lora_rank=8
-lora_alpha=8
-oplora_lookahead_iters=1
-oplora_lmbd=1e-2
+oplora_iters=1
+oplora_lmbd=1e-3
 
 # Default command
 cmd=(
@@ -43,9 +44,6 @@ cmd=(
     --bf16 \
     --lr_scheduler_type "linear" \
     --warmup_ratio 0.00 \
-    --use_lora \
-    --lora_rank $lora_rank \
-    --lora_alpha $lora_alpha \
     --eval_strategy steps \
     --save_strategy steps \
     --report_to tensorboard \
@@ -54,7 +52,7 @@ cmd=(
     --save_total_limit 1
 )
 
-# Add optim args
+# ================ OPTIM ================
 if [[ $optim == "sgd" ]]; then
   cmd+=(
     --optim sgd \
@@ -65,7 +63,7 @@ if [[ $optim == "sgd" ]]; then
   )
   optim_id="sgd(lr=${lr}_momentum=${momentum}_wd=${weight_decay}_clip=${max_grad_norm})"
 
-elif [[ $optim == "adam" ]]; then
+elif [[ $optim == "adamw" ]]; then
   cmd+=(
     --optim adamw_torch \
     --learning_rate $lr \
@@ -75,34 +73,50 @@ elif [[ $optim == "adam" ]]; then
     --weight_decay $weight_decay \
     --max_grad_norm $max_grad_norm
   )
-  optim_id="adam(lr=${lr}_betas=${adam_beta1},${adam_beta2}_eps=${adam_epsilon}_wd=${weight_decay}_clip=${max_grad_norm})"
+  optim_id="adamw(lr=${lr}_betas=${adam_beta1},${adam_beta2}_eps=${adam_epsilon}_wd=${weight_decay}_clip=${max_grad_norm})"
 fi
 
-# Add LoRA args
+# ================ LORA ================
 if [[ $lora == "lora" ]]; then
-  lora_id="lora(rank=${lora_rank}_alpha=${lora_alpha})"
+  cmd+=(
+    --use_lora \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank
+  )
+  lora_id="lora(rank=${lora_rank})"
 
-elif [[ $lora == "svd" ]]; then
-  lora_id="svd"
-  cmd+=(--use_svd)
+elif [[ $lora == "svdlora" ]]; then
+  cmd+=(
+    --use_lora \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank \
+    --use_svdlora
+  )
+  lora_id="svdlora(rank=${lora_rank})"
 
 elif [[ $lora == "oplora" ]]; then
   cmd+=(
-    --use_oplora
-    --oplora_lookahead_iters $oplora_lookahead_iters \
+    --use_lora \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank \
+    --use_oplora \
+    --oplora_lookahead_iters $oplora_iters \
     --oplora_lmbd $oplora_lmbd
   )
-  # This is not readable because bash
-  lora_id="oplora(rank=${lora_rank}_alpha=${lora_alpha}_iters=${oplora_lookahead_iters}_lmbd=${oplora_lmbd})"
+  lora_id="oplora(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+
+else
+  lora_id=full
 fi
 
 # Create output dir and add output dir args
 exp_name="${model}_${task}_${optim}_${lora}"
-run_id="${optim_id}_${lora_id}"
-output_dir="output/${exp_name}/${run_id}"
+method_id="${optim_id}_${lora_id}"
+output_dir="output/${exp_name}/${method_id}"
 cmd+=(--output_dir "${output_dir}" --logging_dir "${output_dir}/logs/")
 
 # Execute command
+echo ""
 echo "Running: $output_dir"
-# echo "${cmd[@]}"
+echo "+ ${cmd[@]}"
 "${cmd[@]}"

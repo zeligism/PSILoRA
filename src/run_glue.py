@@ -88,6 +88,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_lora: bool = field(
         default=False, metadata={"help": "whether to finetune using LoRA"}
     )
+    use_svdlora: bool = field(
+        default=False, metadata={"help": "whether to finetune using SVDLoRA"}
+    )
     use_oplora: bool = field(
         default=False, metadata={"help": "whether to finetune using OPLoRA"}
     )
@@ -430,7 +433,8 @@ def main():
     )
 
     # ==================================================================================================== #
-    uses_adapters = training_args.use_lora or training_args.use_oplora
+    uses_adapters = training_args.use_lora or training_args.use_svdlora or training_args.use_oplora
+    assert not (training_args.use_svdlora and training_args.use_oplora), "Can't use SVDLoRA and OPLoRA together"
     if uses_adapters:
         logger.info("-----> Using LoRA")
         target_modules = training_args.target_modules
@@ -450,6 +454,12 @@ def main():
             model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
+
+        if training_args.use_svdlora:
+            # Replace all nn.Linear with SVDLoRALinear
+            from torch.nn import Linear
+            from svdlora_for_glue import SVDLoRALinear
+            peft_config._register_custom_module({Linear: SVDLoRALinear})
 
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
@@ -615,6 +625,11 @@ def main():
             }
         )
 
+    callbacks = []
+    if training_args.use_svdlora:
+        from svdlora_for_glue import SVDCallback
+        callbacks.append(SVDCallback)
+
     trainer = Trainer(
         model=model,
         args=training_args,
@@ -624,6 +639,7 @@ def main():
         processing_class=tokenizer,
         data_collator=data_collator,
         optimizer_cls_and_kwargs=optimizer_cls_and_kwargs,
+        callbacks=callbacks,
     )
     # ==================================================================================================== #
 

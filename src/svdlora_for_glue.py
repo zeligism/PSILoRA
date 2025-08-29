@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 from peft.tuners.lora import Linear
+from transformers import TrainerCallback
 
 
 class SVDLoRALinear(Linear, nn.Module):
@@ -67,3 +68,11 @@ class SVDLoRALinear(Linear, nn.Module):
             if self.lora_bias[adapter_name]:
                 self.lora_B[adapter_name].bias.copy_(self.lora_W[adapter_name].bias)
             self.lora_W[adapter_name].weight.copy_(self.lora_B[adapter_name].weight @ self.lora_A[adapter_name].weight)
+
+
+class SVDCallback(TrainerCallback):
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if model is not None:
+            for module in model.modules():
+                if hasattr(module, "project_back"):
+                    module.project_back()
