@@ -100,17 +100,42 @@ class OPLoraOptimizerBase(optim.Optimizer):
             self.grad_outputs[module] = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
             self.is_stale_grad_outputs[module] = False
 
-    @staticmethod
     @torch.no_grad()
-    def infer_clip_scale(weight_in, weight_out, input, grad_output):
-        if weight_in.grad is None:
-            return None
-        # Infer gradient clipping scale from (clipped) grad
-        effective_norm = torch.norm(weight_in.grad).item()
-        true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
-        # effective_norm = torch.norm(weight_in.grad).div(weight_in.norm().add(1e-12)).item()
-        # true_norm = torch.norm(grad_output.T @ input).item()
-        return effective_norm / true_norm if true_norm > 1e-12 else 1.0
+    def clip_grads_(self, max_grad_norm):
+        total_norm_square = 0.0
+
+        # Use ||S^T X||_F^2 = Tr((S^T X)^T S^T X) = Tr(XX^T SS^T) --> O(B^2 max{m,n})
+        for name, module in self.lora_modules.items():
+            input = self.inputs.get(module, None)
+            grad_output = self.grad_outputs.get(module, None)
+            if input is None or grad_output is None:
+                continue
+            total_norm_square += torch.sum((input @ input.T) * (grad_output @ grad_output.T)).item()
+        # Compute norm of other parameters as normal
+        for name, param in self.other_parameters.items():
+            if param.grad is not None:
+                total_norm_square += param.grad.square().sum().item()
+
+        # Calculate clip scale
+        total_norm = total_norm_square ** 0.5
+        clip_coef = max_grad_norm / (total_norm + 1e-6)
+        clip_coef = min(clip_coef, 1.0)  # PyTorch does something similar, says it's GPU-friendly
+
+        # Implicitly clip FULL grads, not lora grads
+        for name, module in self.lora_modules.items():
+            input = self.inputs.get(module, None)
+            grad_output = self.grad_outputs.get(module, None)
+            if input is None or grad_output is None:
+                continue
+            # Distribute clipping scale evenly
+            self.inputs[module].mul_(clip_coef ** 0.5)
+            self.grad_outputs[module].mul_(clip_coef ** 0.5)
+        # Then clip other grads normally
+        for name, param in self.other_parameters.items():
+            if param.grad is not None:
+                param.grad.mul_(clip_coef)
+
+        # print(total_norm)  # XXX
 
     @torch.no_grad()
     def sgd_step_(self, param, lr, momentum=0.0, dampening=0.0, weight_decay=0.0):
@@ -168,6 +193,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
         rank_multiplier: float = RANK_MULTIPLIER,
         start_turn: str = "in",  # XXX: might not be necessary
+        max_grad_norm: float = 0.0,
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -184,6 +210,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             use_momentum_residual=use_momentum_residual,
             rank_multiplier=rank_multiplier,
             start_turn=start_turn,
+            max_grad_norm=max_grad_norm,
         )
         super().__init__(model, defaults)
 
@@ -215,8 +242,11 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         lr = group["lr"]
         momentum = group["momentum"]
         dampening = group["dampening"]
-        # group["step"] = group.get("step", 0) + 1
-        # self.defaults["lmbd"] = max(1e-6 / lr, self.defaults["lmbd"] * (1 / group["step"]))
+        max_grad_norm = group["max_grad_norm"]
+
+        # Gradient clipping
+        if max_grad_norm > 0.0:
+            self.clip_grads_(max_grad_norm)
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
@@ -227,20 +257,12 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
             if input is None or grad_output is None:
-                if weight_in.grad is None or weight_out.grad is None:
-                    continue
                 logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
                 self.sgd_step_(weight_in, lr)
                 self.sgd_step_(weight_out, lr)
                 continue
-
+            
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
-            if (s := self.infer_clip_scale(weight_in, weight_out, input, grad_output)) is not None:
-                # TODO: proper gradient clipping
-                # print(f"Clipping scale inferred: {s:.4f}")  # XXX
-                # input *= s ** 0.5
-                # grad_output *= s ** 0.5
-                grad_output *= s
 
             # Step
             if COMBINED_SUBSPACE_ITERATION and momentum > 0.0:
@@ -405,6 +427,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
         momentum: float = 0.0,
         dampening: float = 0.0,
         start_turn: str = "in",
+        max_grad_norm: float = 0.0,
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -418,6 +441,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
             momentum=momentum,
             dampening=dampening,
             start_turn=start_turn,
+            max_grad_norm=max_grad_norm,
         )
         super().__init__(model, defaults)
 
@@ -433,8 +457,13 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
 
         group = self.param_groups[0]
         lr = group["lr"]
-        momentum = group.get("momentum", 0.0)
-        dampening = group.get("dampening", 0.0)
+        momentum = group["momentum"]
+        dampening = group["dampening"]
+        max_grad_norm = group["max_grad_norm"]
+
+        # Gradient clipping
+        if max_grad_norm > 0.0:
+            self.clip_grads_(max_grad_norm)
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
@@ -445,16 +474,12 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
             if input is None or grad_output is None:
-                if weight_in.grad is None or weight_out.grad is None:
-                    continue
                 logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
                 self.sgd_step_(weight_in, lr)
                 self.sgd_step_(weight_out, lr)
                 continue
 
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
-            if (s := self.infer_clip_scale(weight_in, weight_out, input, grad_output)) is not None:
-                grad_output *= s
 
             # Preconditioned low-rank gradient descent
             weight_in_t, weight_out_t = low_rank_sum(

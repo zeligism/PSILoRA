@@ -94,6 +94,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_oplora: bool = field(
         default=False, metadata={"help": "whether to finetune using OPLoRA"}
     )
+    use_oplora_proj: bool = field(
+        default=False, metadata={"help": "whether to finetune using OPLoRA Proj. `use_oplora` must also be true."}
+    )
     oplora_lmbd: float = field(
         default=1e-2, metadata={"help": "OPLoRA's eps_in"}
     )
@@ -613,18 +616,23 @@ def main():
     if training_args.use_oplora:
         assert training_args.optim.startswith("sgd"), "OPLoRA only supports SGD optimizer for now."  # XXX
         assert training_args.weight_decay == 0.0, "OPLoRA doesn't support weight decay yet."  # XXX
-        from oplora.optimizer import OPLoraOptimizer
+        from oplora.optimizer import OPLoraOptimizer, OPLoraOptimizerProj
         optimizer_cls_and_kwargs = (
-            OPLoraOptimizer,
+            OPLoraOptimizerProj if training_args.use_oplora_proj else OPLoraOptimizer,
             {
-                "model": model,
+                "model": model,  # trick to make HF pass model instead of params
                 "lr": training_args.learning_rate,
                 "lookahead_iters": training_args.oplora_lookahead_iters,
                 "lmbd": training_args.oplora_lmbd,
                 "momentum": training_args.momentum,
+                "max_grad_norm": training_args.max_grad_norm,
             }
         )
 
+        # Ignore HF's grad clipping in this case
+        training_args.max_grad_norm = None
+
+    # --- SVDLoRA --- #
     callbacks = []
     if training_args.use_svdlora:
         from svdlora_for_glue import SVDCallback

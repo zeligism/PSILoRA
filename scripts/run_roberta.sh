@@ -4,17 +4,17 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=3
+export CUDA_VISIBLE_DEVICES=2
 
 # Experiment configuration
 model=roberta
 task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
 optim=sgd  # sgd or adamw
-lora=svdlora  # lora, oplora, svdlora, or full
+lora=oplora  # lora, oplora, oplora_proj, svdlora, or full
 num_train_epochs=3
 
 # Optim
-lr=2e-3  # sgd (1e-2 for lora, 2e-3 for full), adamw (5e-5 for lora, ...)
+lr=2e-3  # SGD (1e-2 for lora, 2e-3 for full), AdamW (5e-5 for lora, ...)
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.999
@@ -25,7 +25,7 @@ max_grad_norm=1.0
 # LoRA
 lora_rank=8
 oplora_iters=1
-oplora_lmbd=1e-3
+oplora_lmbd=1e-2
 
 # Default command
 cmd=(
@@ -100,6 +100,18 @@ elif [[ $lora == "oplora" ]]; then
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
     --use_oplora \
+    --oplora_lookahead_iters $oplora_iters \
+    --oplora_lmbd $oplora_lmbd
+  )
+  lora_id="oplora(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+
+elif [[ $lora == "oplora_proj" ]]; then
+  cmd+=(
+    --use_lora \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank \
+    --use_oplora \
+    --use_oplora_proj \
     --oplora_lookahead_iters $oplora_iters \
     --oplora_lmbd $oplora_lmbd
   )
