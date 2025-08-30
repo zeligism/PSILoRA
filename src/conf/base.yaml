@@ -46,6 +46,7 @@ oplora_iters: 0
 oplora_lmbd: 1e-3
 oplora_damping: 0.1
 oplora_betas: [0.0, 0.999]
+oplora_rank_mult: 1
 
 device:
   _target_: src.utils.init_device

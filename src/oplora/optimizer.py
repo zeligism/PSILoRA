@@ -108,6 +108,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
         # Infer gradient clipping scale from (clipped) grad
         effective_norm = torch.norm(weight_in.grad).item()
         true_norm = torch.norm((weight_out.T @ grad_output.T) @ input).item()
+        # effective_norm = torch.norm(weight_in.grad).div(weight_in.norm().add(1e-12)).item()
+        # true_norm = torch.norm(grad_output.T @ input).item()
         return effective_norm / true_norm if true_norm > 1e-12 else 1.0
 
     @torch.no_grad()
@@ -164,7 +166,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         momentum: float = 0.0,
         dampening: float = 0.0,  # XXX: might not be necessary
         use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
-        momentum_rank_multiplier: float = RANK_MULTIPLIER,
+        rank_multiplier: float = RANK_MULTIPLIER,
         start_turn: str = "in",  # XXX: might not be necessary
     ) -> None:
         # sanity checks
@@ -180,7 +182,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             momentum=momentum,
             dampening=dampening,
             use_momentum_residual=use_momentum_residual,
-            momentum_rank_multiplier=momentum_rank_multiplier,
+            rank_multiplier=rank_multiplier,
             start_turn=start_turn,
         )
         super().__init__(model, defaults)
@@ -193,7 +195,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             return
 
         # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
-        momentum_rank = round(weight_in.shape[0] * self.defaults["momentum_rank_multiplier"])
+        momentum_rank = round(weight_in.shape[0] * self.defaults["rank_multiplier"])
         pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
         pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
 
@@ -234,6 +236,10 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
 
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
             if (s := self.infer_clip_scale(weight_in, weight_out, input, grad_output)) is not None:
+                # TODO: proper gradient clipping
+                # print(f"Clipping scale inferred: {s:.4f}")  # XXX
+                # input *= s ** 0.5
+                # grad_output *= s ** 0.5
                 grad_output *= s
 
             # Step
@@ -398,8 +404,6 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
         lmbd_momentum: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
-        use_momentum_residual: bool = False,
-        momentum_rank_multiplier: float = RANK_MULTIPLIER,
         start_turn: str = "in",
     ) -> None:
         # sanity checks
@@ -413,8 +417,6 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
             lmbd_momentum=lmbd_momentum or lmbd,
             momentum=momentum,
             dampening=dampening,
-            use_momentum_residual=use_momentum_residual,
-            momentum_rank_multiplier=momentum_rank_multiplier,
             start_turn=start_turn,
         )
         super().__init__(model, defaults)
@@ -535,6 +537,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         kfac_metric: bool = True,
         sqrt_metric: bool = False,
         loss_reduction: str = "mean",
+        rank_multiplier: float = RANK_MULTIPLIER,
         start_precondition_step: int = 0,
     ) -> None:
         # sanity checks
@@ -552,6 +555,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             sqrt_metric=sqrt_metric,
             metric_type=metric_type,
             loss_reduction=loss_reduction,
+            rank_multiplier=rank_multiplier,
             start_precondition_step=start_precondition_step,
         )
         super().__init__(model, defaults)
@@ -571,7 +575,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             pstate_in["metric"] = torch.ones(weight_in.shape[1]).to(weight_in)
             pstate_out["metric"] = torch.ones(weight_out.shape[0]).to(weight_out)
         elif group["metric_type"] == "lowrank":
-            metric_rank = round(weight_in.shape[0] * RANK_MULTIPLIER)
+            metric_rank = round(weight_in.shape[0] * self.defaults["rank_multiplier"])
             pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
             pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().div(metric_rank)
             pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
@@ -579,7 +583,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
 
-        momentum_rank = round(weight_in.shape[0] * RANK_MULTIPLIER)
+        momentum_rank = round(weight_in.shape[0] * self.defaults["rank_multiplier"])
         pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
         pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
 

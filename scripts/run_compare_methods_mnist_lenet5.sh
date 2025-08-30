@@ -13,9 +13,10 @@ EXTRA_ARGS="$*"
 # Baseline method arguments
 # TODO(zelig): tune lr
 SVDLORA_ARGS="method=svdlora optimizer=sgd lr=0.01"
-FULL_ARGS="method=full optimizer=sgd lr=0.05"
+FULL_SGD_ARGS="method=full optimizer=sgd lr=0.05"
+FULL_ADAM_ARGS="method=full optimizer=adamw lr=0.001"
 LORA_SGD_ARGS="method=lora optimizer=sgd lr=0.002"
-LORA_ADAM_ARGS="method=lora optimizer=adamw lr=0.002"
+LORA_ADAM_ARGS="method=lora optimizer=adamw lr=0.001"
 PRECOND_LORA_SGD_ARGS="method=lora optimizer=sgd_precond_lora lr=0.02"
 PRECOND_LORA_ADAM_ARGS="method=lora optimizer=adamw_precond_lora lr=0.02"
 OPLORA_1_ARGS="method=lora optimizer=oplora oplora_iters=1 lr=0.02"
@@ -26,7 +27,8 @@ OPLORA_8_ARGS="method=lora optimizer=oplora oplora_iters=8 lr=0.02"
 SEEDS=(0 1 2)
 METHODS=(
   "${SVDLORA_ARGS}"
-  "${FULL_ARGS}"
+  "${FULL_SGD_ARGS}"
+  "${FULL_ADAM_ARGS}"
   "${LORA_SGD_ARGS}"
   "${LORA_ADAM_ARGS}"
   "${PRECOND_LORA_SGD_ARGS}"

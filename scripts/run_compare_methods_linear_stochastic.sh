@@ -19,9 +19,12 @@ PRECOND_LORA_ADAM_ARGS="method=lora optimizer=adamw_precond_lora lr=0.05"
 OPLORA_1_ARGS="method=lora optimizer=oplora oplora_iters=1 lr=0.1"
 OPLORA_2_ARGS="method=lora optimizer=oplora oplora_iters=2 lr=0.1"
 OPLORA_8_ARGS="method=lora optimizer=oplora oplora_iters=8 lr=0.1"
+OPLORA_PROJ_1_ARGS="method=lora optimizer=oplora_proj oplora_iters=1 lr=0.1"
+OPLORA_PROJ_2_ARGS="method=lora optimizer=oplora_proj oplora_iters=2 lr=0.1"
+OPLORA_PROJ_8_ARGS="method=lora optimizer=oplora_proj oplora_iters=8 lr=0.1"
 
 # Loops
-SEEDS=(0 1 2)
+SEEDS=(0 1 2 3 4)
 METHODS=(
   "${SVDLORA_ARGS}"
   "${FULL_ARGS}"
@@ -32,6 +35,9 @@ METHODS=(
   "${OPLORA_1_ARGS}"
   "${OPLORA_2_ARGS}"
   "${OPLORA_8_ARGS}"
+  "${OPLORA_PROJ_1_ARGS}"
+  "${OPLORA_PROJ_2_ARGS}"
+  "${OPLORA_PROJ_8_ARGS}"
 )
 
 # Run experiments
