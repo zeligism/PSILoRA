@@ -10,11 +10,11 @@ export CUDA_VISIBLE_DEVICES=2
 model=roberta
 task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
 optim=sgd  # sgd or adamw
-lora=oplora  # lora, oplora, oplora_proj, svdlora, or full
+lora=precond_lora  # lora, oplora, oplora_proj, precond_lora, svdlora, or full
 num_train_epochs=3
 
 # Optim
-lr=2e-3  # SGD (1e-2 for lora, 2e-3 for full), AdamW (5e-5 for lora, ...)
+lr=1e-2  # SGD (~5e-3), AdamW (~5e-5)
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.999
@@ -116,6 +116,16 @@ elif [[ $lora == "oplora_proj" ]]; then
     --oplora_lmbd $oplora_lmbd
   )
   lora_id="oplora(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+
+elif [[ $lora == "precond_lora" ]]; then
+  cmd+=(
+    --use_lora \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank \
+    --use_precond_lora \
+    --oplora_lmbd $oplora_lmbd
+  )
+  lora_id="precond_lora(rank=${lora_rank}_lmbd=${oplora_lmbd})"
 
 else
   lora_id=full

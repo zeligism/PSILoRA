@@ -88,6 +88,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_lora: bool = field(
         default=False, metadata={"help": "whether to finetune using LoRA"}
     )
+    use_precond_lora: bool = field(
+        default=False, metadata={"help": "whether to finetune using Precond. LoRA.  `use_lora` must also be true."}
+    )
     use_svdlora: bool = field(
         default=False, metadata={"help": "whether to finetune using SVDLoRA"}
     )
@@ -98,7 +101,7 @@ class OPLoRATrainingArguments(TrainingArguments):
         default=False, metadata={"help": "whether to finetune using OPLoRA Proj. `use_oplora` must also be true."}
     )
     oplora_lmbd: float = field(
-        default=1e-2, metadata={"help": "OPLoRA's eps_in"}
+        default=1e-2, metadata={"help": "OPLoRA's lmbd"}
     )
     oplora_lookahead_iters: int = field(
         default=1, metadata={"help": "OPLoRA's lookahead_iters (>= 0)"}
@@ -611,6 +614,32 @@ def main():
                 "momentum": training_args.momentum
             }
         )
+
+    # --- Precond. LoRA --- #
+    if training_args.use_lora and training_args.use_precond_lora:
+        from oplora.optimizer import SGDWithPreconditionedLora, AdamWWithPreconditionedLora
+        if training_args.optim.startswith("sgd"):
+            optimizer_cls_and_kwargs = (
+                SGDWithPreconditionedLora,
+                {
+                    "model": model,  # trick to make HF pass model instead of params
+                    "lr": training_args.learning_rate,
+                    "lmbd": training_args.oplora_lmbd,
+                    "momentum": training_args.momentum,
+                }
+            )
+        else:
+            optimizer_cls_and_kwargs = (
+                AdamWWithPreconditionedLora,
+                {
+                    "model": model,  # trick to make HF pass model instead of params
+                    "lr": training_args.learning_rate,
+                    "lmbd": training_args.oplora_lmbd,
+                    "betas": (training_args.adam_beta1, training_args.adam_beta2),
+                    "weight_decay": training_args.weight_decay,
+                }
+            )
+
 
     # --- OPLoRA --- #
     if training_args.use_oplora:
