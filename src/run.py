@@ -1,11 +1,4 @@
-# python -m src.run task=linear method=lora optimizer=oplora optimizer.lookahead_iters=1 optimizer.lmbd=1e-3 num_epochs=70 lr=0.03 momentum=0.7
-
-# python -m src.run task=mnist_lenet5_sgd num_epochs=20 optimizer=oplora lr=0.01 momentum=0.9
-
-# python -m src.run task=linear method=lora optimizer=scaled_oplora num_epochs=70 lr=3
-
-# python -m src.run dataset=mnist model=lenet5 num_epochs=20 identifier=hello optimizer=sgd lr=0.05 method=oplora_1 oplora_config.scaled=True oplora_config.beta1=0.0 oplora_config.beta2=0.999 oplora_config.damping=0.1 oplora_config.metric_type=dense
-# python -m src.run dataset=mnist model=patchmlp num_epochs=11 identifier=hello optimizer=sgd lr=0.02 momentum=0.9 method=oplora_0 oplora_config.lmbd=1e-1
+# Example: python -m src.run task=linear method=lora optimizer=oplora num_epochs=100 lr=0.1 momentum=0.7
 
 import logging
 import os
@@ -19,7 +12,7 @@ from hydra.utils import instantiate
 from src.basic_trainer import BasicTrainer
 from src.utils import init_seed
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "4"
+os.environ["CUDA_VISIBLE_DEVICES"] = "1"
 
 logger = logging.getLogger(__name__)
 

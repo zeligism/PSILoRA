@@ -9,12 +9,12 @@ export CUDA_VISIBLE_DEVICES=2
 # Experiment configuration
 model=roberta
 task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
-optim=sgd  # sgd or adamw
+optim=adamw  # sgd or adamw
 lora=precond_lora  # lora, oplora, oplora_proj, precond_lora, svdlora, or full
 num_train_epochs=3
 
 # Optim
-lr=1e-2  # SGD (~5e-3), AdamW (~5e-5)
+lr=1e-4  # SGD (~5e-3), AdamW (~5e-5)
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.999
