@@ -54,7 +54,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
 
     @staticmethod
     def _is_lora_module(module):
-        # TODO: This is a hack to identify LoRA modules. Is there a better way?
+        # XXX: This is a hack to identify LoRA modules. Is there a better way?
         return hasattr(module, 'lora_A') and hasattr(module, 'lora_B')
 
     @staticmethod
@@ -127,8 +127,6 @@ class OPLoraOptimizerBase(optim.Optimizer):
             if param.grad is not None:
                 param.grad.mul_(clip_coef)
 
-        # print(total_norm)  # XXX
-
     @torch.no_grad()
     def sgd_step_(self, param, lr, momentum=0.0, dampening=0.0, weight_decay=0.0):
         if param.grad is None:
@@ -186,6 +184,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         rank_multiplier: float = RANK_MULTIPLIER,
         start_turn: str = "in",  # XXX: might not be necessary
         max_grad_norm: float = 0.0,
+        sgd_args_for_other_parameters: dict = {},
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -205,6 +204,11 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             max_grad_norm=max_grad_norm,
         )
         super().__init__(model, defaults)
+        sgd_args_for_other_parameters.setdefault("lr", lr)
+        sgd_args_for_other_parameters.setdefault("momentum", momentum)
+        sgd_args_for_other_parameters.setdefault("dampening", dampening)
+        sgd_args_for_other_parameters.setdefault("weight_decay", 0.0)
+        self.sgd_args_for_other_parameters = sgd_args_for_other_parameters
 
     def _init_buffers(self, weight_in, weight_out):
         pstate_in = self.state[weight_in]
@@ -273,7 +277,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
 
         # SGD + momentum step for other parameters
         for name, param in self.other_parameters.items():
-            self.sgd_step_(param, lr, momentum=momentum, dampening=dampening)
+            self.sgd_step_(param, **self.sgd_args_for_other_parameters)
 
         return loss
 
@@ -421,6 +425,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
         dampening: float = 0.0,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
+        sgd_args_for_other_parameters: dict = {},
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -437,6 +442,11 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
             max_grad_norm=max_grad_norm,
         )
         super().__init__(model, defaults)
+        sgd_args_for_other_parameters.setdefault("lr", lr)
+        sgd_args_for_other_parameters.setdefault("momentum", momentum)
+        sgd_args_for_other_parameters.setdefault("dampening", dampening)
+        sgd_args_for_other_parameters.setdefault("weight_decay", 0.0)
+        self.sgd_args_for_other_parameters = sgd_args_for_other_parameters
 
     def _init_buffers(self, weight_in, weight_out):
         return
@@ -494,7 +504,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
 
         # SGD + momentum step for other parameters
         for name, param in self.other_parameters.items():
-            self.sgd_step_(param, lr, momentum=momentum, dampening=dampening)
+            self.sgd_step_(param, **self.sgd_args_for_other_parameters)
 
         return loss
 
@@ -552,11 +562,13 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         betas: float = (0.9, 0.999),
         damping: float = 0.1,
         metric_type: str = "lowrank",
+        init_metric_scale: float = 1.0,
         kfac_metric: bool = True,
         sqrt_metric: bool = False,
         loss_reduction: str = "mean",
         rank_multiplier: float = RANK_MULTIPLIER,
         start_precondition_step: int = 0,
+        adam_args_for_other_parameters: dict = {},
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -569,14 +581,21 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             lmbd=lmbd,
             betas=betas,
             damping=damping,
+            metric_type=metric_type,
+            init_metric_scale=init_metric_scale,
             kfac_metric=kfac_metric,
             sqrt_metric=sqrt_metric,
-            metric_type=metric_type,
             loss_reduction=loss_reduction,
             rank_multiplier=rank_multiplier,
             start_precondition_step=start_precondition_step,
         )
         super().__init__(model, defaults)
+        # adam's scale is different, don't rely on the same lr for kfac scale
+        adam_args_for_other_parameters.setdefault("lr", 1e-3)
+        adam_args_for_other_parameters.setdefault("betas", (0.9, 0.999))
+        adam_args_for_other_parameters.setdefault("eps", 1e-8)
+        adam_args_for_other_parameters.setdefault("weight_decay", 0.0)
+        self.adam_args_for_other_parameters = adam_args_for_other_parameters
 
     def _init_buffers(self, weight_in, weight_out):
         pstate_in = self.state[weight_in]
@@ -586,18 +605,19 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         if "metric" in pstate_in and "metric" in pstate_out:
             return
 
+        init_scale = group["init_metric_scale"]
         if group["metric_type"] == "dense":
-            pstate_in["metric"] = torch.eye(weight_in.shape[1]).to(weight_in)
-            pstate_out["metric"] = torch.eye(weight_out.shape[0]).to(weight_out)
+            pstate_in["metric"] = torch.eye(weight_in.shape[1]).to(weight_in).mul(init_scale)
+            pstate_out["metric"] = torch.eye(weight_out.shape[0]).to(weight_out).mul(init_scale)
         elif group["metric_type"] == "diagonal":
-            pstate_in["metric"] = torch.ones(weight_in.shape[1]).to(weight_in)
-            pstate_out["metric"] = torch.ones(weight_out.shape[0]).to(weight_out)
+            pstate_in["metric"] = torch.ones(weight_in.shape[1]).to(weight_in).mul(init_scale)
+            pstate_out["metric"] = torch.ones(weight_out.shape[0]).to(weight_out).mul(init_scale)
         elif group["metric_type"] == "lowrank":
             metric_rank = round(weight_in.shape[0] * self.defaults["rank_multiplier"])
             pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
-            pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().div(metric_rank)
+            pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
             pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
-            pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().div(metric_rank)
+            pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
 
@@ -675,9 +695,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 print(name, torch.trace(metric_in).item(), torch.trace(metric_out).item())
 
         for name, param in self.other_parameters.items():
-            # TODO: make other parameters' optimizer step configurable
-            self.adam_step_(param, 1e-3, betas=(0.9, 0.999))
-            # self.sgd_step_(param, lr, momentum=beta1)
+            self.adam_step_(param, **self.adam_args_for_other_parameters)
 
         return loss
 

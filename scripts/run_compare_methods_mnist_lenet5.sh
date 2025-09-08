@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Train on mnist dataset with LeNet5
+# Train on MNIST dataset with LeNet-5
 
 set -euo pipefail
 
@@ -7,11 +7,9 @@ set -euo pipefail
 TASK=mnist_lenet5
 EXPERIMENT="compare_methods_mnist_lenet5"
 RUN_CMD="python -m src.run"
-# RUN_CMD="python -m src.run experiment=${EXPERIMENT} task=${TASK} continue_training=true"
 EXTRA_ARGS="$*"
 
 # Baseline method arguments
-# TODO(zelig): tune lr
 SVDLORA_ARGS="method=svdlora optimizer=sgd lr=0.01"
 FULL_SGD_ARGS="method=full optimizer=sgd lr=0.05"
 FULL_ADAM_ARGS="method=full optimizer=adamw lr=0.001"
@@ -22,6 +20,9 @@ PRECOND_LORA_ADAM_ARGS="method=lora optimizer=adamw_precond_lora lr=0.02"
 OPLORA_1_ARGS="method=lora optimizer=oplora oplora_iters=1 lr=0.02"
 OPLORA_2_ARGS="method=lora optimizer=oplora oplora_iters=2 lr=0.02"
 OPLORA_8_ARGS="method=lora optimizer=oplora oplora_iters=8 lr=0.02"
+OPLORA_PROJ_1_ARGS="method=lora optimizer=oplora_proj oplora_iters=1 lr=0.02"
+OPLORA_PROJ_2_ARGS="method=lora optimizer=oplora_proj oplora_iters=2 lr=0.02"
+OPLORA_PROJ_8_ARGS="method=lora optimizer=oplora_proj oplora_iters=8 lr=0.02"
 
 # Loops
 SEEDS=(0 1 2)
@@ -36,6 +37,9 @@ METHODS=(
   "${OPLORA_1_ARGS}"
   "${OPLORA_2_ARGS}"
   "${OPLORA_8_ARGS}"
+  "${OPLORA_PROJ_1_ARGS}"
+  "${OPLORA_PROJ_2_ARGS}"
+  "${OPLORA_PROJ_8_ARGS}"
 )
 
 # Run experiments

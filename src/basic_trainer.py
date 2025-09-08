@@ -143,7 +143,8 @@ class BasicTrainer:
                 self.model.load_state_dict(torch.load(model_path, weights_only=True))
                 logger.info(f"Continue training from epoch {epochs_done + 1}")
             else:
-                logger.info(f"Model not found. Training from scratch for {num_epochs} epochs")
+                logger.warning("continue_training was set to true but no model was found.")
+                logger.info("Training from scratch.")
                 metrics = Metrics()
                 epochs_done = 0
 
