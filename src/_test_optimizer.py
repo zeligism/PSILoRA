@@ -12,49 +12,39 @@ class SVDExtragradientSGD(torch.optim.Optimizer):
         assert closure is not None, "Closure must be provided for this optimizer."
         closure = torch.enable_grad()(closure)
 
+        # Save last iterate after projection, run heavy-ball momentum (a la FISTA)
+        for group in self.param_groups:
+            t_k = group.get("t_k", 1.0)
+            group["t_k"] = (1 + (1 + 4 * t_k * t_k) ** 0.5) / 2
+            alpha = (t_k - 1) / group["t_k"]
+            alpha = 0.0  # XXX
+            for p in group['params']:
+                if "prev" not in self.state[p]: 
+                    self.state[p]["prev"] = p.data.clone()
+                delta = p.data - self.state[p]["prev"]  # x_{k} - x_{k-1}
+                self.state[p]["prev"] = p.data.clone()  # save x_{k}
+                p.add_(delta, alpha=alpha)  # y_{k} = x_{k} + alpha_{k-1} * (x_{k} - x_{k-1})
+
         loss, project_back = closure()
-
-        # for group in self.param_groups:
-        #     momentum = group["momentum"] if "momentum" in group else 1.0
-        #     for p in group['params']:
-        #         self.state[p]["prev"] = p.data.clone()
-        #         if p.grad is None:
-        #             continue
-                # if "momentum_buffer" not in self.state[p]:
-                #     self.state[p]["momentum_buffer"] = p.grad.clone().detach()
-                # buf = self.state[p]["momentum_buffer"]
-                # buf.mul_(momentum).add_(p.grad, alpha=momentum)
-        #         p.sub_(buf, alpha=group['lr'])
-
-        # project_back()
 
         # Solve SVDLoRA subproblem: x_k = P(y_k)
         for group in self.param_groups:
             momentum = group.get("momentum", 0.0)
+            group["step"] = group.get("step", 0) + 1
+            momentum = 0.75
             for p in group['params']:
                 if p.grad is None:
                     continue
-                if "momentum_buffer" not in self.state[p]:
-                    self.state[p]["momentum_buffer"] = p.grad.clone().detach()
-                buf = self.state[p]["momentum_buffer"]
-                buf.mul_(momentum).add_(p.grad, alpha=momentum)
-                # buf = p.grad
-                p.sub_(buf, alpha=group['lr'])
-        project_back()
+                if momentum != 0.0:
+                    if "momentum_buffer" not in self.state[p]:
+                        buf = self.state[p]["momentum_buffer"] = torch.clone(p.grad).detach()
+                    else:
+                        buf = self.state[p]["momentum_buffer"]
+                        buf.mul_(momentum).add_(p.grad.mul(1 - momentum))
+                    p.sub_(buf, alpha=group['lr'] / (1 - momentum ** group["step"]))
+                else:
+                    p.sub_(p.grad, alpha=group['lr'])
 
-        # Save last iterate after projection, run heavy-ball momentum (a la FISTA)
-        for group in self.param_groups:
-            t_k = group.get("t_k", 1.0)
-            group["t_k"] = (1 + (1 + 4 * t_k ** 2) ** 0.5) / 2
-            alpha = (t_k - 1) / group["t_k"]
-            alpha = 0.0  # XXX
-            for p in group['params']:
-                if p.grad is None:
-                    continue
-                if "prev" not in self.state[p]:
-                    self.state[p]["prev"] = p.data.clone()
-                delta = p.data - self.state[p]["prev"]  # x_{k+1} - x_k
-                self.state[p]["prev"] = p.data.clone()  # save x_{k+1}
-                p.add_(delta, alpha=alpha)  # y_{k+1} = x_{k+1} + alpha_k * (x_{k+1} - x_k)
+        project_back()
 
         return loss

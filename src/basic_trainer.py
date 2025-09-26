@@ -166,3 +166,37 @@ class BasicTrainer:
             return metrics.get(-1, target_metric)
         except:
             return float('nan')
+
+
+class TrainerWithClosure(BasicTrainer):
+    def train(self) -> dict[str, float]:
+        self.model.train()
+        avg_meters = AverageMeters()
+        for inputs, labels in tqdm(self.train_loader, desc="Training", leave=False):
+            inputs, labels = inputs.to(self.device), labels.to(self.device)
+
+            def project_back():
+                for m in self.model.modules():
+                    if hasattr(m, "project_back"):
+                        m.project_back()
+
+            def closure():
+                self.optimizer.zero_grad()
+                outputs = self.model(inputs)
+                loss = self.train_criterion(outputs, labels)
+                loss.backward()
+                return loss, project_back
+
+            start_time = time.time()
+            loss = self.optimizer.step(closure)
+            step_time = time.time() - start_time
+
+            # Metrics
+            outputs = self.model(inputs)  # recompute outputs
+            avg_meters.update({"loss": loss.item()})
+            for metric_key, metric_fn in self.metric_fns.items():
+                metric_val = metric_fn(outputs, labels)
+                avg_meters.update({metric_key: metric_val})
+            avg_meters.update({"step_time": step_time})
+
+        return avg_meters.asdict(prefix="train/")
