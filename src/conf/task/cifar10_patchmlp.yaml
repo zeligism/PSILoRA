@@ -8,7 +8,7 @@ default_hyperparams:
   test_batch_size: 512
   num_workers: 2
   target_metric: test/accuracy
-  lora_rank: 8
+  lora_rank: 16
 
 
 dataset: &dataset

@@ -12,7 +12,7 @@ from hydra.utils import instantiate
 from src.basic_trainer import BasicTrainer
 from src.utils import init_seed
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+os.environ["CUDA_VISIBLE_DEVICES"] = "3"
 
 logger = logging.getLogger(__name__)
 
@@ -22,13 +22,11 @@ def run(cfg: DictConfig, output_dir: Path) -> float:
     # Save config
     OmegaConf.save(cfg, output_dir / "config.yaml", resolve=True)
 
-
     assert not (cfg.optimizer.name == "oplora" and cfg.method.name != "lora"), (
         "Optimizer 'oplora' requires method 'lora'."
     )
 
     # TODO: quick check if run is done for cfg.continue_training
-
     trainer: BasicTrainer = instantiate(cfg.trainer)
 
     return trainer.run(

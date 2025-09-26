@@ -20,7 +20,7 @@ def safe_inv(matrix, eps=1e-8):
     return matrix_inv
 
 
-def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool, eps: float = 1e-6) -> torch.Tensor:
+def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool = True, eps: float = 1e-6) -> torch.Tensor:
     if inv_free:
         n = A.shape[-1]
         I = torch.eye(n).to(A)
