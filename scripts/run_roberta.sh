@@ -9,12 +9,12 @@ export CUDA_VISIBLE_DEVICES=2
 # Experiment configuration
 model=roberta
 task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
-optim=adamw  # sgd or adamw
-lora=precond_lora  # lora, oplora, oplora_proj, precond_lora, svdlora, or full
+optim=sgd  # sgd or adamw
+lora=oplora_fista  # lora, oplora, oplora_proj, oplora_fista, precond_lora, svdlora, or full
 num_train_epochs=3
 
 # Optim
-lr=1e-4  # SGD (~5e-3), AdamW (~5e-5)
+lr=1e-2  # SGD (~5e-3), AdamW (~5e-5)
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.999
@@ -115,7 +115,19 @@ elif [[ $lora == "oplora_proj" ]]; then
     --oplora_lookahead_iters $oplora_iters \
     --oplora_lmbd $oplora_lmbd
   )
-  lora_id="oplora(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+  lora_id="oplora_proj(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+
+elif [[ $lora == "oplora_fista" ]]; then
+  cmd+=(
+    --use_lora \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank \
+    --use_oplora \
+    --use_oplora_fista \
+    --oplora_lookahead_iters $oplora_iters \
+    --oplora_lmbd $oplora_lmbd
+  )
+  lora_id="oplora_fista(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(

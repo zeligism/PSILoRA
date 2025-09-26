@@ -929,3 +929,127 @@ class AdamWWithPreconditionedLora(OPLoraOptimizerBase):
             self.adam_step_(param, lr, betas=betas, weight_decay=weight_decay)
 
         return loss
+
+
+# ================================================================
+# ====================== OPLoRA Optimizers ======================
+# ================================================================
+
+class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lr: float = 0.001,
+        lookahead_iters: int = 1,
+        lmbd: float = 1e-2,
+        lmbd_momentum: float | None = None,  # XXX: remove this?
+        momentum: float = 0.0,
+        dampening: float = 0.0,  # XXX: might not be necessary
+        use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
+        rank_multiplier: float = RANK_MULTIPLIER,
+        start_turn: str = "in",  # XXX: might not be necessary
+        max_grad_norm: float = 0.0,
+        sgd_args_for_other_parameters: dict = {},
+    ) -> None:
+        # sanity checks
+        assert lr > 0.0
+        assert lookahead_iters >= 1
+        assert lmbd >= 0.0
+
+        defaults = dict(
+            lr=lr,
+            lookahead_iters=lookahead_iters,
+            lmbd=lmbd,
+            momentum=momentum,
+            start_turn=start_turn,
+            max_grad_norm=max_grad_norm,
+        )
+        super().__init__(model, defaults)
+        sgd_args_for_other_parameters.setdefault("lr", lr)
+        sgd_args_for_other_parameters.setdefault("momentum", momentum)
+        sgd_args_for_other_parameters.setdefault("dampening", dampening)
+        sgd_args_for_other_parameters.setdefault("weight_decay", 0.0)
+        self.sgd_args_for_other_parameters = sgd_args_for_other_parameters
+
+    def _init_buffers(self, weight_in, weight_out):
+        pass
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        group = self.param_groups[0]
+        lr = group["lr"]
+        momentum = group["momentum"]
+        max_grad_norm = group["max_grad_norm"]
+
+        # Gradient clipping
+        if max_grad_norm > 0.0:
+            self.clip_grads_(max_grad_norm)
+
+        # OPLoRA + momentum step
+        for name, module in self.lora_modules.items():
+            input = self.inputs.pop(module, None)
+            grad_output = self.grad_outputs.pop(module, None)
+            self.is_stale_grad_outputs[module] = True
+
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+
+            if input is None or grad_output is None:
+                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
+                self.sgd_step_(weight_in, lr)
+                self.sgd_step_(weight_out, lr)
+                continue
+            
+            input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
+
+            # Step
+            self.subspace_iteration_step(
+                weight_in, weight_out, input, grad_output, lr, momentum=momentum,
+            )
+
+        # SGD + momentum step for other parameters
+        for name, param in self.other_parameters.items():
+            self.sgd_step_(param, **self.sgd_args_for_other_parameters)
+
+        return loss
+
+    def subspace_iteration_step(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0):
+        pstate_in = self.state[weight_in]
+        pstate_out = self.state[weight_out]
+
+        lorsum_args = {
+            "num_iters": self.defaults["lookahead_iters"],
+            "lmbd": lr * self.defaults["lmbd"],
+            "inv_free": INV_FREE,
+        }
+
+        if "prev" not in pstate_in and "prev" not in pstate_out:
+            pstate_in["prev"] = weight_in.clone().detach()
+            pstate_out["prev"] = weight_out.clone().detach()
+
+        weight_in_proj, weight_out_proj = low_rank_sum(
+            factors=(
+                (weight_in, weight_out),  # weight = weight_out @ weight_in
+                (input, grad_output.T),  # grad_weight = grad_output^T @ input
+            ),
+            coefficients=(1.0, -lr),
+            **lorsum_args
+        )
+        weight_in_heavyball, weight_out_heavyball = low_rank_sum(
+            factors=(
+                (weight_in_proj, weight_out_proj),
+                (pstate_in["prev"], pstate_out["prev"]),
+            ),
+            coefficients=(1.0 + momentum, -momentum),
+            **lorsum_args
+        )
+
+        pstate_in["prev"] = weight_in_proj.clone().detach()
+        pstate_out["prev"] = weight_out_proj.clone().detach()
+        weight_in.copy_(weight_in_heavyball)
+        weight_out.copy_(weight_out_heavyball)

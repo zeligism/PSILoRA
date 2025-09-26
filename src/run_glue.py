@@ -100,6 +100,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_oplora_proj: bool = field(
         default=False, metadata={"help": "whether to finetune using OPLoRA Proj. `use_oplora` must also be true."}
     )
+    use_oplora_fista: bool = field(
+        default=False, metadata={"help": "whether to finetune using OPLoRA FISTA. `use_oplora` must also be true."}
+    )
     oplora_lmbd: float = field(
         default=1e-2, metadata={"help": "OPLoRA's lmbd"}
     )
@@ -645,9 +648,13 @@ def main():
     if training_args.use_oplora:
         assert training_args.optim.startswith("sgd"), "OPLoRA only supports SGD optimizer for now."  # XXX
         assert training_args.weight_decay == 0.0, "OPLoRA doesn't support weight decay yet."  # XXX
-        from oplora.optimizer import OPLoraOptimizer, OPLoraOptimizerProj
+        from oplora.optimizer import OPLoraOptimizer, OPLoraOptimizerProj, OPLoraOptimizerFISTA
         optimizer_cls_and_kwargs = (
-            OPLoraOptimizerProj if training_args.use_oplora_proj else OPLoraOptimizer,
+            (
+                OPLoraOptimizerProj if training_args.use_oplora_proj
+                else OPLoraOptimizerFISTA if training_args.use_oplora_fista
+                else OPLoraOptimizer
+             ),
             {
                 "model": model,  # trick to make HF pass model instead of params
                 "lr": training_args.learning_rate,
