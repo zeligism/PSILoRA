@@ -30,7 +30,8 @@ class BasicTrainer:
                  lr_scheduler: torch.optim.lr_scheduler.LRScheduler = None,
                  device: torch.device = torch.device("cpu"),
                  seed: int = 0,
-                 metric_fns: dict[str, MetricFn] = {}
+                 metric_fns: dict[str, MetricFn] = {},
+                 grad_accumulation_steps: int = 2
                  ) -> None:
         
         self.model = model.to(device)
@@ -42,13 +43,17 @@ class BasicTrainer:
         self.device = device
         self.seed = seed
         self.metric_fns = metric_fns
+        self.grad_accumulation_steps = grad_accumulation_steps
 
         logger.info(f"Using device: {device}")
 
-        # XXX: hacky way to support lora optimizers
         if callable(optimizer):
-            params = self.model if "Lora" in optimizer.func.__name__ else self.model.parameters()
-            optimizer = optimizer(params)
+            # HACK: temp check, need to come up with a better check.
+            if "Lora" in optimizer.func.__name__:
+                optimizer = optimizer(self.model)
+                logger.info(f"Using LoRA optimizer: {optimizer.__class__.__name__}")
+            else:
+                optimizer = optimizer(self.model.parameters())
         self.optimizer = optimizer
 
         if lr_scheduler is not None:
@@ -66,15 +71,34 @@ class BasicTrainer:
     def train(self) -> dict[str, float]:
         self.model.train()
         avg_meters = AverageMeters()
-        for inputs, labels in tqdm(self.train_loader, desc="Training", leave=False):
+        should_zero_grad = True
+        batch_size = self.train_loader.batch_size or 1
+        effective_batch_size = 0
+        for i, (inputs, labels) in enumerate(tqdm(self.train_loader, desc="Training", leave=False)):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
 
             start_time = time.time()
-            self.optimizer.zero_grad()
+            is_last_batch = i == len(self.train_loader) - 1
+            is_accumulation_step = (i + 1) % self.grad_accumulation_steps != 0
+            is_optimizer_step = not is_accumulation_step or is_last_batch
+            if should_zero_grad:
+                self.optimizer.zero_grad()
+                should_zero_grad = False
             outputs = self.model(inputs)
             loss = self.train_criterion(outputs, labels)
             loss.backward()
-            self.optimizer.step()
+            effective_batch_size += inputs.size(0)
+            if is_optimizer_step:
+                if self.grad_accumulation_steps > 1:
+                    # Scale gradients appropriately when doing gradient accumulation
+                    for param in self.model.parameters():
+                        if param.grad is not None:
+                            # TODO: what's wrong with 3
+                            param.grad /= self.grad_accumulation_steps
+                            # param.grad /= effective_batch_size / batch_size
+                self.optimizer.step()
+                should_zero_grad = True
+                effective_batch_size = 0
             step_time = time.time() - start_time
 
             # XXX: hacky way to support SVDLoRA
@@ -175,10 +199,10 @@ class TrainerWithClosure(BasicTrainer):
         for inputs, labels in tqdm(self.train_loader, desc="Training", leave=False):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
 
-            def project_back():
+            def project_back(*args, **kwargs):
                 for m in self.model.modules():
                     if hasattr(m, "project_back"):
-                        m.project_back()
+                        m.project_back(*args, **kwargs)
 
             def closure():
                 self.optimizer.zero_grad()

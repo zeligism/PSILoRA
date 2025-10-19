@@ -27,6 +27,9 @@ class OPLoraOptimizerBase(optim.Optimizer):
         self.inputs: dict[nn.Module, torch.Tensor] = {}
         self.grad_outputs: dict[nn.Module, torch.Tensor] = {}
         self.is_stale_grad_outputs: defaultdict[nn.Module, bool] = defaultdict(lambda: True)
+        # Handle gradient accumulation internally
+        self.num_grad_accumulated = 0
+        self.accumulated_vectors_limit = 2048  # to limit memory usage
 
         # Initialize the model and its parameters
         other_parameters_set = set(self.model.parameters())
@@ -77,8 +80,13 @@ class OPLoraOptimizerBase(optim.Optimizer):
             if len(input) > 1:
                 logger.warning(f"Module {module} received multiple inputs, using the first one.")
             input = input[0]
-            self.inputs[module] = input.contiguous().view(-1, input.shape[-1]).clone().detach()
-            self.is_stale_grad_outputs[module] = True
+            input = input.contiguous().view(-1, input.shape[-1]).clone().detach()
+            if module in self.inputs:
+                # Accumulate inputs if multiple forward passes occur before stepping
+                prev_input = self.inputs[module]
+                input = self._accumulate_vectors(prev_input, input)
+            self.inputs[module] = input
+            self.is_stale_grad_outputs[module] = True  # should save grad_output
 
     def _save_grad_output(self, module, grad_input, grad_output):
         """
@@ -89,8 +97,26 @@ class OPLoraOptimizerBase(optim.Optimizer):
             if len(grad_output) > 1:
                 logger.warning(f"Module {module} received multiple grad outputs, using the first one.")
             grad_output = grad_output[0]
-            self.grad_outputs[module] = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
-            self.is_stale_grad_outputs[module] = False
+            grad_output = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
+            if module in self.grad_outputs:
+                # Accumulate grad outputs if multiple backward passes occur before stepping
+                prev_grad_output = self.grad_outputs[module]
+                grad_output = self._accumulate_vectors(prev_grad_output, grad_output)
+                # Adjust grad_output to account for accumulation
+                self.num_grad_accumulated += 1
+                # grad_output *= prev_grad_output.shape[0] / grad_output.shape[0]
+                grad_output *= (self.num_grad_accumulated - 1) / self.num_grad_accumulated
+            else:
+                self.num_grad_accumulated = 1
+            self.grad_outputs[module] = grad_output
+            self.is_stale_grad_outputs[module] = False  # saved grad_output
+
+    def _accumulate_vectors(self, prev_vectors, new_vectors):
+        vector = torch.cat([prev_vectors, new_vectors], dim=0)
+        if vector.shape[0] > self.accumulated_vectors_limit:
+            logger.warning("Accumulated vectors exceeded max limit, truncating oldest samples.")
+            vector = vector[-self.accumulated_vectors_limit:, :]
+        return vector
 
     @torch.no_grad()
     def clip_grads_(self, max_grad_norm):
@@ -246,6 +272,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
+            # Get (and clear out) input and grad_output
             input = self.inputs.pop(module, None)
             grad_output = self.grad_outputs.pop(module, None)
             self.is_stale_grad_outputs[module] = True
