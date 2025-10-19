@@ -1,9 +1,8 @@
 name: svdlora_new
 
 optimizer:
-  _target_: src._test_optimizer.SVDExtragradientSGD
+  _target_: src._test_optimizer.SVDLoraNewOptimizer
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}
-  lmbd: ${oplora_lmbd}
-  lookahead_iters: ${oplora_iters}
+  rank: ${lora_rank}
