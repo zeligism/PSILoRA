@@ -262,9 +262,11 @@ class SVDLoraNewOptimizer(OPLoraOptimizerBase):
         # Init
         for group in self.param_groups:
             r = group["rank"]
+            group["step"] = group.get("step", 0) + 1
+            group["momentum"] = 0.0  # XXX
             # TODO: WHY DOES THIS CONVERGE???
             GOLD = True
-            group.setdefault("freq", 4.0)
+            group.setdefault("freq", 1.0)
             # python -m src.run batch_size=64 momentum=0.75 method=full optimizer=svdlora_new lr=0.04 seed=2 experiment=test_linear_accel task=linear identifier=svdlora_new trainer._target_=src.basic_trainer.TrainerWithClosure num_epochs=200
             for p in group['params']:
                 pstate = self.state[p]
@@ -277,7 +279,8 @@ class SVDLoraNewOptimizer(OPLoraOptimizerBase):
 
         # Save last iterate after projection, run heavy-ball momentum (a la FISTA)
         for group in self.param_groups:
-            if not group.get("fista_acceleration", False):
+            is_accum = group["step"] % group["freq"] != 0
+            if not group.get("fista_acceleration", False) or is_accum:
                 continue
             t_k = group.get("t_k", 1.0)
             group["t_k"] = (1 + (1 + 4 * t_k * t_k) ** 0.5) / 2
@@ -294,10 +297,8 @@ class SVDLoraNewOptimizer(OPLoraOptimizerBase):
 
         for group in self.param_groups:
             lr = group['lr']
-            group["momentum"] = 0.0  # XXX
             momentum = group["momentum"]
             r = group["rank"]
-            group["step"] = group.get("step", 0) + 1
             for p in group['params']:
                 pstate = self.state[p]
                 if p.grad is None:
@@ -305,18 +306,32 @@ class SVDLoraNewOptimizer(OPLoraOptimizerBase):
 
                 M = pstate['M']
 
-                GOLD = False
+                GOLD = True
 
+                # if GOLD:
+                #     # This works
+                #     if momentum > 0:
+                #         M.mul_(momentum).add_(p.grad)
+                #         p_next = p.sub(M, alpha=lr)
+                #     else:
+                #         p_next = p.sub(p.grad, alpha=lr)
+                #     U, S, Vt = torch.linalg.svd(p_next, full_matrices=False)
+                #     if group["step"] % group["freq"] == 0:
+                #         U, S, Vt = U[:, :r], S[:r], Vt[:r, :]
                 if GOLD:
-                    # This works
-                    if momentum > 0:
-                        M.mul_(momentum).add_(p.grad)
-                        p_next = p.sub(M, alpha=lr)
-                    else:
-                        p_next = p.sub(p.grad, alpha=lr)
-                    U, S, Vt = torch.linalg.svd(p_next, full_matrices=False)
+                    self.state[p]["accumG"] = self.state[p].get("accumG", torch.zeros_like(p.grad)).add(p.grad)
                     if group["step"] % group["freq"] == 0:
+                        avgG = self.state[p]["accumG"] / group["freq"]
+                        if momentum > 0:
+                            M.mul_(momentum).add_(avgG)
+                            p_next = p.sub(M, alpha=lr)
+                        else:
+                            p_next = p.sub(avgG, alpha=lr)
+                        U, S, Vt = torch.linalg.svd(p_next, full_matrices=False)
                         U, S, Vt = U[:, :r], S[:r], Vt[:r, :]
+                        self.state[p]["accumG"].zero_()
+                    else:
+                        U, S, Vt = torch.linalg.svd(p, full_matrices=False)
                 else:
                     U, S, Vt = torch.linalg.svd(p, full_matrices=False)
                     if momentum > 0:
