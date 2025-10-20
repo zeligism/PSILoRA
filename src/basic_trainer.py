@@ -31,9 +31,9 @@ class BasicTrainer:
                  device: torch.device = torch.device("cpu"),
                  seed: int = 0,
                  metric_fns: dict[str, MetricFn] = {},
-                 grad_accumulation_steps: int = 2
+                 grad_accumulation_steps: int = 1
                  ) -> None:
-        
+
         self.model = model.to(device)
         self.train_loader = train_loader
         self.train_criterion = train_criterion.to(device)
@@ -60,7 +60,7 @@ class BasicTrainer:
             lr_scheduler = lr_scheduler(self.optimizer)
         self.lr_scheduler = lr_scheduler
 
-        # XXX
+        # HACK: for linear synthetic dataset
         if isinstance(self.train_loader.dataset, LinearSyntheticDataset):
             min_loss = self.train_loader.dataset.fopt
             logger.info(f"Using min_loss = {min_loss} from linear dataset")
@@ -68,43 +68,54 @@ class BasicTrainer:
             self.train_criterion = loss_fn
             self.test_criterion = loss_fn
 
+        self.loss_reduction = "mean"
+        if hasattr(self.train_criterion, "reduction"):
+            self.loss_reduction = self.train_criterion.reduction
+        # HACK: for OPLoRA optimizer
+        if hasattr(self.optimizer, "loss_reduction"):
+            self.optimizer.loss_reduction = self.train_criterion.reduction
+
     def train(self) -> dict[str, float]:
         self.model.train()
         avg_meters = AverageMeters()
         should_zero_grad = True
-        batch_size = self.train_loader.batch_size or 1
-        effective_batch_size = 0
-        for i, (inputs, labels) in enumerate(tqdm(self.train_loader, desc="Training", leave=False)):
+        accum_batch_size = 0
+        train_iterator = tqdm(self.train_loader, desc="Training", leave=False)
+
+        for i, (inputs, labels) in enumerate(train_iterator):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
 
             start_time = time.time()
-            is_last_batch = i == len(self.train_loader) - 1
-            is_accumulation_step = (i + 1) % self.grad_accumulation_steps != 0
-            is_optimizer_step = not is_accumulation_step or is_last_batch
+            is_last_batch = (i + 1) == len(self.train_loader)
+            should_accumulate = (i + 1) % self.grad_accumulation_steps != 0
+            should_step = not should_accumulate or is_last_batch
+            should_rescale_grad = self.loss_reduction == "mean" and self.grad_accumulation_steps > 1
+
             if should_zero_grad:
                 self.optimizer.zero_grad()
                 should_zero_grad = False
             outputs = self.model(inputs)
             loss = self.train_criterion(outputs, labels)
+            if should_rescale_grad:
+                loss = loss * inputs.size(0)  # scale up to sum for grad accumulation
             loss.backward()
-            effective_batch_size += inputs.size(0)
-            if is_optimizer_step:
-                if self.grad_accumulation_steps > 1:
-                    # Scale gradients appropriately when doing gradient accumulation
+            accum_batch_size += inputs.size(0)
+
+            if should_step:
+                if should_rescale_grad:
                     for param in self.model.parameters():
                         if param.grad is not None:
-                            # TODO: what's wrong with 3
-                            param.grad /= self.grad_accumulation_steps
-                            # param.grad /= effective_batch_size / batch_size
+                            param.grad /= accum_batch_size
                 self.optimizer.step()
                 should_zero_grad = True
-                effective_batch_size = 0
-            step_time = time.time() - start_time
+                accum_batch_size = 0
 
-            # XXX: hacky way to support SVDLoRA
-            for m in self.model.modules():
-                if hasattr(m, "project_back"):
-                    m.project_back()
+                # HACK: hacky way to support SVDLoRA
+                for m in self.model.modules():
+                    if hasattr(m, "project_back"):
+                        m.project_back()
+
+            step_time = time.time() - start_time
 
             # Metrics
             avg_meters.update({"loss": loss.item()})

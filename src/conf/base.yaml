@@ -63,3 +63,4 @@ trainer:
   optimizer: ${optimizer.optimizer}
   device: ${device}
   metric_fns: ${task.metric_fns}
+  grad_accumulation_steps: 1

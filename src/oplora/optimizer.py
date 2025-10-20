@@ -29,7 +29,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
         self.is_stale_grad_outputs: defaultdict[nn.Module, bool] = defaultdict(lambda: True)
         # Handle gradient accumulation internally
         self.num_grad_accumulated = 0
-        self.accumulated_vectors_limit = 2048  # to limit memory usage
+        self.accumulated_vectors_limit = 2 ** 14  # to limit memory usage
+        self.loss_reduction = "mean"
 
         # Initialize the model and its parameters
         other_parameters_set = set(self.model.parameters())
@@ -104,8 +105,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 grad_output = self._accumulate_vectors(prev_grad_output, grad_output)
                 # Adjust grad_output to account for accumulation
                 self.num_grad_accumulated += 1
-                # grad_output *= prev_grad_output.shape[0] / grad_output.shape[0]
-                grad_output *= (self.num_grad_accumulated - 1) / self.num_grad_accumulated
+                if self.loss_reduction == "mean":
+                    grad_output *= prev_grad_output.shape[0] / grad_output.shape[0]
             else:
                 self.num_grad_accumulated = 1
             self.grad_outputs[module] = grad_output
@@ -288,7 +289,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
 
             # Step
-            if COMBINED_SUBSPACE_ITERATION and momentum > 0.0:
+            if COMBINED_SUBSPACE_ITERATION:
                 self.subspace_iteration_step_combined(
                     weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening
                 )
