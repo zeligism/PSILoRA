@@ -288,6 +288,22 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
 
+            # XXX
+            CONSOLIDATE_GRADS = False
+            if CONSOLIDATE_GRADS:
+                r = 64
+                input, grad_output_T = low_rank_sum(
+                    factors=(
+                        (input[:r, :], grad_output[:r, :].T),  # <-- consolidate to r samples
+                        (input[r:, :], grad_output[r:, :].T),
+                    ),
+                    coefficients=(1.0, 1.0),
+                    num_iters=self.defaults["lookahead_iters"] * 1,
+                    lmbd=1e-6,
+                    inv_free=INV_FREE,
+                )
+                grad_output = grad_output_T.T
+
             # Step
             if COMBINED_SUBSPACE_ITERATION:
                 self.subspace_iteration_step_combined(
