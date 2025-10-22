@@ -32,6 +32,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
         self.accumulated_vectors_limit = 2 ** 14  # to limit memory usage
         self.loss_reduction = "mean"
         self.grad_compression_ratio = 0.5
+        self.grad_compression_method = "lorsum"  # "none", "lorsum", "sample_idx", "sketch", "sketch_centered"
+        self._cached_batch_size = None
 
         # Initialize the model and its parameters
         other_parameters_set = set(self.model.parameters())
@@ -100,31 +102,45 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 logger.warning(f"Module {module} received multiple grad outputs, using the first one.")
             grad_output = grad_output[0]
             grad_output = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
-            batch_size = grad_output.shape[0]
+
+            # Cache batch size once
+            if self._cached_batch_size is None:
+                self._cached_batch_size = grad_output.shape[0]
+
             if module in self.grad_outputs:
                 # Accumulate grad outputs if multiple backward passes occur before stepping
                 prev_grad_output = self.grad_outputs[module]
+                if self.loss_reduction == "mean":
+                    prev_grad_output *= prev_grad_output.shape[0]  # rescale to sum
                 grad_output = self._accumulate_vectors(prev_grad_output, grad_output, self.accumulated_vectors_limit)
+                if self.loss_reduction == "mean":
+                    grad_output *= 1.0 / grad_output.shape[0]
                 # Adjust grad_output to account for accumulation
                 self.num_grad_accumulated += 1
-                if self.loss_reduction == "mean":
-                    grad_output *= prev_grad_output.shape[0] / grad_output.shape[0]
             else:
                 self.num_grad_accumulated = 1
+                if self.loss_reduction == "mean":
+                    grad_output *= 1.0 / grad_output.shape[0]
             self.grad_outputs[module] = grad_output
             self.is_stale_grad_outputs[module] = False  # saved grad_output
 
-            # Compress grad factors after accumulation
-            if self.num_grad_accumulated > 1 and self.grad_compression_ratio is not None:
+            # Compress vectors after accumulation
+            if self.num_grad_accumulated > 1:
                 self.inputs[module], self.grad_outputs[module] = (
                     self._compress_grad_factors(
                         self.inputs[module],
                         self.grad_outputs[module],
-                        ratio=batch_size + 4,
-                        # ratio=0.5,
-                        iters=self.defaults["lookahead_iters"],
+                        # Assuming a budget of batch_size TODO: What should we use here?
+                        ratio=self._cached_batch_size,
+                        # ratio=self.grad_compression_ratio,
+                        lorsum_args={
+                            "num_iters": self.defaults["lookahead_iters"],
+                            "lmbd": self.defaults["lr"] * self.defaults["lmbd"],
+                        },
+                        method=self.grad_compression_method,
                     )
                 )
+
 
     @staticmethod
     def _accumulate_vectors(prev_vectors, new_vectors, limit=10**10):
@@ -135,7 +151,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         return vector
 
     @staticmethod
-    def _compress_grad_factors(input, grad_output, ratio=0.5, iters=1, method="none"):
+    def _compress_grad_factors(input, grad_output, ratio=0.5, lorsum_args={}, method="none"):
         assert method in [
             "lorsum", "sample_idx", "sketch", "sketch_centered", "none"
         ], f"Unknown compression method: {method}"
@@ -147,10 +163,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
                     (input[compressed_len:, :], grad_output[compressed_len:, :].T),
                 ),
                 coefficients=(1.0, 1.0),
-                num_iters=iters,
-                lmbd=1e-6,
                 inv_free=INV_FREE,
-                is_prox=False,
+                **lorsum_args
             )
             return input, grad_output_T.T
 
