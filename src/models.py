@@ -193,14 +193,19 @@ class SVDLoRALinear(nn.Linear):
         return result
 
     @torch.no_grad()
-    def project(self, W):
+    def project(self, W, threshold=None):
         r = self.rank
         U, S, Vt = torch.linalg.svd(W)
+        if threshold is not None:
+            S.sub_(threshold).clamp_(min=0.0)
+            nonzero = (S > 0).sum().item()
+            # print(f"  - Projecting to rank {nonzero}/{len(S)} (threshold={threshold:.4f})")
+            r = max(nonzero, 1)
         self.lora_W.copy_(U[:, :r] @ torch.diag(S[:r]) @ Vt[:r, :])
 
     @torch.no_grad()
-    def project_back(self):
-        self.project(self.lora_W)
+    def project_back(self, threshold=None):
+        self.project(self.lora_W, threshold=threshold)
 
     @property
     def merged_weight(self):
