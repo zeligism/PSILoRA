@@ -73,7 +73,7 @@ class BasicTrainer:
             self.loss_reduction = self.train_criterion.reduction
         # HACK: for OPLoRA optimizer
         if hasattr(self.optimizer, "loss_reduction"):
-            self.optimizer.loss_reduction = self.train_criterion.reduction
+            self.optimizer.loss_reduction = self.loss_reduction
 
     def train(self) -> dict[str, float]:
         self.model.train()
