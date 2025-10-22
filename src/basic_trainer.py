@@ -89,7 +89,7 @@ class BasicTrainer:
             is_last_batch = (i + 1) == len(self.train_loader)
             should_accumulate = (i + 1) % self.grad_accumulation_steps != 0
             should_step = not should_accumulate or is_last_batch
-            should_rescale_grad = self.loss_reduction == "mean" and self.grad_accumulation_steps > 1
+            should_rescale_grad = self.loss_reduction == "mean"
 
             if should_zero_grad:
                 self.optimizer.zero_grad()
@@ -205,6 +205,7 @@ class BasicTrainer:
 
 class TrainerWithClosure(BasicTrainer):
     def train(self) -> dict[str, float]:
+        raise DeprecationWarning("TrainerWithClosure is deprecated. Use BasicTrainer instead.")
         self.model.train()
         avg_meters = AverageMeters()
         for inputs, labels in tqdm(self.train_loader, desc="Training", leave=False):
