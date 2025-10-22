@@ -31,6 +31,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         self.num_grad_accumulated = 0
         self.accumulated_vectors_limit = 2 ** 14  # to limit memory usage
         self.loss_reduction = "mean"
+        self.grad_compression_ratio = 0.5
 
         # Initialize the model and its parameters
         other_parameters_set = set(self.model.parameters())
@@ -85,7 +86,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
             if module in self.inputs:
                 # Accumulate inputs if multiple forward passes occur before stepping
                 prev_input = self.inputs[module]
-                input = self._accumulate_vectors(prev_input, input)
+                input = self._accumulate_vectors(prev_input, input, self.accumulated_vectors_limit)
             self.inputs[module] = input
             self.is_stale_grad_outputs[module] = True  # should save grad_output
 
@@ -99,10 +100,11 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 logger.warning(f"Module {module} received multiple grad outputs, using the first one.")
             grad_output = grad_output[0]
             grad_output = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
+            batch_size = grad_output.shape[0]
             if module in self.grad_outputs:
                 # Accumulate grad outputs if multiple backward passes occur before stepping
                 prev_grad_output = self.grad_outputs[module]
-                grad_output = self._accumulate_vectors(prev_grad_output, grad_output)
+                grad_output = self._accumulate_vectors(prev_grad_output, grad_output, self.accumulated_vectors_limit)
                 # Adjust grad_output to account for accumulation
                 self.num_grad_accumulated += 1
                 if self.loss_reduction == "mean":
@@ -112,12 +114,88 @@ class OPLoraOptimizerBase(optim.Optimizer):
             self.grad_outputs[module] = grad_output
             self.is_stale_grad_outputs[module] = False  # saved grad_output
 
-    def _accumulate_vectors(self, prev_vectors, new_vectors):
+            # Compress grad factors after accumulation
+            if self.num_grad_accumulated > 1 and self.grad_compression_ratio is not None:
+                self.inputs[module], self.grad_outputs[module] = (
+                    self._compress_grad_factors(
+                        self.inputs[module],
+                        self.grad_outputs[module],
+                        ratio=batch_size + 4,
+                        # ratio=0.5,
+                        iters=self.defaults["lookahead_iters"],
+                    )
+                )
+
+    @staticmethod
+    def _accumulate_vectors(prev_vectors, new_vectors, limit=10**10):
         vector = torch.cat([prev_vectors, new_vectors], dim=0)
-        if vector.shape[0] > self.accumulated_vectors_limit:
+        if vector.shape[0] > limit:
             logger.warning("Accumulated vectors exceeded max limit, truncating oldest samples.")
-            vector = vector[-self.accumulated_vectors_limit:, :]
+            vector = vector[-limit:, :]
         return vector
+
+    @staticmethod
+    def _compress_grad_factors(input, grad_output, ratio=0.5, iters=1, method="none"):
+        assert method in [
+            "lorsum", "sample_idx", "sketch", "sketch_centered", "none"
+        ], f"Unknown compression method: {method}"
+        compressed_len = round(ratio) if ratio > 1.0 else max(1, round(ratio * input.shape[0]))
+        if method == "lorsum":
+            input, grad_output_T = low_rank_sum(
+                factors=(
+                    (input[:compressed_len, :], grad_output[:compressed_len, :].T),
+                    (input[compressed_len:, :], grad_output[compressed_len:, :].T),
+                ),
+                coefficients=(1.0, 1.0),
+                num_iters=iters,
+                lmbd=1e-6,
+                inv_free=INV_FREE,
+                is_prox=False,
+            )
+            return input, grad_output_T.T
+
+        elif method == "sample_idx":
+            weights = input.square().sum(dim=1).sqrt() * grad_output.square().sum(dim=1).sqrt()
+            sampled_idx = torch.multinomial(weights, num_samples=compressed_len, replacement=False)
+            # grad_output = grad_output * (input.shape[0] / compressed_len)  # rescale
+            return input[sampled_idx, :], grad_output[sampled_idx, :]
+
+        elif method == "sketch":
+            full_len = input.shape[0]
+            rademacher = torch.randint(0, 2, (compressed_len, full_len)).to(input) * 2 - 1
+            sketch_matrix = rademacher / (compressed_len ** 0.5)  # E[R^T R] = I
+            input = sketch_matrix @ input
+            grad_output = sketch_matrix @ grad_output
+            return input, grad_output
+
+        elif method == "sketch_centered":
+            # Get batch means and centered vectors
+            full_len = input.shape[0]
+            input_mean = input.mean(dim=0, keepdim=True)
+            grad_output_mean = grad_output.mean(dim=0, keepdim=True)
+            input_centered = input - input_mean
+            grad_output_centered = grad_output - grad_output_mean
+            # Compute sketch of centered vectors (because less variance)
+            rademacher = torch.randint(0, 2, (compressed_len, full_len)).to(input) * 2 - 1
+            sketch_matrix = rademacher / (compressed_len ** 0.5)  # E[R^T R] = I
+            # Augment centered vectors with means
+            # (we can do this because: S_aug^T X_aug ≈ S_c^T X_c + B mu_s mu_x^T = S^T X)
+            input_augmented = [
+                sketch_matrix @ input_centered,
+                input_mean * (full_len ** 0.5)
+            ]
+            grad_output_augmented = [
+                sketch_matrix @ grad_output_centered,
+                grad_output_mean * (full_len ** 0.5)
+            ]
+            return torch.cat(input_augmented), torch.cat(grad_output_augmented)
+
+        elif method == "none":
+            return input, grad_output
+
+        else:
+            raise ValueError(f"Unknown compression method: {method}")
+            
 
     @torch.no_grad()
     def clip_grads_(self, max_grad_norm):
@@ -287,22 +365,6 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
                 continue
             
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
-
-            # XXX
-            CONSOLIDATE_GRADS = False
-            if CONSOLIDATE_GRADS:
-                r = 64
-                input, grad_output_T = low_rank_sum(
-                    factors=(
-                        (input[:r, :], grad_output[:r, :].T),  # <-- consolidate to r samples
-                        (input[r:, :], grad_output[r:, :].T),
-                    ),
-                    coefficients=(1.0, 1.0),
-                    num_iters=self.defaults["lookahead_iters"] * 1,
-                    lmbd=1e-6,
-                    inv_free=INV_FREE,
-                )
-                grad_output = grad_output_T.T
 
             # Step
             if COMBINED_SUBSPACE_ITERATION:
