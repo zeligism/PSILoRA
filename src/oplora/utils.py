@@ -118,6 +118,7 @@ def low_rank_sum(
     tol: float = 0.0,  # TODO: test
     mix: float = 0.0,  # TODO: remove
     inv_free: bool = True,
+    is_prox: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
     # Handle choice of weight decay param
@@ -138,7 +139,7 @@ def low_rank_sum(
 
         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
             # ---------- Weight in ---------- #
-            sum_in = weight_in.mul(lmbd_in)
+            sum_in = weight_in.mul(lmbd_in if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_in.add_((weight_out_t.T @ factor_out) @ factor_in, alpha=coeff)
             weight_in_sol = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in), sum_in, inv_free=inv_free)
@@ -146,7 +147,7 @@ def low_rank_sum(
 
         else:
             # ---------- Weight out ---------- #
-            sum_out = weight_out.mul(lmbd_out)
+            sum_out = weight_out.mul(lmbd_out if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_out.add_(factor_out @ (factor_in @ weight_in_t.T), alpha=coeff)
             weight_out_sol = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(lmbd_out), sum_out.T, inv_free=inv_free).T

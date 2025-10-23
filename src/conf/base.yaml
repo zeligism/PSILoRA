@@ -64,3 +64,9 @@ trainer:
   device: ${device}
   metric_fns: ${task.metric_fns}
   grad_accumulation_steps: 1
+  # lr_scheduler:
+  #   _partial_: true
+  #   _target_: torch.optim.lr_scheduler.LinearLR
+  #   start_factor: 1.0
+  #   end_factor: 0.1
+  #   total_iters: ${num_epochs}

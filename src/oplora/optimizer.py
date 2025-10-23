@@ -27,12 +27,17 @@ class OPLoraOptimizerBase(optim.Optimizer):
         self.inputs: dict[nn.Module, torch.Tensor] = {}
         self.grad_outputs: dict[nn.Module, torch.Tensor] = {}
         self.is_stale_grad_outputs: defaultdict[nn.Module, bool] = defaultdict(lambda: True)
+
         # Handle gradient accumulation internally
+        # NOTE: gradient accumulation and compression are experimental and have not yet
+        # shown improvements (though lorsum seems to be the least bad compression, yay).
+        # The beautiful technique "sketch_centered" is only better than "sketch", unfortunately.
+        # I'm keeping the implementation intact for the interested reader.
         self.num_grad_accumulated = 0
         self.accumulated_vectors_limit = 2 ** 14  # to limit memory usage
         self.loss_reduction = "mean"
         self.grad_compression_ratio = 0.5
-        self.grad_compression_method = "lorsum"  # "none", "lorsum", "sample_idx", "sketch", "sketch_centered"
+        self.grad_compression_method = "none"  # "none", "lorsum", "sample_idx", "sketch", "sketch_centered"
         self._cached_batch_size = None
 
         # Initialize the model and its parameters
