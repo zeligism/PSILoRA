@@ -205,7 +205,6 @@ class BasicTrainer:
 
 class TrainerWithClosure(BasicTrainer):
     def train(self) -> dict[str, float]:
-        raise DeprecationWarning("TrainerWithClosure is deprecated. Use BasicTrainer instead.")
         self.model.train()
         avg_meters = AverageMeters()
         for inputs, labels in tqdm(self.train_loader, desc="Training", leave=False):
@@ -221,14 +220,15 @@ class TrainerWithClosure(BasicTrainer):
                 outputs = self.model(inputs)
                 loss = self.train_criterion(outputs, labels)
                 loss.backward()
-                return loss, project_back
+                return loss
 
             start_time = time.time()
             loss = self.optimizer.step(closure)
             step_time = time.time() - start_time
 
             # Metrics
-            outputs = self.model(inputs)  # recompute outputs
+            with torch.no_grad():
+                outputs = self.model(inputs)  # recompute outputs
             avg_meters.update({"loss": loss.item()})
             for metric_key, metric_fn in self.metric_fns.items():
                 metric_val = metric_fn(outputs, labels)

@@ -1178,3 +1178,211 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
         pstate_out["prev"] = weight_out_proj.clone().detach()
         weight_in.copy_(weight_in_heavyball)
         weight_out.copy_(weight_out_heavyball)
+
+
+class OPLoraOptimizerVR(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lr: float = 0.001,
+        lookahead_iters: int = 1,
+        lmbd: float = 1e-2,
+        lmbd_momentum: float | None = None,  # XXX: remove this?
+        momentum: float = 0.0,
+        dampening: float = 0.0,  # XXX: might not be necessary
+        use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
+        rank_multiplier: float = RANK_MULTIPLIER,
+        start_turn: str = "in",  # XXX: might not be necessary
+        max_grad_norm: float = 0.0,
+        sgd_args_for_other_parameters: dict = {},
+        which_vr: str = "mars",  # "storm" or "mars"
+        correction_strength: float = 0.5,
+    ) -> None:
+        # sanity checks
+        assert lr > 0.0
+        assert lookahead_iters >= 1
+        assert lmbd >= 0.0
+
+        defaults = dict(
+            lr=lr,
+            lookahead_iters=lookahead_iters,
+            lmbd=lmbd,
+            momentum=momentum,
+            start_turn=start_turn,
+            max_grad_norm=max_grad_norm,
+            which_vr=which_vr,
+            correction_strength=correction_strength,
+        )
+        super().__init__(model, defaults)
+        sgd_args_for_other_parameters.setdefault("lr", lr)
+        sgd_args_for_other_parameters.setdefault("momentum", momentum)
+        sgd_args_for_other_parameters.setdefault("dampening", dampening)
+        sgd_args_for_other_parameters.setdefault("weight_decay", 0.0)
+        self.sgd_args_for_other_parameters = sgd_args_for_other_parameters
+
+    def _init_buffers(self, weight_in, weight_out):
+        pass
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        assert closure is not None, "OPLoraOptimizerVR requires a closure."
+        closure = torch.enable_grad()(closure)
+
+        group = self.param_groups[0]
+        lr = group["lr"]
+        momentum = group["momentum"]
+        corr_strength = group["correction_strength"]
+        max_grad_norm = group["max_grad_norm"]
+        lorsum_args = {
+            "num_iters": group["lookahead_iters"],
+            "lmbd": lr * group["lmbd"],
+            "inv_free": INV_FREE,
+        }
+
+        # Evaluate grad at current params
+        loss = closure()
+        if max_grad_norm > 0.0:
+            self.clip_grads_(max_grad_norm)
+
+        # Save grad and param, set to prev param
+        for name, param in self.other_parameters.items():
+            pstate = self.state[param]
+            if param.grad is None:
+                continue
+            if "prev" not in pstate:
+                pstate["prev"] = param.clone()
+                pstate["momentum_buffer"] = torch.zeros_like(param).to(param)
+            pstate["_cached_grad"] = param.grad.clone()
+            prev_param = pstate["prev"].clone()
+            pstate["prev"] = param.clone()
+            param.copy_(prev_param)
+
+        # For LoRA modules
+        for name, module in self.lora_modules.items():
+            input = self.inputs.pop(module)
+            grad_output = self.grad_outputs.pop(module)
+            self.is_stale_grad_outputs[module] = True
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+            pstate_in, pstate_out = self.state[weight_in], self.state[weight_out]
+            if input is None or grad_output is None:
+                continue
+            input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
+            if "prev" not in pstate_in:
+                pstate_in["prev"], pstate_out["prev"] = weight_in.clone(), weight_out.clone()
+                pstate_in["momentum_buffer"], pstate_out["momentum_buffer"] = (
+                    torch.zeros_like(weight_in).to(weight_in), torch.zeros_like(weight_out).to(weight_out)
+                )
+            pstate_in["_cached_grad"] = (input, grad_output)
+            prev_in, prev_out = pstate_in["prev"].clone(), pstate_out["prev"].clone()
+            pstate_in["prev"], pstate_out["prev"] = weight_in.clone(), weight_out.clone()
+            weight_in.copy_(prev_in), weight_out.copy_(prev_out)
+
+        # Evaluate grad at previous params
+        closure()
+        if max_grad_norm > 0.0:
+            self.clip_grads_(max_grad_norm)
+
+        # VR update
+        for name, param in self.other_parameters.items():
+            pstate = self.state[param]
+            prev_grad = pstate.pop("_cached_grad")
+            buf: torch.Tensor = pstate["momentum_buffer"]
+
+            if group["which_vr"] == "storm":
+                damp = 1 - momentum
+                buf.mul_(damp).add_(param.grad).sub_(prev_grad, alpha=damp)
+                param.sub_(buf, alpha=lr)
+
+            elif group["which_vr"] == "mars":
+                buf.mul_(momentum).add_(
+                    param.grad, alpha=1.0 - momentum + corr_strength * momentum
+                ).sub_(
+                    prev_grad, alpha=corr_strength * momentum
+                )
+                param.sub_(buf, alpha=lr)
+
+            else:
+                raise ValueError(f"Unknown variance reduction type: {group['which_vr']}")
+
+        for name, module in self.lora_modules.items():
+            prev_input = self.inputs.pop(module)
+            prev_grad_output = self.grad_outputs.pop(module)
+            self.is_stale_grad_outputs[module] = True
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+            pstate_in, pstate_out = self.state[weight_in], self.state[weight_out]
+            (input, grad_output) = pstate_in.pop("_cached_grad")
+            prev_input, prev_grad_output = prev_input.to(weight_in.dtype), prev_grad_output.to(weight_in.dtype)
+
+            if group["which_vr"] == "storm":
+                damp = 1 - momentum
+                weight_in_next, weight_out_next = low_rank_sum(
+                    factors=(
+                        (pstate_in["prev"], pstate_out["prev"]),
+                        (input, grad_output.T),
+                        (prev_input, prev_grad_output.T),
+                        (pstate_in["momentum_buffer"], pstate_out["momentum_buffer"]),
+                    ),
+                    coefficients=(1.0, -lr, lr * damp, -lr * damp),
+                    **lorsum_args
+                )
+                weight_in.copy_(weight_in_next)
+                weight_out.copy_(weight_out_next)
+
+                buf_in_next, buf_out_next = low_rank_sum(
+                    factors=(
+                        (pstate_in["momentum_buffer"], pstate_out["momentum_buffer"]),
+                        (input, grad_output.T),
+                        (prev_input, prev_grad_output.T),
+                    ),
+                    coefficients=(damp, 1.0, -damp),
+                    **lorsum_args
+                )
+                pstate_in["momentum_buffer"].copy_(buf_in_next)
+                pstate_out["momentum_buffer"].copy_(buf_out_next)
+
+            elif group["which_vr"] == "mars":
+                # see below for derivation
+                a = momentum
+                s = corr_strength
+                weight_in_next, weight_out_next = low_rank_sum(
+                    factors=(
+                        (pstate_in["prev"], pstate_out["prev"]),
+                        (pstate_in["momentum_buffer"], pstate_out["momentum_buffer"]),
+                        (input, grad_output.T),
+                        (prev_input, prev_grad_output.T),
+                    ),
+                    coefficients=(
+                        1.0,
+                        -lr * a,
+                        -lr * (1.0 - a + s * a),
+                        lr * s * a,
+                    ),
+                    **lorsum_args
+                )
+                weight_in.copy_(weight_in_next)
+                weight_out.copy_(weight_out_next)
+
+                # c <- g + s * a / (1 - a) * (g - g_prev)
+                # m <- a * m + (1 - a) * c
+                # m <- a * m + (1 - a + s * a) * g - s * a * g_prev
+                buf_in_next, buf_out_next = low_rank_sum(
+                    factors=(
+                        (pstate_in["momentum_buffer"], pstate_out["momentum_buffer"]),
+                        (input, grad_output.T),
+                        (prev_input, prev_grad_output.T),
+                    ),
+                    coefficients=(
+                        a,
+                        1.0 - a + s * a,
+                        -s * a
+                    ),
+                    **lorsum_args
+                )
+                pstate_in["momentum_buffer"].copy_(buf_in_next)
+                pstate_out["momentum_buffer"].copy_(buf_out_next)
+
+            else:
+                raise ValueError(f"Unknown variance reduction type: {group['which_vr']}")
+
+        return loss
