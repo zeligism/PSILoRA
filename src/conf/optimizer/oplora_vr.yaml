@@ -9,5 +9,5 @@ optimizer:
   lmbd: ${oplora_lmbd}
   lookahead_iters: ${oplora_iters}
   rank_multiplier: ${oplora_rank_mult}
-  which_vr: mars
+  which_vr: storm
   correction_strength: 0.5

@@ -89,7 +89,7 @@ class BasicTrainer:
             is_last_batch = (i + 1) == len(self.train_loader)
             should_accumulate = (i + 1) % self.grad_accumulation_steps != 0
             should_step = not should_accumulate or is_last_batch
-            should_rescale_grad = self.loss_reduction == "mean"
+            should_rescale_grad = self.loss_reduction == "mean" and self.num_grad_accumulated > 1
 
             if should_zero_grad:
                 self.optimizer.zero_grad()
@@ -97,8 +97,9 @@ class BasicTrainer:
             outputs = self.model(inputs)
             loss = self.train_criterion(outputs, labels)
             if should_rescale_grad:
-                loss = loss * inputs.size(0)  # scale up to sum for grad accumulation
-            loss.backward()
+                (loss * inputs.size(0)).backward()  # scale up to sum for grad accumulation
+            else:
+                loss.backward()
             accum_batch_size += inputs.size(0)
 
             if should_step:
@@ -223,12 +224,13 @@ class TrainerWithClosure(BasicTrainer):
                 return loss
 
             start_time = time.time()
+            # XXX: forwarding twice
+            with torch.no_grad():
+                outputs = self.model(inputs)
             loss = self.optimizer.step(closure)
             step_time = time.time() - start_time
 
             # Metrics
-            with torch.no_grad():
-                outputs = self.model(inputs)  # recompute outputs
             avg_meters.update({"loss": loss.item()})
             for metric_key, metric_fn in self.metric_fns.items():
                 metric_val = metric_fn(outputs, labels)

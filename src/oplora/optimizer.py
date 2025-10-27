@@ -14,6 +14,7 @@ COMBINED_SUBSPACE_ITERATION = True
 RANK_MULTIPLIER = 1.0
 USE_MOMENTUM_RESIDUAL = False
 INV_FREE = True
+LR_LMBD = False
 
 
 class OPLoraOptimizerBase(optim.Optimizer):
@@ -116,7 +117,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 # Accumulate grad outputs if multiple backward passes occur before stepping
                 prev_grad_output = self.grad_outputs[module]
                 if self.loss_reduction == "mean":
-                    prev_grad_output *= prev_grad_output.shape[0]  # rescale to sum
+                    prev_grad_output *= prev_grad_output.shape[0]
                 grad_output = self._accumulate_vectors(prev_grad_output, grad_output, self.accumulated_vectors_limit)
                 if self.loss_reduction == "mean":
                     grad_output *= 1.0 / grad_output.shape[0]
@@ -124,8 +125,6 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 self.num_grad_accumulated += 1
             else:
                 self.num_grad_accumulated = 1
-                if self.loss_reduction == "mean":
-                    grad_output *= 1.0 / grad_output.shape[0]
             self.grad_outputs[module] = grad_output
             self.is_stale_grad_outputs[module] = False  # saved grad_output
 
@@ -459,7 +458,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             coefficients=(1.0, -lr * (1 - dampening), -lr * momentum),
             # coefficients=(1.0, -lr),
             num_iters=self.defaults["lookahead_iters"],
-            lmbd=lr * self.defaults["lmbd"],
+            lmbd=lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
             inv_free=INV_FREE,
         )
         weight_in.copy_(weight_in_t)
@@ -617,7 +616,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
                 ),
                 coefficients=(1.0, -lr * (1 - dampening)),
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=lr * self.defaults["lmbd"],
+                lmbd=lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
                 inv_free=INV_FREE,
             )
             weight_in.copy_(weight_in_t)
@@ -638,7 +637,8 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
         pstate_out = self.state[weight_out]
 
         # Compute preconditioned gradients
-        eye = torch.eye(weight_in.shape[0]).mul(lr * self.defaults["lmbd"]).to(weight_in)
+        lmbd = lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"]
+        eye = torch.eye(weight_in.shape[0]).mul(lmbd).to(weight_in)
         precond_in = _solve(weight_out.T @ weight_out + eye, weight_out.T, inv_free=INV_FREE)
         precond_out = _solve(weight_in @ weight_in.T + eye, weight_in, inv_free=INV_FREE).T
         grad_weight_in = (precond_in @ grad_output.T) @ input
@@ -686,6 +686,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         lmbd: float = 0.01,
         betas: float = (0.9, 0.999),
         damping: float = 0.1,
+        max_grad_norm: float = 0.0,
         metric_type: str = "lowrank",
         init_metric_scale: float = 1.0,
         kfac_metric: bool = True,
@@ -706,6 +707,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             lmbd=lmbd,
             betas=betas,
             damping=damping,
+            max_grad_norm=max_grad_norm,
             metric_type=metric_type,
             init_metric_scale=init_metric_scale,
             kfac_metric=kfac_metric,
@@ -761,6 +763,11 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         lr = group["lr"]
         beta1, beta2 = group["betas"]
         group["step"] = group.get("step", 0) + 1
+        max_grad_norm = group["max_grad_norm"]
+
+        # Gradient clipping
+        if max_grad_norm > 0.0:
+            self.clip_grads_(max_grad_norm)
 
         # OPLoRA
         for name, module in self.lora_modules.items():
@@ -779,8 +786,6 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 continue
 
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
-            if (s := self.infer_clip_scale(weight_in, weight_out, input, grad_output)) is not None:
-                grad_output *= s
 
             metric_in, metric_out = self.compute_metrics_and_update(
                 weight_in, weight_out, input, grad_output
@@ -817,6 +822,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
             # XXX: DEBUG
             if group["step"] % 200 == 0:
+                print(f"[DEBUG] ScaledOPLoRA metrics for {name}:")
                 print(name, torch.trace(metric_in).item(), torch.trace(metric_out).item())
 
         for name, param in self.other_parameters.items():
@@ -1056,9 +1062,9 @@ class AdamWWithPreconditionedLora(OPLoraOptimizerBase):
         return loss
 
 
-# ================================================================
-# ====================== OPLoRA Optimizers ======================
-# ================================================================
+# ============================================================================
+# ====================== Experimental OPLoRA Optimizers ======================
+# ============================================================================
 
 class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
     def __init__(
@@ -1149,7 +1155,7 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
 
         lorsum_args = {
             "num_iters": self.defaults["lookahead_iters"],
-            "lmbd": lr * self.defaults["lmbd"],
+            "lmbd": lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
             "inv_free": INV_FREE,
         }
 
@@ -1203,6 +1209,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
         assert lr > 0.0
         assert lookahead_iters >= 1
         assert lmbd >= 0.0
+        assert rank_multiplier == 1.0, "OPLoraOptimizerVR only supports rank_multiplier=1.0 for now."
 
         defaults = dict(
             lr=lr,
@@ -1270,9 +1277,8 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
             if "prev" not in pstate_in:
                 pstate_in["prev"], pstate_out["prev"] = weight_in.clone(), weight_out.clone()
-                pstate_in["momentum_buffer"], pstate_out["momentum_buffer"] = (
-                    torch.zeros_like(weight_in).to(weight_in), torch.zeros_like(weight_out).to(weight_out)
-                )
+                pstate_in["momentum_buffer"] = torch.randn_like(weight_in)
+                pstate_out["momentum_buffer"] = torch.zeros_like(weight_out)
             pstate_in["_cached_grad"] = (input, grad_output)
             prev_in, prev_out = pstate_in["prev"].clone(), pstate_out["prev"].clone()
             pstate_in["prev"], pstate_out["prev"] = weight_in.clone(), weight_out.clone()
@@ -1315,7 +1321,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
             prev_input, prev_grad_output = prev_input.to(weight_in.dtype), prev_grad_output.to(weight_in.dtype)
 
             if group["which_vr"] == "storm":
-                damp = 1 - momentum
+                damp = momentum
                 weight_in_next, weight_out_next = low_rank_sum(
                     factors=(
                         (pstate_in["prev"], pstate_out["prev"]),
