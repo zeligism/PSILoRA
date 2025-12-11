@@ -510,9 +510,17 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             weight_in.add_(B.T @ delta_in)
             weight_out.add_(delta_out @ B)
 
-        # weight_in.copy_(weight_in_t)
-        # weight_out.copy_(weight_out_t)
-        scalar_quartic_shrinkage()
+        update_type = "scalar_quartic"  # "none", "scalar_quartic", "gram_quartic"
+
+        if update_type == "none":
+            weight_in.copy_(weight_in_t)
+            weight_out.copy_(weight_out_t)
+        elif update_type == "scalar_quartic":
+            scalar_quartic_shrinkage(sigma=0.001, alpha=0.01)
+        elif update_type == "gram_quartic":
+            gram_quartic_shrinkage(gamma=0.01)
+        else:
+            raise ValueError(f"Unknown update type: {update_type}")
 
         # # XXX: DEBUG
         # G = grad_output.T @ input
