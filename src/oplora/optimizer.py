@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from .utils import _solve, safe_inv, low_rank_sum, scaled_low_rank_sum, naive_orthogonalize, sqrtm_newton_schulz, precond_lora_grad_
+from .utils import _solve, safe_inv, low_rank_sum, scaled_low_rank_sum, sqrtm_newton_schulz, precond_lora_grad_
 
 logger = logging.getLogger(__name__)
 logger.level = logging.DEBUG
@@ -14,7 +14,7 @@ COMBINED_SUBSPACE_ITERATION = True
 RANK_MULTIPLIER = 1.0
 USE_MOMENTUM_RESIDUAL = False
 INV_FREE = True
-LR_LMBD = False
+LR_LMBD = True
 
 
 class OPLoraOptimizerBase(optim.Optimizer):
@@ -213,7 +213,6 @@ class OPLoraOptimizerBase(optim.Optimizer):
 
         else:
             raise ValueError(f"Unknown compression method: {method}")
-            
 
     @torch.no_grad()
     def clip_grads_(self, max_grad_norm):
@@ -292,6 +291,29 @@ class OPLoraOptimizerBase(optim.Optimizer):
 # ====================== OPLoRA Optimizers ======================
 # ================================================================
 
+def cubic_root_newton_step(a, b, c, x0=0, num_iters=5, min_val=-float('inf'), max_val=float('inf'), eps=1e-10, ftol=1e-10):
+    """
+    Solves the following cubic equation using Newton's method:
+    x^3 + a x^2 + b x + c = 0
+    """
+    assert min_val <= x0 <= max_val
+
+    def f(x):
+        return x ** 3 + a * x ** 2 + b * x + c
+
+    def g(x):
+        return 3 * x ** 2 + 2 * a * x + b
+
+    x = x0
+    for _ in range(num_iters):
+        x -= f(x) / (g(x) + eps)  # finds root
+        x = min(max(x, min_val), max_val)
+        if f(x) < ftol:
+            break
+    
+    return x
+
+
 class OPLoraOptimizer(OPLoraOptimizerBase):
     def __init__(
         self,
@@ -316,6 +338,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
 
         defaults = dict(
             lr=lr,
+            base_lr=lr,
             lookahead_iters=lookahead_iters,
             lmbd=lmbd,
             lmbd_momentum=lmbd if lmbd_momentum is None else lmbd_momentum,
@@ -458,11 +481,38 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             coefficients=(1.0, -lr * (1 - dampening), -lr * momentum),
             # coefficients=(1.0, -lr),
             num_iters=self.defaults["lookahead_iters"],
-            lmbd=lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
+            lmbd=lr * self.defaults["lmbd"],
             inv_free=INV_FREE,
         )
-        weight_in.copy_(weight_in_t)
-        weight_out.copy_(weight_out_t)
+
+        def scalar_quartic_shrinkage(sigma=0.001, alpha=0.01):
+            norms = weight_in.square().sum().item() + weight_out.square().sum().item()
+            (a, b, c) = (-sigma, 0.0, -alpha * norms)
+            shrink = cubic_root_newton_step(a, b, c, x0=1.0, num_iters=10, min_val=0.1, max_val=10.0)
+            delta_in = weight_in_t.sub(weight_in)
+            delta_out = weight_out_t.sub(weight_out)
+            weight_in.add_(delta_in, alpha=shrink)
+            weight_out.add_(delta_out, alpha=shrink)
+
+        def gram_quartic_shrinkage(gamma=0.01):
+            # Let X = [U; V], X_new = [U_new; V_new], and ΔX = X_new - X
+            # Compute core = ΔX.T @ ΔX = ΔU.T @ ΔU + ΔV @ ΔV.T
+            delta_in = weight_in_t.sub(weight_in)  # (r,n)
+            delta_out = weight_out_t.sub(weight_out)  # (m,r)
+            core = delta_in @ delta_in.T + delta_out.T @ delta_out  # (r,r)
+            # Compute eigs: core = P @ diag(eigs) @ P.T
+            eigs, P = torch.linalg.eigh(core)
+            # Compute shrinkages: s_i = 1.0 / sqrt(1.0 + gamma * eigs)
+            s = torch.rsqrt(1.0 + gamma * eigs.clamp_min(0.0))
+            # Apply shrinkage: B = P @ diag(s) @ P.T
+            B = P @ torch.diag(s) @ P.T
+            # Compute updates: ΔX_tilde = ΔX @ B
+            weight_in.add_(B.T @ delta_in)
+            weight_out.add_(delta_out @ B)
+
+        # weight_in.copy_(weight_in_t)
+        # weight_out.copy_(weight_out_t)
+        scalar_quartic_shrinkage()
 
         # # XXX: DEBUG
         # G = grad_output.T @ input
@@ -741,10 +791,19 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             pstate_out["metric"] = torch.ones(weight_out.shape[0]).to(weight_out).mul(init_scale)
         elif group["metric_type"] == "lowrank":
             metric_rank = round(weight_in.shape[0] * self.defaults["rank_multiplier"])
-            pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
-            pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
-            pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
-            pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
+            metric_rank = 1  # XXX
+            if True:
+                pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
+                pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
+                pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
+                pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
+            else:
+                pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
+                Q, _ = torch.qr(pstate_in["metric_A"].T)
+                pstate_in["metric_B"] = Q.mul(init_scale / metric_rank)
+                pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
+                Q, _ = torch.qr(pstate_out["metric_A"].T)
+                pstate_out["metric_B"] = Q.mul(init_scale / metric_rank)
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
 
@@ -790,6 +849,12 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_in, metric_out = self.compute_metrics_and_update(
                 weight_in, weight_out, input, grad_output
             )
+            if isinstance(metric_in, tuple):
+                metric_in, metric_in_inv = metric_in
+                metric_out, metric_out_inv = metric_out
+                metric_inverses = (metric_in_inv, metric_out_inv)
+            else:
+                metric_inverses = None
 
             if group["step"] < group["start_precondition_step"]:
                 self.adam_step_(weight_in, lr, betas=(beta1, beta2))
@@ -809,8 +874,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 ],
                 coefficients=[1.0, -lr * (1.0 - beta1), -lr * beta1],
                 metrics=(metric_in, metric_out),
-                num_iters=group["lookahead_iters"],
-                lmbd=lr * group["lmbd"],
+                metric_inverses=metric_inverses,
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
                 inv_free=INV_FREE,
             )
             weight_in.copy_(weight_in_t)
@@ -820,10 +886,20 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             if beta1 > 0.0:
                 self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
 
-            # XXX: DEBUG
             if group["step"] % 200 == 0:
-                print(f"[DEBUG] ScaledOPLoRA metrics for {name}:")
-                print(name, torch.trace(metric_in).item(), torch.trace(metric_out).item())
+                sv_in = torch.linalg.svdvals(metric_in)
+                sv_out = torch.linalg.svdvals(metric_out)
+                cond_in = (sv_in[0] / sv_in[-1].clamp_min(1e-12)).item() if sv_in.numel() > 0 else float("inf")
+                cond_out = (sv_out[0] / sv_out[-1].clamp_min(1e-12)).item() if sv_out.numel() > 0 else float("inf")
+                logger.info(
+                    "[ScaledOPLoRA] step=%d module=%s trace_in=%.3e trace_out=%.3e cond_in=%.3e cond_out=%.3e",
+                    group["step"],
+                    name,
+                    torch.trace(metric_in).div(len(metric_in)).item(),
+                    torch.trace(metric_out).div(len(metric_out)).item(),
+                    cond_in,
+                    cond_out,
+                )
 
         for name, param in self.other_parameters.items():
             self.adam_step_(param, **self.adam_args_for_other_parameters)
@@ -891,30 +967,49 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         elif group["metric_type"] == "lowrank":
             # Low-rank metric: use a low-rank approximation of the K-FAC metric
             assert group["kfac_metric"], "Low-rank metric only supports K-FAC metric"
+            assert not group["sqrt_metric"], "Low-rank metric does not support sqrt_metric"
 
             metric_in_A, metric_in_B = self.state[weight_in]["metric_A"], self.state[weight_in]["metric_B"]
             metric_out_A, metric_out_B = self.state[weight_out]["metric_A"], self.state[weight_out]["metric_B"]
 
-            metric_in_A_next, metric_in_B_next = low_rank_sum(
-                factors=[
-                    (metric_in_A, metric_in_B),
-                    (input, input.T),
-                ],
-                coefficients=[beta2, (1 - beta2) / batch_size],
-                num_iters=group["lookahead_iters"],
-                lmbd=group["lr"] * group["lmbd"],
-                inv_free=INV_FREE,
-            )
-            metric_out_A_next, metric_out_B_next = low_rank_sum(
-                factors=[
-                    (metric_out_A, metric_out_B),
-                    (grad_output, grad_output.T),
-                ],
-                coefficients=[beta2, (1 - beta2) * avg_factor],
-                num_iters=group["lookahead_iters"],
-                lmbd=group["lr"] * group["lmbd"],
-                inv_free=INV_FREE,
-            )
+            # XXX: work in progress:
+            try:
+                metric_in_A_next, metric_in_B_next = low_rank_sum(
+                    factors=[
+                        (metric_in_A, metric_in_B),
+                        (input / (batch_size ** 0.5), input.T / (batch_size ** 0.5)),
+                    ],
+                    coefficients=[beta2, (1 - beta2)],
+                    num_iters=self.defaults["lookahead_iters"],
+                    lmbd=self.defaults["lr"] * self.defaults["lmbd"] if LR_LMBD else group["lmbd"],
+                    inv_free=INV_FREE,
+                )
+                metric_out_A_next, metric_out_B_next = low_rank_sum(
+                    factors=[
+                        (metric_out_A, metric_out_B),
+                        (grad_output * avg_factor ** 0.5, grad_output.T * avg_factor ** 0.5),
+                    ],
+                    coefficients=[beta2, (1 - beta2)],
+                    num_iters=self.defaults["lookahead_iters"],
+                    lmbd=self.defaults["lr"] * self.defaults["lmbd"] if LR_LMBD else group["lmbd"],
+                    inv_free=INV_FREE,
+                )
+
+                # print(metric_in_A.norm(), metric_in_A.trace())
+                # print(metric_in_B.norm(), metric_in_B.trace())
+                # print("A", (metric_in_B @ metric_in_A).norm(), (metric_in_B @ metric_in_A).trace())
+                # print(metric_out_A.norm(), metric_out_A.trace())
+                # print(metric_out_B.norm(), metric_out_B.trace())
+                # print("B", (metric_out_B @ metric_out_A).norm(), (metric_out_B @ metric_out_A).trace())
+            except:
+                print("Error in low-rank metric update:")
+                print(metric_in_A.norm(), metric_in_A.trace())
+                print(metric_in_B.norm(), metric_in_B.trace())
+                print("A", (metric_in_B @ metric_in_A).norm(), (metric_in_B @ metric_in_A).trace())
+                print(metric_out_A.norm(), metric_out_A.trace())
+                print(metric_out_B.norm(), metric_out_B.trace())
+                print("B", (metric_out_B @ metric_out_A).norm(), (metric_out_B @ metric_out_A).trace())
+                raise
 
             metric_in_A.copy_(metric_in_A_next)
             metric_in_B.copy_(metric_in_B_next)
@@ -934,7 +1029,23 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 metric_in = metric_in.add(eye_in)
                 metric_out = metric_out.add(eye_out)
 
-            return metric_in, metric_out
+            # Woodbury -> (U V^T + lmbd I)^-1 = lmbd^-1 (I - U (lmbd I + V^T U)^-1 V^T)
+            def metric_inv_from_sqrt(U, Vt: torch.Tensor) -> torch.Tensor:
+                inner = Vt @ U
+                inner.add_(torch.eye(inner.shape[0]).to(inner).mul(group["damping"]))
+                full_inv = torch.eye(U.shape[0]).to(U)
+                full_inv.sub_(U @ safe_inv(inner) @ Vt)
+                full_inv.mul_(1.0 / group["damping"])
+                return full_inv
+
+            metric_in_inv = metric_inv_from_sqrt(metric_in_B, metric_in_A)
+            metric_out_inv = metric_inv_from_sqrt(metric_out_B, metric_out_A)
+
+            COCO = False
+            if COCO:
+                return (metric_in, metric_in_inv), (metric_out, metric_out_inv)
+            else:
+                return metric_in, metric_out
 
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
@@ -1242,8 +1353,8 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
         corr_strength = group["correction_strength"]
         max_grad_norm = group["max_grad_norm"]
         lorsum_args = {
-            "num_iters": group["lookahead_iters"],
-            "lmbd": lr * group["lmbd"],
+            "num_iters": self.defaults["lookahead_iters"],
+            "lmbd": lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
             "inv_free": INV_FREE,
         }
 

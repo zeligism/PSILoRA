@@ -94,6 +94,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_svdlora: bool = field(
         default=False, metadata={"help": "whether to finetune using SVDLoRA"}
     )
+    use_svdlora_fista: bool = field(
+        default=False, metadata={"help": "whether to finetune using SVDLoRA with FISTA. `use_svdlora` must also be true."}
+    )
     use_oplora: bool = field(
         default=False, metadata={"help": "whether to finetune using OPLoRA"}
     )
@@ -103,11 +106,23 @@ class OPLoRATrainingArguments(TrainingArguments):
     use_oplora_fista: bool = field(
         default=False, metadata={"help": "whether to finetune using OPLoRA FISTA. `use_oplora` must also be true."}
     )
+    use_oplora_scaled: bool = field(
+        default=False, metadata={"help": "whether to finetune using Scaled OPLoRA. `use_oplora` must also be true."}
+    )
     oplora_lmbd: float = field(
         default=1e-2, metadata={"help": "OPLoRA's lmbd"}
     )
     oplora_lookahead_iters: int = field(
         default=1, metadata={"help": "OPLoRA's lookahead_iters (>= 0)"}
+    )
+    oplora_damping: float = field(
+        default=0.1, metadata={"help": "OPLoRA's damping factor for scaled OPLoRA"}
+    )
+    oplora_beta1: float = field(
+        default=0.9, metadata={"help": "OPLoRA's beta1 for scaled OPLoRA"}
+    )
+    oplora_beta2: float = field(
+        default=0.999, metadata={"help": "OPLoRA's beta2 for scaled OPLoRA"}
     )
     momentum: float = field(
         default=0.9, metadata={"help": "SGD's momentum"}
@@ -648,22 +663,34 @@ def main():
     if training_args.use_oplora:
         assert training_args.optim.startswith("sgd"), "OPLoRA only supports SGD optimizer for now."  # XXX
         assert training_args.weight_decay == 0.0, "OPLoRA doesn't support weight decay yet."  # XXX
-        from oplora.optimizer import OPLoraOptimizer, OPLoraOptimizerProj, OPLoraOptimizerFISTA
-        optimizer_cls_and_kwargs = (
-            (
-                OPLoraOptimizerProj if training_args.use_oplora_proj
-                else OPLoraOptimizerFISTA if training_args.use_oplora_fista
-                else OPLoraOptimizer
-             ),
-            {
-                "model": model,  # trick to make HF pass model instead of params
-                "lr": training_args.learning_rate,
-                "lookahead_iters": training_args.oplora_lookahead_iters,
-                "lmbd": training_args.oplora_lmbd,
-                "momentum": training_args.momentum,
-                "max_grad_norm": training_args.max_grad_norm,
-            }
+        from oplora.optimizer import (
+            OPLoraOptimizer,
+            OPLoraOptimizerProj,
+            OPLoraOptimizerFISTA,
+            ScaledOPLoraOptimizer
         )
+        optimizer_cls = (
+            OPLoraOptimizerProj if training_args.use_oplora_proj
+            else OPLoraOptimizerFISTA if training_args.use_oplora_fista
+            else ScaledOPLoraOptimizer if training_args.use_oplora_scaled
+            else OPLoraOptimizer
+            )
+        optimizer_kwargs = {
+            "model": model,  # trick to make HF pass model instead of params
+            "lr": training_args.learning_rate,
+            "lookahead_iters": training_args.oplora_lookahead_iters,
+            "lmbd": training_args.oplora_lmbd,
+            "momentum": training_args.momentum,
+            "max_grad_norm": training_args.max_grad_norm,
+        }
+        # Add Scaled OPLoRA specific params
+        if training_args.use_oplora_scaled:
+            optimizer_kwargs.update({
+                "damping": training_args.oplora_damping,
+                "betas": (training_args.oplora_beta1, training_args.oplora_beta2),
+            })
+
+        optimizer_cls_and_kwargs = (optimizer_cls, optimizer_kwargs)
 
         # Ignore HF's grad clipping in this case
         training_args.max_grad_norm = None
@@ -671,8 +698,14 @@ def main():
     # --- SVDLoRA --- #
     callbacks = []
     if training_args.use_svdlora:
-        from svdlora_for_glue import SVDCallback
-        callbacks.append(SVDCallback)
+        if training_args.use_svdlora_fista:
+            logger.info("-----> Using SVDLoRA with FISTA")
+            from svdlora_for_glue import SVDFISTACallback
+            callbacks.append(SVDFISTACallback(momentum=training_args.momentum))
+        else:
+            logger.info("-----> Using SVDLoRA")
+            from svdlora_for_glue import SVDCallback
+            callbacks.append(SVDCallback)
 
     trainer = Trainer(
         model=model,

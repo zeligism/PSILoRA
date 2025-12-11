@@ -10,7 +10,7 @@ optimizer:
   betas: ${oplora_betas}
   kfac_metric: true
   sqrt_metric: false
-  metric_type: dense  # dense, diagonal, or lowrank
+  metric_type: lowrank  # dense, diagonal, or lowrank
   loss_reduction: ${oc.select:task.loss_fn.reduction,mean}
   rank_multiplier: ${oplora_rank_mult}
   start_precondition_step: 0

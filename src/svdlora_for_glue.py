@@ -15,6 +15,8 @@ class SVDLoRALinear(Linear, nn.Module):
         # Add lora_W and redo update_layer manually here
         self.lora_W = nn.ModuleDict({})
         self.lora_W[adapter_name] = nn.Linear(self.in_features, self.out_features, bias=self.lora_bias[adapter_name])
+        self.next = {}
+        self.prev = {}
         nn.init.zeros_(self.lora_W[adapter_name].weight)
         self._move_adapter_to_device_of_base_layer(adapter_name)
         self.set_adapter(adapter_name)
@@ -49,8 +51,11 @@ class SVDLoRALinear(Linear, nn.Module):
                 dropout = self.lora_dropout[active_adapter]
                 scaling = self.scaling[active_adapter]
                 x = x.to(lora_W.weight.dtype)
-
                 assert not self.use_dora[active_adapter]
+
+                # if active_adapter in self.next:
+                #     with torch.no_grad():
+                #         lora_W.weight.copy_(self.next[active_adapter])  # XXX: fista lookahead
                 result = result + lora_W(dropout(x)) * scaling
 
             result = result.to(torch_result_dtype)
@@ -69,6 +74,21 @@ class SVDLoRALinear(Linear, nn.Module):
                 self.lora_B[adapter_name].bias.copy_(self.lora_W[adapter_name].bias)
             self.lora_W[adapter_name].weight.copy_(self.lora_B[adapter_name].weight @ self.lora_A[adapter_name].weight)
 
+    @torch.no_grad()
+    def fista(self, momentum, reproject_back=False):
+        # XXX: work in progress
+        for key in self.lora_W.keys():
+            lora_W = self.lora_W[key]
+            if key in self.prev:
+                self.next[key] = lora_W.weight.mul(1.0 + momentum).sub(self.prev[key], alpha=momentum)
+                self.prev[key] = lora_W.weight.clone().detach()
+                lora_W.weight.copy_(self.next[key])  # XXX
+            else:
+                self.prev[key] = lora_W.weight.clone().detach()
+
+        if reproject_back:
+            self.project_back()
+
 
 class SVDCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
@@ -76,3 +96,17 @@ class SVDCallback(TrainerCallback):
             for module in model.modules():
                 if hasattr(module, "project_back"):
                     module.project_back()
+
+
+class SVDFISTACallback(TrainerCallback):
+    def __init__(self, momentum, reproject_back=False):
+        self.momentum = momentum
+        self.reproject_back = reproject_back
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if model is not None:
+            for module in model.modules():
+                if hasattr(module, "project_back"):
+                    module.project_back()
+                if hasattr(module, "fista"):
+                    module.fista(self.momentum, self.reproject_back)

@@ -45,7 +45,7 @@ adamw_weight_decay: 1e-4
 oplora_iters: 1
 oplora_lmbd: 1e-3
 oplora_damping: 0.1
-oplora_betas: [0.0, 0.999]
+oplora_betas: [0.9, 0.999]
 oplora_rank_mult: 1
 
 device:
