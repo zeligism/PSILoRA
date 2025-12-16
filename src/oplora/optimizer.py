@@ -5,7 +5,16 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from .utils import _solve, safe_inv, low_rank_sum, scaled_low_rank_sum, sqrtm_newton_schulz, precond_lora_grad_
+from .utils import (
+    _solve,
+    safe_inv,
+    low_rank_sum,
+    scaled_low_rank_sum,
+    sqrtm_newton_schulz,
+    precond_lora_grad_,
+    scalar_quartic_shrinkage_,
+    gram_quartic_shrinkage_
+)
 
 logger = logging.getLogger(__name__)
 logger.level = logging.DEBUG
@@ -291,27 +300,24 @@ class OPLoraOptimizerBase(optim.Optimizer):
 # ====================== OPLoRA Optimizers ======================
 # ================================================================
 
-def cubic_root_newton_step(a, b, c, x0=0, num_iters=5, min_val=-float('inf'), max_val=float('inf'), eps=1e-10, ftol=1e-10):
-    """
-    Solves the following cubic equation using Newton's method:
-    x^3 + a x^2 + b x + c = 0
-    """
-    assert min_val <= x0 <= max_val
-
-    def f(x):
-        return x ** 3 + a * x ** 2 + b * x + c
-
-    def g(x):
-        return 3 * x ** 2 + 2 * a * x + b
-
-    x = x0
-    for _ in range(num_iters):
-        x -= f(x) / (g(x) + eps)  # finds root
-        x = min(max(x, min_val), max_val)
-        if f(x) < ftol:
-            break
-    
-    return x
+def copy_update_and_maybe_shrink_(
+    weight_in, weight_out, weight_in_t, weight_out_t, update_type
+):
+    if update_type == "none":
+        weight_in.copy_(weight_in_t)
+        weight_out.copy_(weight_out_t)
+    elif update_type == "scalar":
+        scalar_quartic_shrinkage_(
+            (weight_in, weight_out),
+            (weight_in_t, weight_out_t),
+        )
+    elif update_type == "gram":
+        gram_quartic_shrinkage_(
+            (weight_in, weight_out),
+            (weight_in_t, weight_out_t),
+        )
+    else:
+        raise ValueError(f"Unknown update type: {update_type}")
 
 
 class OPLoraOptimizer(OPLoraOptimizerBase):
@@ -330,6 +336,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         start_turn: str = "in",  # XXX: might not be necessary
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict = {},
+        quartic_kernel: str = "none",  # "none", "scalar_quartic", "gram_quartic"
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -348,6 +355,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             rank_multiplier=rank_multiplier,
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
+            quartic_kernel=quartic_kernel,
         )
         super().__init__(model, defaults)
         sgd_args_for_other_parameters.setdefault("lr", lr)
@@ -485,42 +493,9 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             inv_free=INV_FREE,
         )
 
-        def scalar_quartic_shrinkage(sigma=0.001, alpha=0.01):
-            norms = weight_in.square().sum().item() + weight_out.square().sum().item()
-            (a, b, c) = (-sigma, 0.0, -alpha * norms)
-            shrink = cubic_root_newton_step(a, b, c, x0=1.0, num_iters=10, min_val=0.1, max_val=10.0)
-            delta_in = weight_in_t.sub(weight_in)
-            delta_out = weight_out_t.sub(weight_out)
-            weight_in.add_(delta_in, alpha=shrink)
-            weight_out.add_(delta_out, alpha=shrink)
-
-        def gram_quartic_shrinkage(gamma=0.01):
-            # Let X = [U; V], X_new = [U_new; V_new], and ΔX = X_new - X
-            # Compute core = ΔX.T @ ΔX = ΔU.T @ ΔU + ΔV @ ΔV.T
-            delta_in = weight_in_t.sub(weight_in)  # (r,n)
-            delta_out = weight_out_t.sub(weight_out)  # (m,r)
-            core = delta_in @ delta_in.T + delta_out.T @ delta_out  # (r,r)
-            # Compute eigs: core = P @ diag(eigs) @ P.T
-            eigs, P = torch.linalg.eigh(core)
-            # Compute shrinkages: s_i = 1.0 / sqrt(1.0 + gamma * eigs)
-            s = torch.rsqrt(1.0 + gamma * eigs.clamp_min(0.0))
-            # Apply shrinkage: B = P @ diag(s) @ P.T
-            B = P @ torch.diag(s) @ P.T
-            # Compute updates: ΔX_tilde = ΔX @ B
-            weight_in.add_(B.T @ delta_in)
-            weight_out.add_(delta_out @ B)
-
-        update_type = "scalar_quartic"  # "none", "scalar_quartic", "gram_quartic"
-
-        if update_type == "none":
-            weight_in.copy_(weight_in_t)
-            weight_out.copy_(weight_out_t)
-        elif update_type == "scalar_quartic":
-            scalar_quartic_shrinkage(sigma=0.001, alpha=0.01)
-        elif update_type == "gram_quartic":
-            gram_quartic_shrinkage(gamma=0.01)
-        else:
-            raise ValueError(f"Unknown update type: {update_type}")
+        copy_update_and_maybe_shrink_(
+            weight_in, weight_out, weight_in_t, weight_out_t, self.defaults["quartic_kernel"]
+        )
 
         # # XXX: DEBUG
         # G = grad_output.T @ input
@@ -753,6 +728,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         rank_multiplier: float = RANK_MULTIPLIER,
         start_precondition_step: int = 0,
         adam_args_for_other_parameters: dict = {},
+        quartic_kernel: str = "none",
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -773,6 +749,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             loss_reduction=loss_reduction,
             rank_multiplier=rank_multiplier,
             start_precondition_step=start_precondition_step,
+            quartic_kernel=quartic_kernel,
         )
         super().__init__(model, defaults)
         # adam's scale is different, don't rely on the same lr for kfac scale
@@ -882,13 +859,15 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 ],
                 coefficients=[1.0, -lr * (1.0 - beta1), -lr * beta1],
                 metrics=(metric_in, metric_out),
-                metric_inverses=metric_inverses,
+                precomputed_metric_inverses=metric_inverses,
                 num_iters=self.defaults["lookahead_iters"],
                 lmbd=lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
                 inv_free=INV_FREE,
             )
-            weight_in.copy_(weight_in_t)
-            weight_out.copy_(weight_out_t)
+
+            copy_update_and_maybe_shrink_(
+                weight_in, weight_out, weight_in_t, weight_out_t, self.defaults["quartic_kernel"]
+            )
 
             # Update low-rank momentum, if any
             if beta1 > 0.0:
@@ -1003,12 +982,6 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     inv_free=INV_FREE,
                 )
 
-                # print(metric_in_A.norm(), metric_in_A.trace())
-                # print(metric_in_B.norm(), metric_in_B.trace())
-                # print("A", (metric_in_B @ metric_in_A).norm(), (metric_in_B @ metric_in_A).trace())
-                # print(metric_out_A.norm(), metric_out_A.trace())
-                # print(metric_out_B.norm(), metric_out_B.trace())
-                # print("B", (metric_out_B @ metric_out_A).norm(), (metric_out_B @ metric_out_A).trace())
             except:
                 print("Error in low-rank metric update:")
                 print(metric_in_A.norm(), metric_in_A.trace())
@@ -1049,8 +1022,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_in_inv = metric_inv_from_sqrt(metric_in_B, metric_in_A)
             metric_out_inv = metric_inv_from_sqrt(metric_out_B, metric_out_A)
 
-            COCO = False
-            if COCO:
+            INVERTED = False  # XXX
+            if INVERTED:
                 return (metric_in, metric_in_inv), (metric_out, metric_out_inv)
             else:
                 return metric_in, metric_out
@@ -1201,6 +1174,7 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
         start_turn: str = "in",  # XXX: might not be necessary
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict = {},
+        quartic_kernel: str = "scalar",
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -1214,6 +1188,7 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
             momentum=momentum,
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
+            quartic_kernel=quartic_kernel,
         )
         super().__init__(model, defaults)
         sgd_args_for_other_parameters.setdefault("lr", lr)
@@ -1290,6 +1265,10 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
             coefficients=(1.0, -lr),
             **lorsum_args
         )
+        # copy_update_and_maybe_shrink_(
+        #     weight_in, weight_out, weight_in_proj, weight_out_proj, self.defaults["quartic_kernel"]
+        # )
+        # weight_in_proj, weight_out_proj = weight_in, weight_out
         weight_in_heavyball, weight_out_heavyball = low_rank_sum(
             factors=(
                 (weight_in_proj, weight_out_proj),

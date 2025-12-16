@@ -29,7 +29,7 @@ def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool = True, eps: float =
             return torch.cholesky_solve(B, L)
         # Fallback
         return torch.linalg.solve(A, B)
-
+    
     return torch.linalg.inv(A) @ B
 
 
@@ -39,9 +39,9 @@ def _solve_sqrt(A: torch.Tensor, B: torch.Tensor, inv_free: bool) -> torch.Tenso
 
 # @torch.jit.script
 def sqrtm_newton_schulz(A: torch.Tensor, num_iters: int = 6, eps: float = 1e-6) -> torch.Tensor:
+    # return naive_sqrtm(A)  # for debugging
     """
-    Fast matrix square-root via Newton-Schulz iteration.
-    (By GPT-5)
+    Fast matrix square-root via Newton-Schulz iteration. (By GPT-5)
     Args
     ----
     A : (..., n, n)  Symmetric positive-definite (SPD) or at least
@@ -106,7 +106,7 @@ def precond_lora_grad_(
         ).T
 
 
-@torch.jit.script
+# @torch.jit.script
 def low_rank_sum(
     factors: list[tuple[torch.Tensor, torch.Tensor]],
     coefficients: list[float],
@@ -119,6 +119,7 @@ def low_rank_sum(
     mix: float = 0.0,  # TODO: remove
     inv_free: bool = True,
     is_prox: bool = True,
+    normalize_coefficients: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
     # Handle choice of weight decay param
@@ -127,6 +128,13 @@ def low_rank_sum(
 
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+
+    # XXX: questionable addition
+    if normalize_coefficients:
+        coeff_sum = sum(abs(c) for c in coefficients)
+        coefficients = [c / coeff_sum for c in coefficients]
+    else:
+        coeff_sum = 1.0
 
     # Pay extra attention to the _t suffix, these are the lookahead weights
     weight_in, weight_out = factors[0]
@@ -162,14 +170,18 @@ def low_rank_sum(
             if rel_change < tol:
                 break
 
+    if normalize_coefficients:
+        weight_in_t, weight_out_t = weight_in_t * coeff_sum ** 0.5, weight_out_t * coeff_sum ** 0.5
+
     return weight_in_t, weight_out_t
 
 
-@torch.jit.script
+# @torch.jit.script
 def scaled_low_rank_sum(
     factors: list[tuple[torch.Tensor, torch.Tensor]],
     coefficients: list[float],
     metrics: tuple[torch.Tensor, torch.Tensor],
+    precomputed_metric_inverses: tuple[torch.Tensor, torch.Tensor] | None = None,
     start_turn: str = "in",
     num_iters: int = 1,
     lmbd: float = 0.0,
@@ -188,16 +200,23 @@ def scaled_low_rank_sum(
     eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
     metric_in, metric_out = metrics
 
-    # # grad = grad_output_T @ input
-    # pinput = _solve(metric_in, input.T, inv_free=inv_free).T
-    # pgrad_output_T = _solve(metric_out, grad_output_T, inv_free=inv_free)
-    pfactors = [
-        (
-            _solve(metric_in, factor_in.T, inv_free=inv_free).T,
-            _solve(metric_out, factor_out, inv_free=inv_free),
-        )
-        for factor_in, factor_out in factors[1:]
-    ]
+    if precomputed_metric_inverses is None:
+        pfactors = [
+            (
+                _solve(metric_in, factor_in.T, inv_free=inv_free).T,
+                _solve(metric_out, factor_out, inv_free=inv_free),
+            )
+            for factor_in, factor_out in factors[1:]
+        ]
+    else:
+        inv_metric_in, inv_metric_out = precomputed_metric_inverses
+        pfactors = [
+          (
+            (inv_metric_in @ factor_in.T).T,
+            inv_metric_out @ factor_out,
+            )
+            for factor_in, factor_out in factors[1:]
+        ]
 
     for i in range(int(2 * num_iters)):
         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
@@ -205,12 +224,11 @@ def scaled_low_rank_sum(
             pivot = weight_in.mul(lmbd_in) + (weight_out_t.T @ metric_out @ weight_out) @ weight_in
             for coeff, (factor_in, factor_out), (pfactor_in, pfactor_out) in zip(coefficients[1:], factors[1:], pfactors):
                 pivot.add_(
-                    (weight_out_t.T @ factor_out) @ pfactor_in,
+                    (weight_out_t.T @ metric_out @ factor_out) @ pfactor_in,
                     alpha=coeff
                 )
             weight_in_t = _solve(
                 weight_out_t.T @ metric_out @ weight_out_t + eye_r.mul(lmbd_in),
-                # pivot.add((weight_out_t.T @ grad_output_T) @ pinput, alpha=lr),
                 pivot,
                 inv_free=inv_free
             )
@@ -220,12 +238,11 @@ def scaled_low_rank_sum(
             pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ metric_in @ weight_in_t.T)
             for coeff, (factor_in, factor_out), (pfactor_in, pfactor_out) in zip(coefficients[1:], factors[1:], pfactors):
                 pivot.add_(
-                    pfactor_out @ (factor_in @ weight_in_t.T),
+                    pfactor_out @ (factor_in @ metric_in @ weight_in_t.T),
                     alpha=coeff
                 )
             weight_out_t = _solve(
                 weight_in_t @ metric_in @ weight_in_t.T + eye_r.mul(lmbd_out),
-                # pivot.add(pgrad_output_T @ (input @ weight_in_t.T), alpha=lr).T,
                 pivot.T,
                 inv_free=inv_free
             ).T
@@ -236,3 +253,104 @@ def scaled_low_rank_sum(
 def naive_orthogonalize(G) -> torch.Tensor:
     U, S, Vt = torch.linalg.svd(G, full_matrices=False)
     return U, Vt
+
+
+def naive_sqrtm(G) -> torch.Tensor:
+    U, S, Vt = torch.linalg.svd(G, full_matrices=False)
+    return U @ torch.diag(torch.sqrt(S)) @ Vt
+
+
+def sqrt_gram(X, which="right") -> torch.Tensor:
+    """'right' returns sqrt(X^T X), 'left' returns sqrt(XX^T)"""
+    U, S, Vt = torch.linalg.svd(X, full_matrices=False)
+    if which == "right":
+        return Vt.T @ torch.diag(S) @ Vt
+    else:
+        return U @ torch.diag(S) @ U.T
+
+
+# ========================= #
+# ===== Bregman stuff ===== #
+
+def cubic_root_newton_step(a, b, c, x0=0, num_iters=5, min_val=-float('inf'), max_val=float('inf'), eps=1e-10, ftol=1e-10):
+    """
+    Solves the following cubic equation using Newton's method:
+    x^3 + a x^2 + b x + c = 0
+    """
+    assert min_val <= x0 <= max_val
+
+    def f(x):
+        return x ** 3 + a * x ** 2 + b * x + c
+
+    def g(x):
+        return 3 * x ** 2 + 2 * a * x + b
+
+    x = x0
+    for _ in range(num_iters):
+        x -= f(x) / (g(x) + eps)  # finds root
+        x = min(max(x, min_val), max_val)
+        if f(x) < ftol:
+            break
+    
+    return x
+
+
+def scalar_quartic_shrinkage_(
+        weights,
+        weights_next,
+        metrics=None,
+        sigma=0.001,
+        alpha=0.01
+    ) -> None:
+    """
+    Applies scalar quartic shrinkage to the LoRA weights in-place.
+    The Bregman potential is:
+        h(U, V) = (sigma / 2) * (||U||_F^2 + ||V||_F^2) + (alpha / 4) * (||U||_F^2 + ||V||_F^2)^2
+    """
+    weight_in, weight_out = weights
+    weight_in_next, weight_out_next = weights_next
+    if metrics is not None:
+        metric_in, metric_out = metrics
+        norms = torch.trace(weight_in @ metric_in @ weight_in.T).item()
+        norms += torch.trace(weight_out.T @ metric_out @ weight_out).item()
+    else:
+        norms = weight_in.square().sum().item() + weight_out.square().sum().item()
+    (a, b, c) = (-sigma, 0.0, -alpha * norms)
+    shrink = cubic_root_newton_step(a, b, c, x0=1.0, num_iters=10, min_val=0.1, max_val=10.0)
+    delta_in = weight_in_next.sub(weight_in)
+    delta_out = weight_out_next.sub(weight_out)
+    weight_in.add_(delta_in, alpha=shrink)
+    weight_out.add_(delta_out, alpha=shrink)
+
+
+def gram_quartic_shrinkage_(
+        weights,
+        weights_next,
+        metrics=None,
+        gamma=0.01
+    ) -> None:
+    """
+    Applies gram quartic shrinkage to the LoRA weights in-place.
+    The Bregman potential is:
+        h(U, V) = (gamma / 4) * (||U^T U + V V^T||_F^2)
+    """
+    weight_in, weight_out = weights
+    weight_in_next, weight_out_next = weights_next
+    # Let X = [U; V], X_new = [U_new; V_new], and ΔX = X_new - X
+    # Compute core = ΔX.T @ ΔX = ΔU.T @ ΔU + ΔV @ ΔV.T
+    delta_in = weight_in_next.sub(weight_in)  # (r,n)
+    delta_out = weight_out_next.sub(weight_out)  # (m,r)
+    if metrics is not None:
+        metric_in, metric_out = metrics
+        core = delta_in @ metric_in @ delta_in.T + delta_out.T @ metric_out @ delta_out  # (r,r)
+    else:
+        core = delta_in @ delta_in.T + delta_out.T @ delta_out  # (r,r)
+    # Compute eigs: core = P @ diag(eigs) @ P.T
+    eigs, P = torch.linalg.eigh(core)
+    # Compute shrinkages: s_i = 1.0 / sqrt(1.0 + gamma * eigs)
+    s = torch.rsqrt(1.0 + gamma * eigs.clamp_min(0.0))
+    # Apply shrinkage: B = P @ diag(s) @ P.T
+    B = P @ torch.diag(s) @ P.T
+    # Compute updates: ΔX_tilde = ΔX @ B
+    weight_in.add_(B.T @ delta_in)
+    weight_out.add_(delta_out @ B)
