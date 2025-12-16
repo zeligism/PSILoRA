@@ -89,7 +89,7 @@ class BasicTrainer:
             is_last_batch = (i + 1) == len(self.train_loader)
             should_accumulate = (i + 1) % self.grad_accumulation_steps != 0
             should_step = not should_accumulate or is_last_batch
-            should_rescale_grad = self.loss_reduction == "mean" and self.num_grad_accumulated > 1
+            should_rescale_grad = self.loss_reduction == "mean" and self.grad_accumulation_steps > 1
 
             if should_zero_grad:
                 self.optimizer.zero_grad()
