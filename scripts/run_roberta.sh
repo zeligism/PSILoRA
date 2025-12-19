@@ -4,13 +4,13 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=7
+export CUDA_VISIBLE_DEVICES=1
 
 # Experiment configuration
 model=roberta
 task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
 optim=sgd  # sgd or adamw
-lora=svdlora_fista  # lora, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
+lora=oplora_scaled  # lora, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
 num_train_epochs=3
 
 # Optim
@@ -28,7 +28,8 @@ lora_rank=8
 oplora_iters=1
 oplora_lmbd=1e-2
 # Scaled OPLoRA params
-oplora_damping=0.1
+# lr=0.5
+oplora_damping=0.5
 oplora_beta1=0.9
 oplora_beta2=0.999
 
@@ -157,7 +158,7 @@ elif [[ $lora == "oplora_scaled" ]]; then
     --oplora_beta1 $oplora_beta1 \
     --oplora_beta2 $oplora_beta2
   )
-  lora_id="oplora_scaled(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+  lora_id="oplora_scaled(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd}_damping=${oplora_damping}_beta1=${oplora_beta1}_beta2=${oplora_beta2})"
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(

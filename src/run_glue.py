@@ -685,9 +685,16 @@ def main():
         }
         # Add Scaled OPLoRA specific params
         if training_args.use_oplora_scaled:
+            optimizer_kwargs.pop("momentum")  # not used in Scaled OPLoRA
             optimizer_kwargs.update({
                 "damping": training_args.oplora_damping,
                 "betas": (training_args.oplora_beta1, training_args.oplora_beta2),
+                "metric_type": "diagonal",
+                "kfac_metric": True,
+                "sqrt_metric": True,
+                "loss_reduction": "mean",
+                "adam_args_for_other_parameters": {},  # TODO
+                "quartic_kernel": "none",
             })
 
         optimizer_cls_and_kwargs = (optimizer_cls, optimizer_kwargs)

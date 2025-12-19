@@ -200,14 +200,29 @@ def scaled_low_rank_sum(
     eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
     metric_in, metric_out = metrics
 
+    # factor_in: (r, n)
+    # factor_out: (m, r)
+    # metric_in: (n, n) or (n,)
+    # metric_out: (m, m) or (m,)
+
+    # Precompute preconditioned and scaled factors
     if precomputed_metric_inverses is None:
-        pfactors = [
-            (
-                _solve(metric_in, factor_in.T, inv_free=inv_free).T,
-                _solve(metric_out, factor_out, inv_free=inv_free),
-            )
-            for factor_in, factor_out in factors[1:]
-        ]
+        if metric_in.ndim == 1:
+            pfactors = [
+                (
+                    factor_in * metric_in.view(1, -1).pow(-1),
+                    metric_out.view(-1, 1).pow(-1) * factor_out,
+                )
+                for factor_in, factor_out in factors[1:]
+            ]
+        else:
+            pfactors = [
+                (
+                    _solve(metric_in, factor_in.T, inv_free=inv_free).T,
+                    _solve(metric_out, factor_out, inv_free=inv_free),
+                )
+                for factor_in, factor_out in factors[1:]
+            ]
     else:
         inv_metric_in, inv_metric_out = precomputed_metric_inverses
         pfactors = [
@@ -217,32 +232,69 @@ def scaled_low_rank_sum(
             )
             for factor_in, factor_out in factors[1:]
         ]
+    pfactors = [None] + pfactors  # add dummy for the first factor to match length
+    
+    if metric_in.ndim == 1:
+        sfactors = [
+            (
+                factor_in * metric_in.view(1, -1),
+                metric_out.view(-1, 1) * factor_out,
+            )
+            for factor_in, factor_out in factors
+        ]
+    else:
+        sfactors = [
+            (
+                factor_in @ metric_in,
+                metric_out @ factor_out,
+            )
+            for factor_in, factor_out in factors
+        ]
 
+    # --- Main loop --- #
     for i in range(int(2 * num_iters)):
         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
             # ---------- Weight in ---------- #
-            pivot = weight_in.mul(lmbd_in) + (weight_out_t.T @ metric_out @ weight_out) @ weight_in
-            for coeff, (factor_in, factor_out), (pfactor_in, pfactor_out) in zip(coefficients[1:], factors[1:], pfactors):
+            # Compute scaled weight_out_t
+            if metric_out.ndim == 1:
+                sweight_out_t = metric_out.view(-1, 1) * weight_out_t
+            else:
+                sweight_out_t = metric_out @ weight_out_t
+            # Compute update
+            pivot = weight_in.mul(lmbd_in) + (sweight_out_t.T @ weight_out) @ weight_in
+            for i in range(1, len(coefficients)):
+                pfactor_in, _ = pfactors[i]
+                _, sfactor_out = sfactors[i]
                 pivot.add_(
-                    (weight_out_t.T @ metric_out @ factor_out) @ pfactor_in,
-                    alpha=coeff
+                    (weight_out_t.T @ sfactor_out) @ pfactor_in,
+                    alpha=coefficients[i]
                 )
+            # Precondition
             weight_in_t = _solve(
-                weight_out_t.T @ metric_out @ weight_out_t + eye_r.mul(lmbd_in),
+                sweight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in),
                 pivot,
                 inv_free=inv_free
             )
 
         else:
             # ---------- Weight out ---------- #
-            pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ metric_in @ weight_in_t.T)
-            for coeff, (factor_in, factor_out), (pfactor_in, pfactor_out) in zip(coefficients[1:], factors[1:], pfactors):
+            # Compute scaled weight_in_t
+            if metric_in.ndim == 1:
+                sweight_in_t = weight_in_t * metric_in.view(1, -1)
+            else:
+                sweight_in_t = weight_in_t @ metric_in
+            # Compute update
+            pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ sweight_in_t.T)
+            for i in range(1, len(coefficients)):
+                _, pfactor_out = pfactors[i]
+                sfactor_in, _ = sfactors[i]
                 pivot.add_(
-                    pfactor_out @ (factor_in @ metric_in @ weight_in_t.T),
-                    alpha=coeff
+                    pfactor_out @ (sfactor_in @ weight_in_t.T),
+                    alpha=coefficients[i]
                 )
+            # Precondition
             weight_out_t = _solve(
-                weight_in_t @ metric_in @ weight_in_t.T + eye_r.mul(lmbd_out),
+                weight_in_t @ sweight_in_t.T + eye_r.mul(lmbd_out),
                 pivot.T,
                 inv_free=inv_free
             ).T

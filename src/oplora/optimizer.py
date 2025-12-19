@@ -775,8 +775,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             pstate_in["metric"] = torch.ones(weight_in.shape[1]).to(weight_in).mul(init_scale)
             pstate_out["metric"] = torch.ones(weight_out.shape[0]).to(weight_out).mul(init_scale)
         elif group["metric_type"] == "lowrank":
-            metric_rank = round(weight_in.shape[0] * self.defaults["rank_multiplier"])
-            metric_rank = 1  # XXX
+            metric_rank = min(1, round(weight_in.shape[0] * self.defaults["rank_multiplier"]))
             if True:
                 pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
                 pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
@@ -837,9 +836,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             if isinstance(metric_in, tuple):
                 metric_in, metric_in_inv = metric_in
                 metric_out, metric_out_inv = metric_out
-                metric_inverses = (metric_in_inv, metric_out_inv)
+                precomputed_metric_inverses = (metric_in_inv, metric_out_inv)
             else:
-                metric_inverses = None
+                precomputed_metric_inverses = None
 
             if group["step"] < group["start_precondition_step"]:
                 self.adam_step_(weight_in, lr, betas=(beta1, beta2))
@@ -859,7 +858,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 ],
                 coefficients=[1.0, -lr * (1.0 - beta1), -lr * beta1],
                 metrics=(metric_in, metric_out),
-                precomputed_metric_inverses=metric_inverses,
+                precomputed_metric_inverses=precomputed_metric_inverses,
                 num_iters=self.defaults["lookahead_iters"],
                 lmbd=lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
                 inv_free=INV_FREE,
@@ -874,18 +873,23 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
 
             if group["step"] % 200 == 0:
-                sv_in = torch.linalg.svdvals(metric_in)
-                sv_out = torch.linalg.svdvals(metric_out)
+                if metric_in.ndim == 2:
+                    sv_in = torch.linalg.svdvals(metric_in)
+                    sv_out = torch.linalg.svdvals(metric_out)
+                    trace_in = torch.trace(metric_in)
+                    trace_out = torch.trace(metric_out)
+                else:
+                    sv_in = metric_in
+                    sv_out = metric_out
+                    trace_in = metric_in.sum()
+                    trace_out = metric_out.sum()
                 cond_in = (sv_in[0] / sv_in[-1].clamp_min(1e-12)).item() if sv_in.numel() > 0 else float("inf")
                 cond_out = (sv_out[0] / sv_out[-1].clamp_min(1e-12)).item() if sv_out.numel() > 0 else float("inf")
                 logger.info(
-                    "[ScaledOPLoRA] step=%d module=%s trace_in=%.3e trace_out=%.3e cond_in=%.3e cond_out=%.3e",
-                    group["step"],
-                    name,
-                    torch.trace(metric_in).div(len(metric_in)).item(),
-                    torch.trace(metric_out).div(len(metric_out)).item(),
-                    cond_in,
-                    cond_out,
+                    f"[ScaledOPLoRA] step={group['step']:d} module={name} "
+                    f"trace_in={trace_in.div(len(metric_in)).item():.3e} "
+                    f"trace_out={trace_out.div(len(metric_out)).item():.3e} "
+                    f"cond_in={cond_in:.3e} cond_out={cond_out:.3e}",
                 )
 
         for name, param in self.other_parameters.items():
@@ -923,12 +927,11 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             # Adding a damping term to the metrics is important
             eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
             eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
+            metric_in = metric_in.add(eye_in)
+            metric_out = metric_out.add(eye_out)
             if group["sqrt_metric"]:
-                metric_in = sqrtm_newton_schulz(metric_in.add(eye_in ** 2))
-                metric_out = sqrtm_newton_schulz(metric_out.add(eye_out ** 2))
-            else:
-                metric_in = metric_in.add(eye_in)
-                metric_out = metric_out.add(eye_out)
+                metric_in = sqrtm_newton_schulz(metric_in)
+                metric_out = sqrtm_newton_schulz(metric_out)
 
             return metric_in, metric_out
 
@@ -940,16 +943,15 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             assert group["kfac_metric"], "Diagonal metric only supports K-FAC metric"
             metric_in.mul_(beta2).add_(input.square().sum(0), alpha=(1.0 - beta2) / batch_size)
             metric_out.mul_(beta2).add_(grad_output.square().sum(0), alpha=(1.0 - beta2) * avg_factor)
+            metric_in = metric_in.add(group["damping"])
+            metric_out = metric_out.add(group["damping"])
             if group["sqrt_metric"]:
-                metric_in = metric_in.add(group["damping"] ** 2).sqrt()
-                metric_out = metric_out.add(group["damping"] ** 2).sqrt()
-            else:
-                metric_in = metric_in.add(group["damping"])
-                metric_out = metric_out.add(group["damping"])
+                metric_in = metric_in.sqrt()
+                metric_out = metric_out.sqrt()
 
             # Unnecessary but consistent with dense metric
-            # TODO: adjust scaled_low_rank_sum to handle diag metric in vector format
-            return torch.diag(metric_in), torch.diag(metric_out)
+            # return torch.diag(metric_in), torch.diag(metric_out)
+            return metric_in, metric_out
 
         elif group["metric_type"] == "lowrank":
             # Low-rank metric: use a low-rank approximation of the K-FAC metric
