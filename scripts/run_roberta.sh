@@ -4,7 +4,7 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=1
+export CUDA_VISIBLE_DEVICES=0
 
 # Experiment configuration
 model=roberta
@@ -28,10 +28,10 @@ lora_rank=8
 oplora_iters=1
 oplora_lmbd=1e-2
 # Scaled OPLoRA params
-# lr=0.5
-oplora_damping=0.5
+lr=0.2
+oplora_damping=5
 oplora_beta1=0.9
-oplora_beta2=0.999
+oplora_beta2=0.99
 
 # Default command
 cmd=(

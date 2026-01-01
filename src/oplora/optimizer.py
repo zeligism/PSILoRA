@@ -224,7 +224,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
             raise ValueError(f"Unknown compression method: {method}")
 
     @torch.no_grad()
-    def clip_grads_(self, max_grad_norm):
+    def clip_grads_(self, max_grad_norm, dont_clip=False):
+        # XXX: dont_clip is an experimental argument to get the clip scale without applying it.
         total_norm_square = 0.0
 
         # Use ||S^T X||_F^2 = Tr((S^T X)^T S^T X) = Tr(XX^T SS^T) --> O(B^2 max{m,n})
@@ -244,19 +245,22 @@ class OPLoraOptimizerBase(optim.Optimizer):
         clip_coef = max_grad_norm / (total_norm + 1e-6)
         clip_coef = min(clip_coef, 1.0)  # PyTorch does something similar, says it's GPU-friendly
 
+        if dont_clip:
+            return clip_coef
+
         # Implicitly clip FULL grads, not lora grads
+        # XXX: Will not work correctly with gradient accumulation across steps
         for name, module in self.lora_modules.items():
-            input = self.inputs.get(module, None)
-            grad_output = self.grad_outputs.get(module, None)
-            if input is None or grad_output is None:
-                continue
-            # Distribute clipping scale evenly
-            self.inputs[module].mul_(clip_coef ** 0.5)
-            self.grad_outputs[module].mul_(clip_coef ** 0.5)
+            if module in self.inputs and module in self.grad_outputs:
+                # Distribute clipping scale evenly
+                self.inputs[module].mul_(clip_coef ** 0.5)
+                self.grad_outputs[module].mul_(clip_coef ** 0.5)
         # Then clip other grads normally
         for name, param in self.other_parameters.items():
             if param.grad is not None:
                 param.grad.mul_(clip_coef)
+        
+        return clip_coef
 
     @torch.no_grad()
     def sgd_step_(self, param, lr, momentum=0.0, dampening=0.0, weight_decay=0.0):
@@ -301,23 +305,32 @@ class OPLoraOptimizerBase(optim.Optimizer):
 # ================================================================
 
 def copy_update_and_maybe_shrink_(
-    weight_in, weight_out, weight_in_t, weight_out_t, update_type
+    weight_in, weight_out, weight_in_t, weight_out_t, metric_in=None, metric_out=None, shrinkage_type="none", shrinkage_kwargs={}
 ):
-    if update_type == "none":
+    # TODO: this function's design is ugly, need to pretty it up
+    metrics = None
+    if metric_in is not None and metric_out is not None:
+        metrics = (metric_in, metric_out)
+    if shrinkage_type == "none":
         weight_in.copy_(weight_in_t)
         weight_out.copy_(weight_out_t)
-    elif update_type == "scalar":
-        scalar_quartic_shrinkage_(
+        return 1
+    elif shrinkage_type == "scalar":
+        return scalar_quartic_shrinkage_(
             (weight_in, weight_out),
             (weight_in_t, weight_out_t),
+            metrics=metrics,
+            **shrinkage_kwargs,
         )
-    elif update_type == "gram":
-        gram_quartic_shrinkage_(
+    elif shrinkage_type == "gram":
+        return gram_quartic_shrinkage_(
             (weight_in, weight_out),
             (weight_in_t, weight_out_t),
+            metrics=metrics,
+            **shrinkage_kwargs,
         )
     else:
-        raise ValueError(f"Unknown update type: {update_type}")
+        raise ValueError(f"Unknown update type: {shrinkage_type}")
 
 
 class OPLoraOptimizer(OPLoraOptimizerBase):
@@ -729,6 +742,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         start_precondition_step: int = 0,
         adam_args_for_other_parameters: dict = {},
         quartic_kernel: str = "none",
+        quartic_kernel_kwargs: dict = {},
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -750,6 +764,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             rank_multiplier=rank_multiplier,
             start_precondition_step=start_precondition_step,
             quartic_kernel=quartic_kernel,
+            quartic_kernel_kwargs=quartic_kernel_kwargs,
         )
         super().__init__(model, defaults)
         # adam's scale is different, don't rely on the same lr for kfac scale
@@ -808,9 +823,18 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         group["step"] = group.get("step", 0) + 1
         max_grad_norm = group["max_grad_norm"]
 
+        # TODO: removing debug info later
+
         # Gradient clipping
         if max_grad_norm > 0.0:
-            self.clip_grads_(max_grad_norm)
+            clip_coef = self.clip_grads_(max_grad_norm, dont_clip=False)
+            # XXX: experimental
+            # self.defaults["quartic_kernel"] = "scalar"
+            # self.defaults["quartic_kernel_kwargs"] = {
+            #     "sigma": 0.001,
+            #     "alpha": 0.0002,
+            # }
+            # lr = lr * clip_coef
 
         # OPLoRA
         for name, module in self.lora_modules.items():
@@ -829,6 +853,13 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 continue
 
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
+
+            # Infer clipping coefficient (only if weight_in has gradients)
+            # XXX: experimental
+            # weight_out_grad = grad_output.T @ (input @ weight_in.T)
+            # clip_coef = (weight_out.grad.norm() / weight_out_grad.norm().clamp_min(1e-12)).item()
+            if group["step"] % 200 == 0:
+                logger.info(f"[ScaledOPLoRA] step={group['step']:d} module={name} clip_coef={clip_coef:.3e}")
 
             metric_in, metric_out = self.compute_metrics_and_update(
                 weight_in, weight_out, input, grad_output
@@ -864,9 +895,14 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 inv_free=INV_FREE,
             )
 
-            copy_update_and_maybe_shrink_(
-                weight_in, weight_out, weight_in_t, weight_out_t, self.defaults["quartic_kernel"]
+            shrink = copy_update_and_maybe_shrink_(
+                weight_in, weight_out, weight_in_t, weight_out_t,
+                metric_in=metric_in, metric_out=metric_out,
+                shrinkage_type=self.defaults["quartic_kernel"],
+                shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
             )
+            if group["step"] % 50 == 0:
+                logger.info(f"SHRINKAGE: {shrink} CLIP: {clip_coef}")
 
             # Update low-rank momentum, if any
             if beta1 > 0.0:
@@ -925,13 +961,13 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_out.mul_(beta2).add_(GGt, alpha=1.0 - beta2)
 
             # Adding a damping term to the metrics is important
-            eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
-            eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
-            metric_in = metric_in.add(eye_in)
-            metric_out = metric_out.add(eye_out)
+            eye_in = torch.eye(metric_in.shape[0]).to(metric_in)
+            eye_out = torch.eye(metric_out.shape[0]).to(metric_out)
             if group["sqrt_metric"]:
                 metric_in = sqrtm_newton_schulz(metric_in)
                 metric_out = sqrtm_newton_schulz(metric_out)
+            metric_in = metric_in.add(eye_in, alpha=group["damping"])
+            metric_out = metric_out.add(eye_out, alpha=group["damping"])
 
             return metric_in, metric_out
 
@@ -943,11 +979,11 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             assert group["kfac_metric"], "Diagonal metric only supports K-FAC metric"
             metric_in.mul_(beta2).add_(input.square().sum(0), alpha=(1.0 - beta2) / batch_size)
             metric_out.mul_(beta2).add_(grad_output.square().sum(0), alpha=(1.0 - beta2) * avg_factor)
-            metric_in = metric_in.add(group["damping"])
-            metric_out = metric_out.add(group["damping"])
             if group["sqrt_metric"]:
                 metric_in = metric_in.sqrt()
                 metric_out = metric_out.sqrt()
+            metric_in = metric_in.add(group["damping"])
+            metric_out = metric_out.add(group["damping"])
 
             # Unnecessary but consistent with dense metric
             # return torch.diag(metric_in), torch.diag(metric_out)
@@ -1073,6 +1109,7 @@ class SGDWithPreconditionedLora(OPLoraOptimizerBase):
         momentum: float = 0.0,
         dampening: float = 0.0,
         weight_decay: float = 0.0,
+        max_grad_norm: float = 0.0,
     ) -> None:
 
         defaults = dict(
@@ -1081,6 +1118,7 @@ class SGDWithPreconditionedLora(OPLoraOptimizerBase):
             momentum=momentum,
             dampening=dampening,
             weight_decay=weight_decay,
+            max_grad_norm=max_grad_norm,
         )
         super().__init__(model, defaults)
 
@@ -1096,9 +1134,21 @@ class SGDWithPreconditionedLora(OPLoraOptimizerBase):
         momentum = group["momentum"]
         dampening = group["dampening"]
         weight_decay = group["weight_decay"]
+        max_grad_norm = group["max_grad_norm"]
+
+        # XXX: experimental (gradnorm based on full model or lora model?)
+        # # Gradient clipping
+        # if max_grad_norm > 0.0:
+        #     self.clip_grads_(max_grad_norm)
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
+            # Clear gradients
+            self.inputs.pop(module, None)
+            self.grad_outputs.pop(module, None)
+            self.is_stale_grad_outputs[module] = True
+
+            # Precondition then step
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
             precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"], inv_free=INV_FREE)
             self.sgd_step_(weight_in, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)

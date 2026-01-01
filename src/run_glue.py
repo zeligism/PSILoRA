@@ -644,6 +644,7 @@ def main():
                     "lr": training_args.learning_rate,
                     "lmbd": training_args.oplora_lmbd,
                     "momentum": training_args.momentum,
+                    "max_grad_norm": training_args.max_grad_norm,
                 }
             )
         else:
@@ -655,14 +656,18 @@ def main():
                     "lmbd": training_args.oplora_lmbd,
                     "betas": (training_args.adam_beta1, training_args.adam_beta2),
                     "weight_decay": training_args.weight_decay,
+                    "max_grad_norm": training_args.max_grad_norm,
                 }
             )
+
+        # Ignore HF's grad clipping in this case
+        training_args.max_grad_norm = 1e10  # techincally disabled, just for logging
 
 
     # --- OPLoRA --- #
     if training_args.use_oplora:
-        assert training_args.optim.startswith("sgd"), "OPLoRA only supports SGD optimizer for now."  # XXX
-        assert training_args.weight_decay == 0.0, "OPLoRA doesn't support weight decay yet."  # XXX
+        assert training_args.optim.startswith("sgd"), "OPLoRA only supports SGD optimizer for now."  # TODO
+        assert training_args.weight_decay == 0.0, "OPLoRA doesn't support weight decay yet."  # TODO
         from oplora.optimizer import (
             OPLoraOptimizer,
             OPLoraOptimizerProj,
@@ -700,7 +705,7 @@ def main():
         optimizer_cls_and_kwargs = (optimizer_cls, optimizer_kwargs)
 
         # Ignore HF's grad clipping in this case
-        training_args.max_grad_norm = None
+        training_args.max_grad_norm = 1e10  # techincally disabled, just for logging
 
     # --- SVDLoRA --- #
     callbacks = []

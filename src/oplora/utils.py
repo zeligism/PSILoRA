@@ -363,8 +363,12 @@ def scalar_quartic_shrinkage_(
     weight_in_next, weight_out_next = weights_next
     if metrics is not None:
         metric_in, metric_out = metrics
-        norms = torch.trace(weight_in @ metric_in @ weight_in.T).item()
-        norms += torch.trace(weight_out.T @ metric_out @ weight_out).item()
+        if metric_in.ndim == 1:
+            norms = (weight_in.square() * metric_in.view(1, -1)).sum().item()
+            norms += (weight_out.square() * metric_out.view(-1, 1)).sum().item()
+        else:
+            norms = torch.trace(weight_in @ metric_in @ weight_in.T).item()
+            norms += torch.trace(weight_out.T @ metric_out @ weight_out).item()
     else:
         norms = weight_in.square().sum().item() + weight_out.square().sum().item()
     (a, b, c) = (-sigma, 0.0, -alpha * norms)
@@ -373,6 +377,7 @@ def scalar_quartic_shrinkage_(
     delta_out = weight_out_next.sub(weight_out)
     weight_in.add_(delta_in, alpha=shrink)
     weight_out.add_(delta_out, alpha=shrink)
+    return shrink
 
 
 def gram_quartic_shrinkage_(
@@ -394,7 +399,10 @@ def gram_quartic_shrinkage_(
     delta_out = weight_out_next.sub(weight_out)  # (m,r)
     if metrics is not None:
         metric_in, metric_out = metrics
-        core = delta_in @ metric_in @ delta_in.T + delta_out.T @ metric_out @ delta_out  # (r,r)
+        if metric_in.ndim == 1:
+            core = (delta_in * metric_in.view(1, -1)) @ delta_in.T + delta_out.T @ (metric_out.view(-1, 1) * delta_out)  # (r,r)
+        else:
+            core = delta_in @ metric_in @ delta_in.T + delta_out.T @ metric_out @ delta_out  # (r,r)
     else:
         core = delta_in @ delta_in.T + delta_out.T @ delta_out  # (r,r)
     # Compute eigs: core = P @ diag(eigs) @ P.T
@@ -406,3 +414,4 @@ def gram_quartic_shrinkage_(
     # Compute updates: ΔX_tilde = ΔX @ B
     weight_in.add_(B.T @ delta_in)
     weight_out.add_(delta_out @ B)
+    return B.norm().item()
