@@ -4,7 +4,7 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=2
 
 # Experiment configuration
 model=roberta
@@ -14,7 +14,7 @@ lora=oplora_scaled  # lora, oplora, oplora_proj, oplora_fista, oplora_scaled, pr
 num_train_epochs=3
 
 # Optim
-lr=2e-3  # SGD (~5e-3), AdamW (~5e-5)
+lr=1e-5  # SGD (~5e-3), AdamW (~5e-5)
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.999
@@ -26,12 +26,22 @@ max_grad_norm=1.0
 lora_rank=8
 # OPLoRA params
 oplora_iters=1
-oplora_lmbd=1e-2
+oplora_lmbd=0.01
 # Scaled OPLoRA params
-lr=0.2
-oplora_damping=5
+lr=0.999991  # 1 = vanilla / 2 = fista
+oplora_damping=0.1
 oplora_beta1=0.9
 oplora_beta2=0.99
+
+# SVDLoRA + AdamW
+# optim=adamw
+# lora=svdlora
+# lr=1e-4
+
+# PrecondLoRA + SGD
+# optim=sgd
+# lora=precond_lora
+# lr=5.0001e-3
 
 # Default command
 cmd=(
@@ -170,8 +180,12 @@ elif [[ $lora == "precond_lora" ]]; then
   )
   lora_id="precond_lora(rank=${lora_rank}_lmbd=${oplora_lmbd})"
 
-else
+elif [[ $lora == "full" ]]; then
   lora_id=full
+
+else
+  echo "Unknown LoRA method: $lora"
+  exit 1
 fi
 
 # Create output dir and add output dir args

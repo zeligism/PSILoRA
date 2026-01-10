@@ -704,8 +704,8 @@ def main():
 
         optimizer_cls_and_kwargs = (optimizer_cls, optimizer_kwargs)
 
-        # Ignore HF's grad clipping in this case
-        training_args.max_grad_norm = 1e10  # techincally disabled, just for logging
+        # Keep training_args.max_grad_norm for logging gradnorm getting naive (lora) clip coeff
+        # training_args.max_grad_norm = 1e10
 
     # --- SVDLoRA --- #
     callbacks = []
