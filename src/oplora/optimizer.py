@@ -24,6 +24,8 @@ RANK_MULTIPLIER = 1.0
 USE_MOMENTUM_RESIDUAL = False
 INV_FREE = True
 LR_LMBD = True
+SCALED_OPLORA_LOG_FREQ = 250
+SCALED_OPLORA_MOMENTUM_MODE = "normal"  # "normal", "fista", "naive"
 
 
 class OPLoraOptimizerBase(optim.Optimizer):
@@ -224,9 +226,10 @@ class OPLoraOptimizerBase(optim.Optimizer):
             raise ValueError(f"Unknown compression method: {method}")
 
     @torch.no_grad()
-    def clip_grads_(self, max_grad_norm, dont_clip=False, use_metric=False):
+    def clip_grads_(self, max_grad_norm, use_lora_norm=False, dont_clip=False, use_metric=False):
         # XXX: dont_clip is an experimental argument to get the clip scale without applying it.
         total_norm_square = 0.0
+        lora_total_norm_square = 0.0
 
         # Use ||S^T X||_F^2 = Tr((S^T X)^T S^T X) = Tr(XX^T SS^T) = <XX^T, SS^T>_F --> O(B^2 max{m,n})
         # Use ||S^T X||_KFAC^2 = Tr(( E[SS^T]^-p S^T X E[XX^T]^-p )^T E[SS^T]^-p S^T X E[XX^T]^-p)
@@ -238,9 +241,9 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 continue
             # XXX
             group = self.param_groups[0]
+            weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
             if use_metric:
                 assert group["metric_type"] == "diagonal"
-                weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
                 metric_in = self.state[weight_in]["metric"]
                 metric_out = self.state[weight_out]["metric"]
                 if group["sqrt_metric"]:
@@ -254,17 +257,29 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 input_cov = input @ input.T
                 grad_output_cov = grad_output @ grad_output.T
             total_norm_square += torch.sum(input_cov * grad_output_cov).item()
-            if group["step"] % 250 == 0:
-                logger.info(f"[Clipping] step={group['step']:d} module={name}, input_cov={input_cov.sum().item():.3e}, grad_output_cov={grad_output_cov.sum().item():.3e}, norm={torch.sum(input_cov * grad_output_cov).sqrt().item():.3e}, total_norm={total_norm_square ** 0.5:.3e}")
+            lora_total_norm_square += weight_in.grad.square().sum().item() + weight_out.grad.square().sum().item()
+            if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
+                logger.info(f"[Clipping] step={group['step']:d} module={name}, input_cov={input_cov.mean():.3e}, grad_output_cov={grad_output_cov.mean():.3e}, norm={torch.sum(input_cov * grad_output_cov).sqrt().item():.3e}, total_norm={total_norm_square ** 0.5:.3e}")
         # Compute norm of other parameters as normal
         for name, param in self.other_parameters.items():
             if param.grad is not None:
                 total_norm_square += param.grad.square().sum().item()
+                lora_total_norm_square += param.grad.square().sum().item()
 
         # Calculate clip scale
         total_norm = total_norm_square ** 0.5
         clip_coef = max_grad_norm / (total_norm + 1e-6)
         clip_coef = min(clip_coef, 1.0)  # PyTorch does something similar, says it's GPU-friendly
+
+        lora_total_norm = lora_total_norm_square ** 0.5
+        lora_clip_coef = max_grad_norm / (lora_total_norm + 1e-6)
+        lora_clip_coef = min(lora_clip_coef, 1.0)
+
+        if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
+            logger.info(f"[Clipping] step={group['step']:d}, clip_coef={clip_coef:.3e}, lora_clip_coef={lora_clip_coef:.3e} (total_norm={total_norm:.3e}, lora_total_norm={lora_total_norm:.3e}), max_grad_norm={max_grad_norm:.3e}")
+
+        if use_lora_norm:
+            clip_coef = lora_clip_coef
 
         if dont_clip:
             return clip_coef
@@ -273,14 +288,14 @@ class OPLoraOptimizerBase(optim.Optimizer):
         # XXX: Will not work correctly with gradient accumulation across steps
         for name, module in self.lora_modules.items():
             if module in self.inputs and module in self.grad_outputs:
-                # Distribute clipping scale evenly
-                self.inputs[module].mul_(clip_coef ** 0.5)
-                self.grad_outputs[module].mul_(clip_coef ** 0.5)
+                # TODO: Distribute clipping scale evenly?
+                self.inputs[module].mul_(clip_coef)
+                # self.grad_outputs[module].mul_(clip_coef ** 0.5)
         # Then clip other grads normally
         for name, param in self.other_parameters.items():
             if param.grad is not None:
                 param.grad.mul_(clip_coef)
-        
+
         return clip_coef
 
     @torch.no_grad()
@@ -820,6 +835,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
                 pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
             else:
+                # TODO: remove
                 pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
                 Q, _ = torch.qr(pstate_in["metric_A"].T)
                 pstate_in["metric_B"] = Q.mul(init_scale / metric_rank)
@@ -849,9 +865,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         # TODO: removing debug info later
 
         # Gradient clipping
-        clip_grads_inplace = True
+        clip_grads_inplace = True  # TODO: hardcode this setting, clipping grads directly seems to be superior
         if max_grad_norm > 0.0:
-            clip_coef = self.clip_grads_(max_grad_norm, dont_clip=not clip_grads_inplace, use_metric=False)
+            clip_coef = self.clip_grads_(max_grad_norm, dont_clip=not clip_grads_inplace, use_metric=False, use_lora_norm=False)
             # XXX: experimental
             # self.defaults["quartic_kernel"] = "scalar"
             # self.defaults["quartic_kernel_kwargs"] = {
@@ -877,12 +893,6 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
             input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
 
-            # Infer clipping coefficient TODO: just for logging, still experimenting which one is better
-            lora_clip_coef = 1.0
-            if weight_out.grad is not None:
-                weight_out_grad = grad_output.T @ (input @ weight_in.T) / (clip_coef if clip_grads_inplace else 1.0)
-                lora_clip_coef = (weight_out.grad.norm() / weight_out_grad.norm().clamp_min(1e-12)).item()
-
             if not clip_grads_inplace:
                 lr = group["lr"] * clip_coef
 
@@ -896,6 +906,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             else:
                 precomputed_metric_inverses = None
 
+            # TODO: remove, not used
             if group["step"] < group["start_precondition_step"]:
                 self.adam_step_(weight_in, lr, betas=(beta1, beta2))
                 self.adam_step_(weight_out, lr, betas=(beta1, beta2))
@@ -903,8 +914,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     pass  # TODO: delete stats?
                 continue
 
-            FISTA_MOMENTUM = False  # XXX: experimental
-            if FISTA_MOMENTUM:
+            lmbd = group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"]
+            if SCALED_OPLORA_MOMENTUM_MODE == "fista":
                 pstate_in = self.state[weight_in]
                 pstate_out = self.state[weight_out]
                 if "prev" not in pstate_in and "prev" not in pstate_out:
@@ -919,7 +930,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     coefficients=[1.0, -lr],
                     metrics=(metric_in, metric_out),
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
+                    lmbd=lmbd,
                     inv_free=INV_FREE,
                 )
 
@@ -930,7 +941,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     ),
                     coefficients=(1.0 + beta1, -beta1),
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
+                    lmbd=lmbd,
                     inv_free=INV_FREE,
                 )
 
@@ -938,6 +949,40 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 pstate_out["prev"] = weight_out_proj.clone().detach()
                 weight_in.copy_(weight_in_heavyball)
                 weight_out.copy_(weight_out_heavyball)
+            elif SCALED_OPLORA_MOMENTUM_MODE == "naive":
+                if "momentum_buffer" not in self.state[weight_in]:
+                    self.state[weight_in]["momentum_buffer"] = torch.zeros_like(weight_in)
+                    self.state[weight_out]["momentum_buffer"] = torch.zeros_like(weight_out)
+                buf_in = self.state[weight_in]["momentum_buffer"]
+                buf_out = self.state[weight_out]["momentum_buffer"]
+                weight_in_proj, weight_out_proj, grad_in, grad_out = scaled_low_rank_sum(
+                    factors=[
+                        (weight_in, weight_out),  # weight = weight_out @ weight_in
+                        (input, grad_output.T),  # grad_weight = grad_output^T @ input
+                    ],
+                    coefficients=[1.0, -lr],
+                    # metrics=(metric_in, metric_out),
+                    metrics=(torch.ones_like(metric_in), torch.ones_like(metric_out)),
+                    num_iters=self.defaults["lookahead_iters"],
+                    lmbd=lmbd,  # XXX
+                    inv_free=INV_FREE,
+                    alternating=True,
+                    return_grads=True,
+                )
+
+                aaa = 0.0
+                buf_in.mul_(beta1).add_(grad_in)
+                buf_out.mul_(beta1).add_(grad_out)
+                buf_in.mul_(beta1).add_(grad_in + aaa * weight_in.sub(weight_in_proj))
+                buf_out.mul_(beta1).add_(grad_out + aaa * weight_out.sub(weight_out_proj))
+                # weight_in.sub_(weight_in.sub(weight_in_proj), alpha=aaa)
+                # weight_out.sub_(weight_out.sub(weight_out_proj), alpha=aaa)
+                weight_in.sub_(buf_in, alpha=lr)
+                weight_out.sub_(buf_out, alpha=lr)
+
+                # Update low-rank momentum, if any
+                # if beta1 > 0.0:
+                #     self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
             else:
                 # Scaled OPLoRA step
                 buf_factor_in = self.state[weight_in]["momentum_factor"]
@@ -952,8 +997,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     metrics=(metric_in, metric_out),
                     precomputed_metric_inverses=precomputed_metric_inverses,
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
+                    lmbd=lmbd,
                     inv_free=INV_FREE,
+                    alternating=False,  # TODO: make this into an option
                 )
 
                 shrink = copy_update_and_maybe_shrink_(
@@ -962,14 +1008,14 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     shrinkage_type=self.defaults["quartic_kernel"],
                     shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
                 )
-                if group["step"] % 250 == 0:
-                    logger.info(f"[ScaledOPLoRA] SHRINKAGE: {shrink} FULL CLIP: {clip_coef} LORA CLIP: {lora_clip_coef}")
+                if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
+                    logger.info(f"[ScaledOPLoRA] SHRINKAGE: {shrink}")
 
                 # Update low-rank momentum, if any
                 if beta1 > 0.0:
                     self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
 
-            if group["step"] % 250 == 0:
+            if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
                 if metric_in.ndim == 2:
                     sv_in = torch.linalg.svdvals(metric_in)
                     sv_out = torch.linalg.svdvals(metric_out)
@@ -990,7 +1036,14 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 )
 
         for name, param in self.other_parameters.items():
-            self.adam_step_(param, **self.adam_args_for_other_parameters)
+            adam_args_for_other_parameters = self.adam_args_for_other_parameters.copy()
+            lr = adam_args_for_other_parameters.pop("lr", 1e-3)
+            lr = lr * clip_coef if not clip_grads_inplace else lr
+            sched =  group["lr"] / self.defaults["lr"]
+            # self.adam_step_(param, lr=sched * lr, **adam_args_for_other_parameters)
+            # TODO: add these options later in run_glue.py script
+            self.adam_step_(param, lr=sched * 1e-4)  # XXX
+            # self.sgd_step_(param, lr=sched * 1e-2, momentum=0.9)  # XXX
 
         return loss
 
@@ -1032,7 +1085,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             s_in = s_out = 1.0  # XXX
             metric_in = metric_in.add(eye_in, alpha=group["damping"] * s_in)
             metric_out = metric_out.add(eye_out, alpha=group["damping"] * s_out)
-            if group["step"] % 250 == 0:
+            if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
                 logger.info(
                     f"[ScaledOPLoRA] step={group['step']:d} module=METRICS, s_in={s_in}, s_out={s_out} "
                 )

@@ -185,9 +185,13 @@ def scaled_low_rank_sum(
     start_turn: str = "in",
     num_iters: int = 1,
     lmbd: float = 0.0,
+    min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled oplora
     inv_free: bool = True,
+    alternating: bool = True,
+    return_grads: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
+    lmbd = max(lmbd, min_lmbd)
     lmbd_in = lmbd_out = lmbd
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
@@ -252,6 +256,7 @@ def scaled_low_rank_sum(
         ]
 
     # --- Main loop --- #
+    weight_in_out, weight_out_out =  weight_in_t, weight_out_t
     for i in range(int(2 * num_iters)):
         if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
             # ---------- Weight in ---------- #
@@ -262,6 +267,7 @@ def scaled_low_rank_sum(
                 sweight_out_t = metric_out @ weight_out_t
             # Compute update
             pivot = weight_in.mul(lmbd_in) + (sweight_out_t.T @ weight_out) @ weight_in
+            grad_in = pivot.clone().mul(0)
             for i in range(1, len(coefficients)):
                 pfactor_in, _ = pfactors[i]
                 _, sfactor_out = sfactors[i]
@@ -269,12 +275,23 @@ def scaled_low_rank_sum(
                     (weight_out_t.T @ sfactor_out) @ pfactor_in,
                     alpha=coefficients[i]
                 )
+                grad_in.add_(
+                    (weight_out_t.T @ sfactor_out) @ pfactor_in,
+                )
             # Precondition
-            weight_in_t = _solve(
+            weight_in_out = _solve(
                 sweight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in),
                 pivot,
                 inv_free=inv_free
             )
+            grad_in = _solve(
+                sweight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in),
+                grad_in,
+                inv_free=inv_free
+            )
+            weight_in_proj = weight_in_out - grad_in
+            if alternating:
+                weight_in_t = weight_in_out
 
         else:
             # ---------- Weight out ---------- #
@@ -285,6 +302,7 @@ def scaled_low_rank_sum(
                 sweight_in_t = weight_in_t @ metric_in
             # Compute update
             pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ sweight_in_t.T)
+            grad_out = pivot.clone().mul(0)
             for i in range(1, len(coefficients)):
                 _, pfactor_out = pfactors[i]
                 sfactor_in, _ = sfactors[i]
@@ -292,14 +310,28 @@ def scaled_low_rank_sum(
                     pfactor_out @ (sfactor_in @ weight_in_t.T),
                     alpha=coefficients[i]
                 )
+                grad_out.add_(
+                    pfactor_out @ (sfactor_in @ weight_in_t.T),
+                )
             # Precondition
-            weight_out_t = _solve(
+            weight_out_out = _solve(
                 weight_in_t @ sweight_in_t.T + eye_r.mul(lmbd_out),
                 pivot.T,
                 inv_free=inv_free
             ).T
+            grad_out = _solve(
+                weight_in_t @ sweight_in_t.T + eye_r.mul(lmbd_out),
+                grad_out.T,
+                inv_free=inv_free
+            ).T
+            weight_out_proj = weight_out_out - grad_out
+            weight_out_t = weight_out_out
 
-    return weight_in_t, weight_out_t
+    # TODO: remove return_grads later
+    if return_grads:
+        return weight_in_proj, weight_out_proj, grad_in, grad_out
+    else:
+        return weight_in_out, weight_out_out
 
 
 def naive_orthogonalize(G) -> torch.Tensor:
