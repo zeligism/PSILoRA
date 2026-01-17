@@ -116,8 +116,8 @@ def low_rank_sum(
     lmbd_in: float = 0.0,  # TODO: remove
     lmbd_out: float = 0.0,  # TODO: remove
     tol: float = 0.0,  # TODO: test
-    mix: float = 0.0,  # TODO: remove
     inv_free: bool = True,
+    alternating: bool = True,
     is_prox: bool = True,
     normalize_coefficients: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -151,7 +151,8 @@ def low_rank_sum(
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_in.add_((weight_out_t.T @ factor_out) @ factor_in, alpha=coeff)
             weight_in_sol = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in), sum_in, inv_free=inv_free)
-            weight_in_t = mix * weight_in_t + (1.0 - mix) * weight_in_sol
+            if alternating:
+                weight_in_t = weight_in_sol
 
         else:
             # ---------- Weight out ---------- #
@@ -159,7 +160,8 @@ def low_rank_sum(
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_out.add_(factor_out @ (factor_in @ weight_in_t.T), alpha=coeff)
             weight_out_sol = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(lmbd_out), sum_out.T, inv_free=inv_free).T
-            weight_out_t = mix * weight_out_t + (1.0 - mix) * weight_out_sol
+            if alternating:
+                weight_out_t = weight_out_sol
 
         # ---- Early stop ----
         if tol > 0:
@@ -175,9 +177,132 @@ def low_rank_sum(
 
     return weight_in_t, weight_out_t
 
-
 # @torch.jit.script
 def scaled_low_rank_sum(
+    factors: list[tuple[torch.Tensor, torch.Tensor]],
+    coefficients: list[float],
+    metrics: tuple[torch.Tensor, torch.Tensor],
+    start_turn: str = "in",
+    num_iters: int = 1,
+    lmbd: float = 0.0,
+    min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled oplora
+    inv_free: bool = True,
+    alternating: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+
+    lmbd = max(lmbd, min_lmbd)
+    lmbd_in = lmbd_out = lmbd
+    assert len(factors) >= 2, "factors must be a list of at least two tuples"
+    assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+
+    # Pay extra attention to the _t suffix, these are the lookahead weights
+    weight_in, weight_out = factors[0]
+    # input, grad_output_T = factors[1]
+    # _, lr = coefficients
+    weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
+    eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
+    metric_in, metric_out = metrics
+
+    # factor_in: (r, n)
+    # factor_out: (m, r)
+    # metric_in: (n, n) or (n,)
+    # metric_out: (m, m) or (m,)
+
+    # Precompute preconditioned and scaled factors
+    if metric_in.ndim == 1:
+        pfactors = [
+            (
+                factor_in * metric_in.reciprocal().view(1, -1),
+                metric_out.reciprocal().view(-1, 1) * factor_out,
+            )
+            for factor_in, factor_out in factors[1:]
+        ]
+    else:
+        pfactors = [
+            (
+                _solve(metric_in, factor_in.T, inv_free=inv_free).T,
+                _solve(metric_out, factor_out, inv_free=inv_free),
+            )
+            for factor_in, factor_out in factors[1:]
+        ]
+    pfactors = [None] + pfactors  # add dummy for the first factor to match length
+
+    if metric_in.ndim == 1:
+        sfactors = [
+            (
+                factor_in * metric_in.view(1, -1),
+                metric_out.view(-1, 1) * factor_out,
+            )
+            for factor_in, factor_out in factors
+        ]
+    else:
+        sfactors = [
+            (
+                factor_in @ metric_in,
+                metric_out @ factor_out,
+            )
+            for factor_in, factor_out in factors
+        ]
+
+    # --- Main loop --- #
+    weight_in_out, weight_out_out =  weight_in_t, weight_out_t
+    for i in range(int(2 * num_iters)):
+        if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
+            # ---------- Weight in ---------- #
+            # Compute scaled weight_out_t
+            if metric_out.ndim == 1:
+                sweight_out_t = metric_out.view(-1, 1) * weight_out_t
+            else:
+                sweight_out_t = metric_out @ weight_out_t
+            # Compute update
+            pivot = weight_in.mul(lmbd_in) + (sweight_out_t.T @ weight_out) @ weight_in
+            for i in range(1, len(coefficients)):
+                # factor_in, factor_out = factors[i]
+                pfactor_in, _ = pfactors[i]
+                _, sfactor_out = sfactors[i]
+                pivot.add_(
+                    (weight_out_t.T @ sfactor_out) @ pfactor_in,
+                    alpha=coefficients[i]
+                )
+            # Precondition
+            weight_in_out = _solve(
+                sweight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in),
+                pivot,
+                inv_free=inv_free
+            )
+            if alternating:
+                weight_in_t = weight_in_out
+
+        else:
+            # ---------- Weight out ---------- #
+            # Compute scaled weight_in_t
+            if metric_in.ndim == 1:
+                sweight_in_t = weight_in_t * metric_in.view(1, -1)
+            else:
+                sweight_in_t = weight_in_t @ metric_in
+            # Compute update
+            pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ sweight_in_t.T)
+            for i in range(1, len(coefficients)):
+                # factor_in, factor_out = factors[i]
+                _, pfactor_out = pfactors[i]
+                sfactor_in, _ = sfactors[i]
+                pivot.add_(
+                    pfactor_out @ (sfactor_in @ weight_in_t.T),
+                    alpha=coefficients[i]
+                )
+            # Precondition
+            weight_out_out = _solve(
+                weight_in_t @ sweight_in_t.T + eye_r.mul(lmbd_out),
+                pivot.T,
+                inv_free=inv_free
+            ).T
+            weight_out_t = weight_out_out
+
+    return weight_in_out, weight_out_out
+
+
+# @torch.jit.script
+def _scaled_low_rank_sum_debug(
     factors: list[tuple[torch.Tensor, torch.Tensor]],
     coefficients: list[float],
     metrics: tuple[torch.Tensor, torch.Tensor],
@@ -188,6 +313,7 @@ def scaled_low_rank_sum(
     min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled oplora
     inv_free: bool = True,
     alternating: bool = True,
+    sqrt: bool = False,
     return_grads: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
@@ -327,7 +453,6 @@ def scaled_low_rank_sum(
             weight_out_proj = weight_out_out - grad_out
             weight_out_t = weight_out_out
 
-    # TODO: remove return_grads later
     if return_grads:
         return weight_in_proj, weight_out_proj, grad_in, grad_out
     else:

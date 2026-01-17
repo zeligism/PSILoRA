@@ -865,7 +865,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         # TODO: removing debug info later
 
         # Gradient clipping
-        clip_grads_inplace = True  # TODO: hardcode this setting, clipping grads directly seems to be superior
+        clip_grads_inplace = True  # TODO: hardcode True, clipping grads directly seems to be superior
         if max_grad_norm > 0.0:
             clip_coef = self.clip_grads_(max_grad_norm, dont_clip=not clip_grads_inplace, use_metric=False, use_lora_norm=False)
             # XXX: experimental
@@ -995,7 +995,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     ],
                     coefficients=[1.0, -lr * (1.0 - beta1), -lr * beta1],
                     metrics=(metric_in, metric_out),
-                    precomputed_metric_inverses=precomputed_metric_inverses,
+                    # precomputed_metric_inverses=precomputed_metric_inverses,
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
                     inv_free=INV_FREE,
@@ -1008,42 +1008,40 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     shrinkage_type=self.defaults["quartic_kernel"],
                     shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
                 )
-                if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
-                    logger.info(f"[ScaledOPLoRA] SHRINKAGE: {shrink}")
 
                 # Update low-rank momentum, if any
                 if beta1 > 0.0:
                     self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
 
-            if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
-                if metric_in.ndim == 2:
-                    sv_in = torch.linalg.svdvals(metric_in)
-                    sv_out = torch.linalg.svdvals(metric_out)
-                    mean_in = torch.trace(metric_in).div(len(metric_in))
-                    mean_out = torch.trace(metric_out).div(len(metric_out))
-                else:
-                    sv_in = metric_in
-                    sv_out = metric_out
-                    mean_in = metric_in.mean()
-                    mean_out = metric_out.mean()
-                cond_in = (sv_in[0] / sv_in[-1].clamp_min(1e-12)).item() if sv_in.numel() > 0 else float("inf")
-                cond_out = (sv_out[0] / sv_out[-1].clamp_min(1e-12)).item() if sv_out.numel() > 0 else float("inf")
-                logger.info(
-                    f"[ScaledOPLoRA] step={group['step']:d} module={name} "
-                    f"mean_in={mean_in.item():.3e} "
-                    f"mean_out={mean_out.item():.3e} "
-                    f"cond_in={cond_in:.3e} cond_out={cond_out:.3e}",
-                )
+            # if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
+            #     if metric_in.ndim == 2:
+            #         sv_in = torch.linalg.svdvals(metric_in)
+            #         sv_out = torch.linalg.svdvals(metric_out)
+            #         mean_in = torch.trace(metric_in).div(len(metric_in))
+            #         mean_out = torch.trace(metric_out).div(len(metric_out))
+            #     else:
+            #         sv_in = metric_in
+            #         sv_out = metric_out
+            #         mean_in = metric_in.mean()
+            #         mean_out = metric_out.mean()
+            #     cond_in = (sv_in[0] / sv_in[-1].clamp_min(1e-12)).item() if sv_in.numel() > 0 else float("inf")
+            #     cond_out = (sv_out[0] / sv_out[-1].clamp_min(1e-12)).item() if sv_out.numel() > 0 else float("inf")
+            #     logger.info(
+            #         f"[ScaledOPLoRA] step={group['step']:d} module={name} "
+            #         f"mean_in={mean_in.item():.3e} "
+            #         f"mean_out={mean_out.item():.3e} "
+            #         f"cond_in={cond_in:.3e} cond_out={cond_out:.3e}",
+            #     )
 
         for name, param in self.other_parameters.items():
             adam_args_for_other_parameters = self.adam_args_for_other_parameters.copy()
             lr = adam_args_for_other_parameters.pop("lr", 1e-3)
             lr = lr * clip_coef if not clip_grads_inplace else lr
             sched =  group["lr"] / self.defaults["lr"]
-            # self.adam_step_(param, lr=sched * lr, **adam_args_for_other_parameters)
-            # TODO: add these options later in run_glue.py script
-            self.adam_step_(param, lr=sched * 1e-4)  # XXX
-            # self.sgd_step_(param, lr=sched * 1e-2, momentum=0.9)  # XXX
+            self.adam_step_(param, lr=sched * lr, **adam_args_for_other_parameters)
+            # XXX: These work well for MNLI
+            # self.adam_step_(param, lr=sched * 1e-4)
+            # self.sgd_step_(param, lr=sched * 1e-2, momentum=0.9)
 
         return loss
 
@@ -1067,28 +1065,23 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_in = self.state[weight_in]["metric"]
             metric_out = self.state[weight_out]["metric"]
 
-            # Compute EMA of K-FAC or Shampoo-like preconditioners
+            # Compute EMA of K-FAC or Shampoo preconditioners
             if group["kfac_metric"]:
-                GtG = input.T @ input / batch_size
-                GGt = grad_output.T @ grad_output * avg_factor
+                input_avg_factor = 1.0 / batch_size
+                GtG = input.T @ input
+                GGt = grad_output.T @ grad_output
             else:
-                GtG = input.T @ (grad_output @ grad_output.T) @ input * avg_factor
-                GGt = grad_output.T @ (input @ input.T) @ grad_output * avg_factor
-            metric_in.mul_(beta2).add_(GtG, alpha=1.0 - beta2)
-            metric_out.mul_(beta2).add_(GGt, alpha=1.0 - beta2)
+                input_avg_factor = avg_factor
+                GtG = input.T @ (grad_output @ grad_output.T) @ input
+                GGt = grad_output.T @ (input @ input.T) @ grad_output
+            metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
+            metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
 
             # Adding a damping term to the metrics is important
             eye_in = torch.eye(metric_in.shape[0]).to(metric_in)
             eye_out = torch.eye(metric_out.shape[0]).to(metric_out)
-            s_in = (metric_in.mean().sqrt() / metric_out.mean().sqrt()) ** 2
-            s_out = 1 / s_in
-            s_in = s_out = 1.0  # XXX
-            metric_in = metric_in.add(eye_in, alpha=group["damping"] * s_in)
-            metric_out = metric_out.add(eye_out, alpha=group["damping"] * s_out)
-            if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
-                logger.info(
-                    f"[ScaledOPLoRA] step={group['step']:d} module=METRICS, s_in={s_in}, s_out={s_out} "
-                )
+            metric_in = metric_in.add(eye_in, alpha=group["damping"])
+            metric_out = metric_out.add(eye_out, alpha=group["damping"])
             if group["sqrt_metric"]:
                 metric_in = sqrtm_newton_schulz(metric_in)
                 metric_out = sqrtm_newton_schulz(metric_out)
@@ -1100,14 +1093,18 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_out = self.state[weight_out]["metric"]
 
             # Diagonal metric: just use the diagonal of the outer product
-            assert group["kfac_metric"], "Diagonal metric only supports K-FAC metric"
-            metric_in.mul_(beta2).add_(input.square().sum(0), alpha=(1.0 - beta2) / batch_size)
-            metric_out.mul_(beta2).add_(grad_output.square().sum(0), alpha=(1.0 - beta2) * avg_factor)
-            s_in = metric_in.mean().sqrt() / metric_out.mean().sqrt()
-            s_out = 1 / s_in
-            s_in = s_out = 1.0  # XXX
-            metric_in = metric_in.add(group["damping"] * s_in)
-            metric_out = metric_out.add(group["damping"] * s_out)
+            if group["kfac_metric"]:
+                input_avg_factor = 1.0 / batch_size
+                GtG = input.square().sum(0)
+                GGt = grad_output.square().sum(0)
+            else:
+                input_avg_factor = avg_factor
+                GtG = (input * ((grad_output @ grad_output.T) @ input)).sum(dim=0)
+                GGt = (grad_output * ((input @ input.T) @ grad_output)).sum(dim=0)
+            metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
+            metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
+            metric_in = metric_in.add(group["damping"])
+            metric_out = metric_out.add(group["damping"])
             if group["sqrt_metric"]:
                 metric_in = metric_in.sqrt()
                 metric_out = metric_out.sqrt()

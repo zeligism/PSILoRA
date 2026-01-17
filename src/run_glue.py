@@ -124,6 +124,12 @@ class OPLoRATrainingArguments(TrainingArguments):
     oplora_beta2: float = field(
         default=0.999, metadata={"help": "OPLoRA's beta2 for scaled OPLoRA"}
     )
+    oplora_kfac_metric: bool = field(
+        default=False, metadata={"help": "Whether to use KFAC metric for scaled OPLoRA"}
+    )
+    learning_rate_for_non_lora: float = field(
+        default=5e-5, metadata={"help": "Learning rate for non-LoRA parameters (used with scaled OPLoRA)"}
+    )
     momentum: float = field(
         default=0.9, metadata={"help": "SGD's momentum"}
     )
@@ -694,11 +700,16 @@ def main():
             optimizer_kwargs.update({
                 "damping": training_args.oplora_damping,
                 "betas": (training_args.oplora_beta1, training_args.oplora_beta2),
-                "metric_type": "diagonal",
-                "kfac_metric": True,
-                "sqrt_metric": True,
+                "metric_type": "diagonal",  # TODO: make "lowrank" work!
+                "kfac_metric": training_args.oplora_kfac_metric,
+                "sqrt_metric": True,  # TODO: use fractional powers instead for extra tuning edge
                 "loss_reduction": "mean",
-                "adam_args_for_other_parameters": {},  # TODO
+                # TODO: make this more customizable, change "other_parameters" to "non_lora"
+                "adam_args_for_other_parameters": {
+                    "lr": training_args.learning_rate_for_non_lora,
+                    # "betas": (training_args.oplora_beta1, training_args.oplora_beta2),
+                    "weight_decay": training_args.weight_decay,
+                },
                 "quartic_kernel": "none",
             })
 

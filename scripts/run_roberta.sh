@@ -4,7 +4,7 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=2
+export CUDA_VISIBLE_DEVICES=0
 
 # Experiment configuration
 model=roberta
@@ -26,12 +26,16 @@ max_grad_norm=1.0
 lora_rank=8
 # OPLoRA params
 oplora_iters=1
-oplora_lmbd=0.01
+oplora_lmbd=1e-2  # XXX: min_lmbd in scaled
 # Scaled OPLoRA params
-lr=0.999991  # 1 = vanilla / 2 = fista
-oplora_damping=0.1
+# 1 = clip_coeff on in / 2 = clip inplace / 3 = naive momentum / 4 = naive momentum (no proj) / 5 = reprod / 6 = reprod (w/ proj) / 7 = reprod (0.2 decay) / 8 = reprod (0.2 decay in momentum) / 9 = reprod, scaled
+# 81 = reprod / 82 = metric / 83 = no metric / 4 = sgd for others / 5 = adamw for others tuned / 6 = sim / 7 = slightly adjusted sgd / 8 = alt / 9 = sim + adam
+lr=0.9993  # 2 = shampoo 1/2 / 3 = shampoo 1/4
+oplora_damping=1e-1
 oplora_beta1=0.9
 oplora_beta2=0.99
+oplora_kfac_metric=true
+lr_for_non_lora=1e-4
 
 # SVDLoRA + AdamW
 # optim=adamw
@@ -166,9 +170,13 @@ elif [[ $lora == "oplora_scaled" ]]; then
     --oplora_lmbd $oplora_lmbd \
     --oplora_damping $oplora_damping \
     --oplora_beta1 $oplora_beta1 \
-    --oplora_beta2 $oplora_beta2
+    --oplora_beta2 $oplora_beta2 \
+    --learning_rate_for_non_lora $lr_for_non_lora
   )
-  lora_id="oplora_scaled(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd}_damping=${oplora_damping}_beta1=${oplora_beta1}_beta2=${oplora_beta2})"
+  if [[ $oplora_kfac_metric == "true" ]]; then
+    cmd+=(--oplora_kfac_metric)
+  fi
+  lora_id="oplora_scaled(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd}_damping=${oplora_damping}_beta1=${oplora_beta1}_beta2=${oplora_beta2}_kfac=${oplora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(
