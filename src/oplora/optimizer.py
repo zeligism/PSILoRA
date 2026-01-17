@@ -44,7 +44,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         # The beautiful technique "sketch_centered" is only better than "sketch", unfortunately.
         # I'm keeping the implementation intact for the interested reader.
         self.num_grad_accumulated = 0
-        self.accumulated_vectors_limit = 2 ** 14  # to limit memory usage
+        self.accumulated_vectors_limit = 2 ** 24 #2 ** 14  # to limit memory usage
         self.loss_reduction = "mean"
         self.grad_compression_ratio = 0.5
         self.grad_compression_method = "none"  # "none", "lorsum", "sample_idx", "sketch", "sketch_centered"
@@ -139,6 +139,13 @@ class OPLoraOptimizerBase(optim.Optimizer):
 
             # Compress vectors after accumulation
             if self.num_grad_accumulated > 1:
+                if self.grad_compression_method == "lorsum":
+                    _lorsum_args={
+                            "num_iters": self.defaults["lookahead_iters"],
+                            "lmbd": self.defaults["lr"] * self.defaults["lmbd"],
+                        }
+                else:
+                    _lorsum_args={}
                 self.inputs[module], self.grad_outputs[module] = (
                     self._compress_grad_factors(
                         self.inputs[module],
@@ -146,10 +153,11 @@ class OPLoraOptimizerBase(optim.Optimizer):
                         # Assuming a budget of batch_size TODO: What should we use here?
                         ratio=self._cached_batch_size,
                         # ratio=self.grad_compression_ratio,
-                        lorsum_args={
-                            "num_iters": self.defaults["lookahead_iters"],
-                            "lmbd": self.defaults["lr"] * self.defaults["lmbd"],
-                        },
+                        lorsum_args=_lorsum_args,
+                        #{
+                        #    "num_iters": self.defaults["lookahead_iters"],
+                        #    "lmbd": self.defaults["lr"] * self.defaults["lmbd"],
+                        #},
                         method=self.grad_compression_method,
                     )
                 )
@@ -718,17 +726,22 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         lookahead_iters: int = 1,
         lmbd: float = 0.01,
         betas: float = (0.9, 0.999),
+        momentum: float = 0.0,
+        dampening: float = 0.0,
         damping: float = 0.1,
         max_grad_norm: float = 0.0,
         metric_type: str = "lowrank",
         init_metric_scale: float = 1.0,
         kfac_metric: bool = True,
+        two_level_kfac: bool = False,
         sqrt_metric: bool = False,
         loss_reduction: str = "mean",
         rank_multiplier: float = RANK_MULTIPLIER,
         start_precondition_step: int = 0,
         adam_args_for_other_parameters: dict = {},
+        sgd_args_for_other_parameters: dict = {},
         quartic_kernel: str = "none",
+        other_parameters_adam: bool = True,
     ) -> None:
         # sanity checks
         assert lr > 0.0
@@ -740,24 +753,35 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             lookahead_iters=lookahead_iters,
             lmbd=lmbd,
             betas=betas,
+            momentum=momentum,
+            dampening=dampening, #for other params sgd
             damping=damping,
             max_grad_norm=max_grad_norm,
             metric_type=metric_type,
             init_metric_scale=init_metric_scale,
             kfac_metric=kfac_metric,
+            two_level_kfac=two_level_kfac,
             sqrt_metric=sqrt_metric,
             loss_reduction=loss_reduction,
             rank_multiplier=rank_multiplier,
             start_precondition_step=start_precondition_step,
             quartic_kernel=quartic_kernel,
+            other_parameters_adam=other_parameters_adam,
         )
         super().__init__(model, defaults)
-        # adam's scale is different, don't rely on the same lr for kfac scale
-        adam_args_for_other_parameters.setdefault("lr", 1e-3)
-        adam_args_for_other_parameters.setdefault("betas", (0.9, 0.999))
-        adam_args_for_other_parameters.setdefault("eps", 1e-8)
-        adam_args_for_other_parameters.setdefault("weight_decay", 0.0)
-        self.adam_args_for_other_parameters = adam_args_for_other_parameters
+        if other_parameters_adam:
+            # adam's scale is different, don't rely on the same lr for kfac scale
+            adam_args_for_other_parameters.setdefault("lr", 1e-3)
+            adam_args_for_other_parameters.setdefault("betas", (0.9, 0.999))
+            adam_args_for_other_parameters.setdefault("eps", 1e-8)
+            adam_args_for_other_parameters.setdefault("weight_decay", 0.0)
+            self.adam_args_for_other_parameters = adam_args_for_other_parameters
+        else:
+            sgd_args_for_other_parameters.setdefault("lr", lr)
+            sgd_args_for_other_parameters.setdefault("momentum", momentum)
+            sgd_args_for_other_parameters.setdefault("dampening", dampening)
+            sgd_args_for_other_parameters.setdefault("weight_decay", 0.0)
+            self.sgd_args_for_other_parameters = sgd_args_for_other_parameters        
 
     def _init_buffers(self, weight_in, weight_out):
         pstate_in = self.state[weight_in]
@@ -885,15 +909,21 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     trace_out = metric_out.sum()
                 cond_in = (sv_in[0] / sv_in[-1].clamp_min(1e-12)).item() if sv_in.numel() > 0 else float("inf")
                 cond_out = (sv_out[0] / sv_out[-1].clamp_min(1e-12)).item() if sv_out.numel() > 0 else float("inf")
+                '''
                 logger.info(
                     f"[ScaledOPLoRA] step={group['step']:d} module={name} "
                     f"trace_in={trace_in.div(len(metric_in)).item():.3e} "
                     f"trace_out={trace_out.div(len(metric_out)).item():.3e} "
                     f"cond_in={cond_in:.3e} cond_out={cond_out:.3e}",
                 )
-
-        for name, param in self.other_parameters.items():
-            self.adam_step_(param, **self.adam_args_for_other_parameters)
+                '''
+        if not group["other_parameters_adam"]:
+            # SGD + momentum step for other parameters
+            for name, param in self.other_parameters.items():
+                self.sgd_step_(param, **self.sgd_args_for_other_parameters)
+        else:
+            for name, param in self.other_parameters.items():
+                self.adam_step_(param, **self.adam_args_for_other_parameters)
 
         return loss
 
@@ -907,6 +937,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
         group = self.param_groups[0]
         _, beta2 = group["betas"]
+        if group["two_level_kfac"]:
+            beta2 = min(beta2, 1 - 1 / (group["step"] + 1))
         batch_size = input.shape[0]
         avg_factor = 1.0 / batch_size if group["loss_reduction"] == "sum" else batch_size
 
@@ -943,11 +975,19 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             assert group["kfac_metric"], "Diagonal metric only supports K-FAC metric"
             metric_in.mul_(beta2).add_(input.square().sum(0), alpha=(1.0 - beta2) / batch_size)
             metric_out.mul_(beta2).add_(grad_output.square().sum(0), alpha=(1.0 - beta2) * avg_factor)
-            metric_in = metric_in.add(group["damping"])
-            metric_out = metric_out.add(group["damping"])
-            if group["sqrt_metric"]:
-                metric_in = metric_in.sqrt()
-                metric_out = metric_out.sqrt()
+            if group["two_level_kfac"]:
+                if group["sqrt_metric"]:
+                    metric_in = metric_in.sqrt()
+                    metric_out = metric_out.sqrt()
+                s = metric_in.mean().sqrt() / metric_out.mean().sqrt()
+                metric_in = metric_in.add(group["damping"] * s)
+                metric_out = metric_out.add(group["damping"] / s)                
+            else:
+                metric_in = metric_in.add(group["damping"])
+                metric_out = metric_out.add(group["damping"])
+                if group["sqrt_metric"]:
+                    metric_in = metric_in.sqrt()
+                    metric_out = metric_out.sqrt()
 
             # Unnecessary but consistent with dense metric
             # return torch.diag(metric_in), torch.diag(metric_out)

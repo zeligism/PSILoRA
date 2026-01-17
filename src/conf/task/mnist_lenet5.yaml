@@ -1,7 +1,7 @@
 name: mnist_lenet5
 
 default_hyperparams:
-  num_epochs: 20
+  num_epochs: 100
   lr: 0.01
   momentum: 0.9
   batch_size: 64

@@ -1,7 +1,7 @@
 name: cifar10_patchmlp
 
 default_hyperparams:
-  num_epochs: 20
+  num_epochs: 100 #50 #20
   lr: 0.01
   momentum: 0.9
   batch_size: 64

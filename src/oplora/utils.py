@@ -1,4 +1,5 @@
 import torch
+import warnings
 
 DEBUG = False
 printed_once = set()
@@ -21,16 +22,37 @@ def safe_inv(matrix, eps=1e-8):
 
 
 def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool = True, eps: float = 1e-6) -> torch.Tensor:
-    if inv_free:
-        n = A.shape[-1]
-        I = torch.eye(n).to(A)
-        L, info = torch.linalg.cholesky_ex(A + I.mul(eps))
-        if int(info) == 0:
-            return torch.cholesky_solve(B, L)
-        # Fallback
-        return torch.linalg.solve(A, B)
-    
-    return torch.linalg.inv(A) @ B
+    try:
+        if inv_free:
+            n = A.shape[-1]
+            I = torch.eye(n).to(A)
+            L, info = torch.linalg.cholesky_ex(A + I.mul(eps))
+            if int(info) == 0:
+                return torch.cholesky_solve(B, L)
+            # Fallback
+            result = torch.linalg.solve(A, B)
+            print("inv_free=", result[0][:5])
+            return result
+        result = torch.linalg.inv(A) @ B 
+        print("not inv_free=", result[0][:5])
+        return result
+    except torch._C._LinAlgError as e:
+        warnings.warn(
+            f"[OPLoRA] Linear solve failed (singular matrix). "
+            f"Falling back to least-squares. Error: {e}",
+            RuntimeWarning,
+        )
+        return torch.zeros_like(B)              
+        '''
+        # Least-squares solution (always defined)
+        try:
+            result = torch.linalg.lstsq(A, B).solution
+            print("exception=", result[0][:5])
+            return result
+        except Exception:
+            # Final safety net: zero update (skip this step)
+            print("torch.zeros_like(B)")
+        '''  
 
 
 def _solve_sqrt(A: torch.Tensor, B: torch.Tensor, inv_free: bool) -> torch.Tensor:

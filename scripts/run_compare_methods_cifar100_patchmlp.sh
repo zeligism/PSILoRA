@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Train on CIFAR-100 dataset with PatchMLP
-
+export CUDA_VISIBLE_DEVICES=3
 set -euo pipefail
 
 # Experiment configuration
@@ -23,34 +23,46 @@ OPLORA_8_ARGS="method=lora optimizer=oplora oplora_iters=8 lr=0.01"
 OPLORA_PROJ_1_ARGS="method=lora optimizer=oplora_proj oplora_iters=1 lr=0.01"
 OPLORA_PROJ_2_ARGS="method=lora optimizer=oplora_proj oplora_iters=2 lr=0.01"
 OPLORA_PROJ_8_ARGS="method=lora optimizer=oplora_proj oplora_iters=8 lr=0.01"
+SCALED_OPLORA_1_ARGS="method=lora optimizer=scaled_oplora oplora_iters=1"
+SCALED_OPLORA_2_ARGS="method=lora optimizer=scaled_oplora oplora_iters=2"
+SCALED_OPLORA_8_ARGS="method=lora optimizer=scaled_oplora oplora_iters=8"
 
 # Loops
-SEEDS=(0 1 2)
+SEEDS=(0 1 2)  #0 4
+DAMPINGs=(0.1 0.05 0.01) #(1.0 0.1 0.01 0.001) #(10.0 1.0 0.1) # 10.0 
+LRs=(0.02 0.01 0.005 0.001) #0.02 0.01(0.5 0.2 0.1 0.05 0.02 0.01 0.005) #(1.0 0.5 0.2 0.1 0.05 0.02) #   
 METHODS=(
-  "${SVDLORA_ARGS}"
-  "${FULL_SGD_ARGS}"
-  "${FULL_ADAM_ARGS}"
-  "${LORA_SGD_ARGS}"
-  "${LORA_ADAM_ARGS}"
-  "${PRECOND_LORA_SGD_ARGS}"
-  "${PRECOND_LORA_ADAM_ARGS}"
-  "${OPLORA_1_ARGS}"
-  "${OPLORA_2_ARGS}"
-  "${OPLORA_8_ARGS}"
-  "${OPLORA_PROJ_1_ARGS}"
-  "${OPLORA_PROJ_2_ARGS}"
-  "${OPLORA_PROJ_8_ARGS}"
+#  "${SVDLORA_ARGS}"
+#  "${FULL_SGD_ARGS}"
+#  "${FULL_ADAM_ARGS}"
+#  "${LORA_SGD_ARGS}"
+#  "${LORA_ADAM_ARGS}"
+#  "${PRECOND_LORA_SGD_ARGS}"
+#  "${PRECOND_LORA_ADAM_ARGS}"
+#  "${OPLORA_1_ARGS}"
+#  "${OPLORA_2_ARGS}"
+#  "${OPLORA_8_ARGS}"
+#  "${OPLORA_PROJ_1_ARGS}"
+#  "${OPLORA_PROJ_2_ARGS}"
+#  "${OPLORA_PROJ_8_ARGS}"
+#  "${SCALED_OPLORA_1_ARGS}"
+  "${SCALED_OPLORA_2_ARGS}"
+#  "${SCALED_OPLORA_8_ARGS}"
 )
 
 # Run experiments
 for seed in "${SEEDS[@]}"; do
   for METHOD_ARGS in "${METHODS[@]}"; do
-    echo "========================================"
-    echo "Running seed=${seed} with method args: ${METHOD_ARGS}"
-    CMD="${RUN_CMD} seed=${seed} experiment=${EXPERIMENT} task=${TASK} ${METHOD_ARGS} ${EXTRA_ARGS} continue_training=true"
-    echo "+ ${CMD}"
-    eval "${CMD}"
-    echo "Finished seed=${seed} with method args: ${METHOD_ARGS}"
-    echo "----------------------------------------"
+    for damping in "${DAMPINGs[@]}"; do
+      for lr in "${LRs[@]}"; do
+        echo "========================================"
+        echo "Running seed=${seed} with method args: ${METHOD_ARGS}"
+        CMD="${RUN_CMD} seed=${seed} experiment=${EXPERIMENT} task=${TASK} ${METHOD_ARGS} lr=${lr} oplora_damping=${damping} two_level_kfac=true ${EXTRA_ARGS} continue_training=true" #     oplora_betas.0=0.0 oplora_betas.1=0.9 
+        echo "+ ${CMD}"
+        eval "${CMD}"
+        echo "Finished seed=${seed} with method args: ${METHOD_ARGS}"
+        echo "----------------------------------------"
+      done
+    done
   done
 done

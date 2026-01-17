@@ -47,6 +47,8 @@ oplora_lmbd: 1e-3
 oplora_damping: 0.1
 oplora_betas: [0.9, 0.999]
 oplora_rank_mult: 1
+two_level_kfac: false
+other_parameters_adam: true
 
 device:
   _target_: src.utils.init_device
