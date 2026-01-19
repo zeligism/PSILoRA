@@ -235,22 +235,22 @@ def scaled_low_rank_sum(
         ]
     pfactors = [None] + pfactors  # add dummy for the first factor to match length
 
-    if metric_in.ndim == 1:
-        sfactors = [
-            (
-                factor_in * metric_in.view(1, -1),
-                metric_out.view(-1, 1) * factor_out,
-            )
-            for factor_in, factor_out in factors
-        ]
-    else:
-        sfactors = [
-            (
-                factor_in @ metric_in,
-                metric_out @ factor_out,
-            )
-            for factor_in, factor_out in factors
-        ]
+    # if metric_in.ndim == 1:
+    #     sfactors = [
+    #         (
+    #             factor_in * metric_in.view(1, -1),
+    #             metric_out.view(-1, 1) * factor_out,
+    #         )
+    #         for factor_in, factor_out in factors
+    #     ]
+    # else:
+    #     sfactors = [
+    #         (
+    #             factor_in @ metric_in,
+    #             metric_out @ factor_out,
+    #         )
+    #         for factor_in, factor_out in factors
+    #     ]
 
     # --- Main loop --- #
     weight_in_out, weight_out_out =  weight_in_t, weight_out_t
@@ -267,7 +267,7 @@ def scaled_low_rank_sum(
             for i in range(1, len(coefficients)):
                 pfactor_in, _ = pfactors[i]
                 _, factor_out = factors[i]
-                _, sfactor_out = sfactors[i]
+                # _, sfactor_out = sfactors[i]
                 pivot.add_(
                     (weight_out_t.T @ factor_out) @ pfactor_in,
                     alpha=coefficients[i]
@@ -293,7 +293,7 @@ def scaled_low_rank_sum(
             for i in range(1, len(coefficients)):
                 _, pfactor_out = pfactors[i]
                 factor_in, _ = factors[i]
-                sfactor_in, _ = sfactors[i]
+                # sfactor_in, _ = sfactors[i]
                 pivot.add_(
                     pfactor_out @ (factor_in @ weight_in_t.T),
                     alpha=coefficients[i]
