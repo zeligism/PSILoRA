@@ -389,7 +389,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
     ) -> None:
         # sanity checks
         assert lr > 0.0
-        assert lookahead_iters >= 1
+        assert lookahead_iters >= 0
         assert lmbd >= 0.0
 
         defaults = dict(
@@ -635,7 +635,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
     ) -> None:
         # sanity checks
         assert lr > 0.0
-        assert lookahead_iters >= 1
+        assert lookahead_iters >= 0
         assert lmbd >= 0.0
         defaults = dict(
             lr=lr,
@@ -783,7 +783,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
     ) -> None:
         # sanity checks
         assert lr > 0.0
-        assert lookahead_iters >= 1
+        assert lookahead_iters >= 0
         assert lmbd >= 0.0
         assert metric_type in self.METRIC_TYPES
         defaults = dict(
@@ -914,7 +914,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     pass  # TODO: delete stats?
                 continue
 
+            # How to compute lmbd? Make it scaled with lr
             lmbd = group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"]
+            lmbd = max(lmbd, 1e-3)  # don't make it go too small TODO: make into arg
             if SCALED_OPLORA_MOMENTUM_MODE == "fista":
                 pstate_in = self.state[weight_in]
                 pstate_out = self.state[weight_out]
@@ -999,7 +1001,6 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
                     inv_free=INV_FREE,
-                    alternating=False,  # TODO: make this into an option
                 )
 
                 shrink = copy_update_and_maybe_shrink_(
@@ -1039,9 +1040,6 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             lr = lr * clip_coef if not clip_grads_inplace else lr
             sched =  group["lr"] / self.defaults["lr"]
             self.adam_step_(param, lr=sched * lr, **adam_args_for_other_parameters)
-            # XXX: These work well for MNLI
-            # self.adam_step_(param, lr=sched * 1e-4)
-            # self.sgd_step_(param, lr=sched * 1e-2, momentum=0.9)
 
         return loss
 
@@ -1352,7 +1350,7 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
     ) -> None:
         # sanity checks
         assert lr > 0.0
-        assert lookahead_iters >= 1
+        assert lookahead_iters >= 0
         assert lmbd >= 0.0
 
         defaults = dict(
@@ -1479,7 +1477,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
     ) -> None:
         # sanity checks
         assert lr > 0.0
-        assert lookahead_iters >= 1
+        assert lookahead_iters >= 0
         assert lmbd >= 0.0
         assert rank_multiplier == 1.0, "OPLoraOptimizerVR only supports rank_multiplier=1.0 for now."
 

@@ -117,7 +117,6 @@ def low_rank_sum(
     lmbd_out: float = 0.0,  # TODO: remove
     tol: float = 0.0,  # TODO: test
     inv_free: bool = True,
-    alternating: bool = True,
     is_prox: bool = True,
     normalize_coefficients: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -128,6 +127,12 @@ def low_rank_sum(
 
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+
+    if num_iters == 0:
+        num_iters = 1
+        alternating = False
+    else:
+        alternating = True
 
     # XXX: questionable addition
     if normalize_coefficients:
@@ -185,15 +190,18 @@ def scaled_low_rank_sum(
     start_turn: str = "in",
     num_iters: int = 1,
     lmbd: float = 0.0,
-    min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled oplora
     inv_free: bool = True,
-    alternating: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
-    lmbd = max(lmbd, min_lmbd)
     lmbd_in = lmbd_out = lmbd
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+
+    if num_iters == 0:
+        num_iters = 1
+        alternating = False
+    else:
+        alternating = True
 
     # Pay extra attention to the _t suffix, these are the lookahead weights
     weight_in, weight_out = factors[0]
@@ -257,11 +265,11 @@ def scaled_low_rank_sum(
             # Compute update
             pivot = weight_in.mul(lmbd_in) + (sweight_out_t.T @ weight_out) @ weight_in
             for i in range(1, len(coefficients)):
-                # factor_in, factor_out = factors[i]
                 pfactor_in, _ = pfactors[i]
+                _, factor_out = factors[i]
                 _, sfactor_out = sfactors[i]
                 pivot.add_(
-                    (weight_out_t.T @ sfactor_out) @ pfactor_in,
+                    (weight_out_t.T @ factor_out) @ pfactor_in,
                     alpha=coefficients[i]
                 )
             # Precondition
@@ -283,11 +291,11 @@ def scaled_low_rank_sum(
             # Compute update
             pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ sweight_in_t.T)
             for i in range(1, len(coefficients)):
-                # factor_in, factor_out = factors[i]
                 _, pfactor_out = pfactors[i]
+                factor_in, _ = factors[i]
                 sfactor_in, _ = sfactors[i]
                 pivot.add_(
-                    pfactor_out @ (sfactor_in @ weight_in_t.T),
+                    pfactor_out @ (factor_in @ weight_in_t.T),
                     alpha=coefficients[i]
                 )
             # Precondition
@@ -312,7 +320,6 @@ def _scaled_low_rank_sum_debug(
     lmbd: float = 0.0,
     min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled oplora
     inv_free: bool = True,
-    alternating: bool = True,
     sqrt: bool = False,
     return_grads: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -321,6 +328,12 @@ def _scaled_low_rank_sum_debug(
     lmbd_in = lmbd_out = lmbd
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+
+    if num_iters == 0:
+        num_iters = 1
+        alternating = False
+    else:
+        alternating = True
 
     # Pay extra attention to the _t suffix, these are the lookahead weights
     weight_in, weight_out = factors[0]
