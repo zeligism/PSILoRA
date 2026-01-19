@@ -4,7 +4,7 @@
 
 # Environment setup
 export TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=7
 
 # Experiment configuration
 model=roberta
@@ -25,17 +25,19 @@ max_grad_norm=1.0
 # LoRA
 lora_rank=8
 # OPLoRA params
-oplora_iters=1
-oplora_lmbd=1e-2  # XXX: min_lmbd in scaled
+oplora_iters=0
+oplora_lmbd=1e-2
 # Scaled OPLoRA params
-# 1 = clip_coeff on in / 2 = clip inplace / 3 = naive momentum / 4 = naive momentum (no proj) / 5 = reprod / 6 = reprod (w/ proj) / 7 = reprod (0.2 decay) / 8 = reprod (0.2 decay in momentum) / 9 = reprod, scaled
-# 81 = reprod / 82 = metric / 83 = no metric / 4 = sgd for others / 5 = adamw for others tuned / 6 = sim / 7 = slightly adjusted sgd / 8 = alt / 9 = sim + adam
-lr=0.9993  # 2 = shampoo 1/2 / 3 = shampoo 1/4
+lr=2.0
 oplora_damping=1e-1
 oplora_beta1=0.9
 oplora_beta2=0.99
-oplora_kfac_metric=true
+oplora_kfac_metric=false
 lr_for_non_lora=1e-4
+
+# 996
+# TODO: test removing the red term from the scaled oplora update and do more iters
+#
 
 # SVDLoRA + AdamW
 # optim=adamw
