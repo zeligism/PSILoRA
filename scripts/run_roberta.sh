@@ -28,16 +28,13 @@ lora_rank=8
 oplora_iters=0
 oplora_lmbd=1e-2
 # Scaled OPLoRA params
-lr=10.0
+lr=5.0
 oplora_damping=1e-1
 oplora_beta1=0.9
 oplora_beta2=0.99
 oplora_kfac_metric=true
+oplora_metric_power=0.5
 lr_for_non_lora=1e-4
-
-# 996
-# TODO: test removing the red term from the scaled oplora update and do more iters
-#
 
 # SVDLoRA + AdamW
 # optim=adamw
@@ -173,12 +170,13 @@ elif [[ $lora == "oplora_scaled" ]]; then
     --oplora_damping $oplora_damping \
     --oplora_beta1 $oplora_beta1 \
     --oplora_beta2 $oplora_beta2 \
+    --oplora_metric_power $oplora_metric_power \
     --learning_rate_for_non_lora $lr_for_non_lora
   )
   if [[ $oplora_kfac_metric == "true" ]]; then
     cmd+=(--oplora_kfac_metric)
   fi
-  lora_id="oplora_scaled(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd}_damping=${oplora_damping}_beta1=${oplora_beta1}_beta2=${oplora_beta2}_kfac=${oplora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
+  lora_id="oplora_scaled(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd}_damping=${oplora_damping}_beta1=${oplora_beta1}_beta2=${oplora_beta2}_metricpow=${oplora_metric_power}_kfac=${oplora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(

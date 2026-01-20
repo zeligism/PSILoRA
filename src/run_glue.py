@@ -127,6 +127,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     oplora_kfac_metric: bool = field(
         default=False, metadata={"help": "Whether to use KFAC metric for scaled OPLoRA"}
     )
+    oplora_metric_power: float = field(
+        default=0.5, metadata={"help": "Fractional power for scaled OPLoRA metric (0 to 1)"}
+    )
     learning_rate_for_non_lora: float = field(
         default=5e-5, metadata={"help": "Learning rate for non-LoRA parameters (used with scaled OPLoRA)"}
     )
@@ -702,7 +705,7 @@ def main():
                 "betas": (training_args.oplora_beta1, training_args.oplora_beta2),
                 "metric_type": "diagonal",  # TODO: make "lowrank" work!
                 "kfac_metric": training_args.oplora_kfac_metric,
-                "sqrt_metric": True,  # TODO: use fractional powers instead for extra tuning edge
+                "metric_power": training_args.oplora_metric_power,
                 "loss_reduction": "mean",
                 # TODO: make this more customizable, change "other_parameters" to "non_lora"
                 "adam_args_for_other_parameters": {

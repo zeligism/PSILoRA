@@ -28,6 +28,17 @@ SCALED_OPLORA_LOG_FREQ = 250
 SCALED_OPLORA_MOMENTUM_MODE = "normal"  # "normal", "fista", "naive"
 
 
+def _apply_matrix_metric_power(metric: torch.Tensor, power: float) -> torch.Tensor:
+    if power == 1.0:
+        return metric
+    if power == 0.5:
+        return sqrtm_newton_schulz(metric)
+    metric_sym = 0.5 * (metric + metric.T)
+    eigenvalues, eigenvectors = torch.linalg.eigh(metric_sym)
+    eigenvalues = eigenvalues.clamp_min(1e-12).pow(power)
+    return (eigenvectors * eigenvalues.unsqueeze(0)) @ eigenvectors.T
+
+
 class OPLoraOptimizerBase(optim.Optimizer):
     def __init__(self, model, defaults):
 
@@ -65,7 +76,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 # Remove from other parameters
                 weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
                 other_parameters_set -= set([weight_in, weight_out])
-                self._init_buffers(weight_in, weight_out)  # XXX: remove, init at first step
+                self._init_buffers(weight_in, weight_out)  # TODO: remove, init at first step
             else:
                 logger.debug(f"Skipping non-LoRA module: {name}")
 
@@ -78,7 +89,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
 
     @staticmethod
     def _is_lora_module(module):
-        # XXX: This is a hack to identify LoRA modules. Is there a better way?
+        # HACK: This is a hack to identify LoRA modules. Is there a better way?
         return hasattr(module, 'lora_A') and hasattr(module, 'lora_B')
 
     @staticmethod
@@ -239,16 +250,16 @@ class OPLoraOptimizerBase(optim.Optimizer):
             grad_output = self.grad_outputs.get(module, None)
             if input is None or grad_output is None:
                 continue
-            # XXX
             group = self.param_groups[0]
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
             if use_metric:
+                # XXX: experimental
                 assert group["metric_type"] == "diagonal"
                 metric_in = self.state[weight_in]["metric"]
                 metric_out = self.state[weight_out]["metric"]
-                if group["sqrt_metric"]:
-                    metric_in = metric_in.sqrt()
-                    metric_out = metric_out.sqrt()
+                metric_power = group["metric_power"]
+                metric_in = metric_in.pow(metric_power)
+                metric_out = metric_out.pow(metric_power)
                 metric_in = metric_in.add(group["damping"])
                 metric_out = metric_out.add(group["damping"])
                 input_cov = torch.sum(input.square() * metric_in.pow(-1).view(1, -1), dim=1)
@@ -377,12 +388,12 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # XXX: remove this?
+        lmbd_momentum: float | None = None,  # TODO: remove this?
         momentum: float = 0.0,
-        dampening: float = 0.0,  # XXX: might not be necessary
+        dampening: float = 0.0,  # TODO: might not be necessary
         use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
         rank_multiplier: float = RANK_MULTIPLIER,
-        start_turn: str = "in",  # XXX: might not be necessary
+        start_turn: str = "in",
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict = {},
         quartic_kernel: str = "none",  # "none", "scalar_quartic", "gram_quartic"
@@ -772,20 +783,21 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         metric_type: str = "lowrank",
         init_metric_scale: float = 1.0,
         kfac_metric: bool = True,
-        sqrt_metric: bool = False,
+        metric_power: float = 1.0,
         loss_reduction: str = "mean",
         rank_multiplier: float = RANK_MULTIPLIER,
         start_precondition_step: int = 0,
         adam_args_for_other_parameters: dict = {},
         quartic_kernel: str = "none",
         quartic_kernel_kwargs: dict = {},
-        beta2_warmup: bool = False,  # XXX: experimental
+        beta2_warmup: bool = False,
     ) -> None:
         # sanity checks
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert lmbd >= 0.0
         assert metric_type in self.METRIC_TYPES
+        assert 0.0 <= metric_power <= 1.0
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
@@ -796,7 +808,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_type=metric_type,
             init_metric_scale=init_metric_scale,
             kfac_metric=kfac_metric,
-            sqrt_metric=sqrt_metric,
+            metric_power=metric_power,
             loss_reduction=loss_reduction,
             rank_multiplier=rank_multiplier,
             start_precondition_step=start_precondition_step,
@@ -916,7 +928,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
             # How to compute lmbd? Make it scaled with lr
             lmbd = group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"]
-            lmbd = max(lmbd, 1e-3)  # don't make it go too small TODO: make into arg
+            lmbd = max(lmbd, 1e-5)  # don't make it go too small
+
             if SCALED_OPLORA_MOMENTUM_MODE == "fista":
                 pstate_in = self.state[weight_in]
                 pstate_out = self.state[weight_out]
@@ -966,7 +979,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                     # metrics=(metric_in, metric_out),
                     metrics=(torch.ones_like(metric_in), torch.ones_like(metric_out)),
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=lmbd,  # XXX
+                    lmbd=lmbd,
                     inv_free=INV_FREE,
                     alternating=True,
                     return_grads=True,
@@ -1080,9 +1093,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             eye_out = torch.eye(metric_out.shape[0]).to(metric_out)
             metric_in = metric_in.add(eye_in, alpha=group["damping"])
             metric_out = metric_out.add(eye_out, alpha=group["damping"])
-            if group["sqrt_metric"]:
-                metric_in = sqrtm_newton_schulz(metric_in)
-                metric_out = sqrtm_newton_schulz(metric_out)
+            metric_power = group["metric_power"]
+            metric_in = __apply_matrix_metric_power(metric_in, metric_power)
+            metric_out = __apply_matrix_metric_power(metric_out, metric_power)
 
             return metric_in, metric_out
 
@@ -1103,16 +1116,16 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
             metric_in = metric_in.add(group["damping"])
             metric_out = metric_out.add(group["damping"])
-            if group["sqrt_metric"]:
-                metric_in = metric_in.sqrt()
-                metric_out = metric_out.sqrt()
+            metric_power = group["metric_power"]
+            metric_in = metric_in.pow(metric_power)
+            metric_out = metric_out.pow(metric_power)
 
             return metric_in, metric_out
 
         elif group["metric_type"] == "lowrank":
             # Low-rank metric: use a low-rank approximation of the K-FAC metric
             assert group["kfac_metric"], "Low-rank metric only supports K-FAC metric"
-            assert not group["sqrt_metric"], "Low-rank metric does not support sqrt_metric"
+            assert group["metric_power"] == 1.0, "Low-rank metric does not support metric_power"
 
             metric_in_A, metric_in_B = self.state[weight_in]["metric_A"], self.state[weight_in]["metric_B"]
             metric_out_A, metric_out_B = self.state[weight_out]["metric_A"], self.state[weight_out]["metric_B"]
@@ -1161,12 +1174,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             # Adding a damping term to the metrics is important
             eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
             eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
-            if group["sqrt_metric"]:
-                metric_in = sqrtm_newton_schulz(metric_in.add(eye_in ** 2))
-                metric_out = sqrtm_newton_schulz(metric_out.add(eye_out ** 2))
-            else:
-                metric_in = metric_in.add(eye_in)
-                metric_out = metric_out.add(eye_out)
+            metric_in = metric_in.add(eye_in)
+            metric_out = metric_out.add(eye_out)
 
             # Woodbury -> (U V^T + lmbd I)^-1 = lmbd^-1 (I - U (lmbd I + V^T U)^-1 V^T)
             def metric_inv_from_sqrt(U, Vt: torch.Tensor) -> torch.Tensor:
@@ -1338,12 +1347,12 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # XXX: remove this?
+        lmbd_momentum: float | None = None,  # TODO: remove this?
         momentum: float = 0.0,
-        dampening: float = 0.0,  # XXX: might not be necessary
+        dampening: float = 0.0,  # TODO: might not be necessary
         use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
         rank_multiplier: float = RANK_MULTIPLIER,
-        start_turn: str = "in",  # XXX: might not be necessary
+        start_turn: str = "in",
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict = {},
         quartic_kernel: str = "scalar",
@@ -1464,12 +1473,12 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # XXX: remove this?
+        lmbd_momentum: float | None = None,  # TODO: remove this?
         momentum: float = 0.0,
-        dampening: float = 0.0,  # XXX: might not be necessary
+        dampening: float = 0.0,  # TODO: might not be necessary
         use_momentum_residual: bool = USE_MOMENTUM_RESIDUAL,
         rank_multiplier: float = RANK_MULTIPLIER,
-        start_turn: str = "in",  # XXX: might not be necessary
+        start_turn: str = "in",
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict = {},
         which_vr: str = "mars",  # "storm" or "mars"
