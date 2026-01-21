@@ -1,21 +1,29 @@
 import torch
 
 DEBUG = False
-printed_once = set()
+_PRINTED_MSGS = set()
+
+LORSUM_DTYPE = torch.float32
+
+
+def _to_dtype(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype == LORSUM_DTYPE:
+        return t
+    return t.to(dtype=LORSUM_DTYPE)
 
 
 def safe_inv(matrix, eps=1e-8):
     try:
         matrix_inv = torch.linalg.inv(matrix)
     except torch._C._LinAlgError:
-        global printed_once
+        global _PRINTED_MSGS
         from logging import warning
         warning_msg = "Error inverting matrix!!!"
-        if warning_msg not in printed_once:
+        if warning_msg not in _PRINTED_MSGS:
             warning(warning_msg)
-            printed_once.add(warning_msg)
+            _PRINTED_MSGS.add(warning_msg)
         # resort to identity when inverse fails
-        matrix_inv = torch.eye(matrix.shape[0]).to(matrix)
+        matrix_inv = torch.eye(matrix.shape[0], dtype=LORSUM_DTYPE, device=matrix.device).to(matrix)
 
     return matrix_inv
 
@@ -128,6 +136,14 @@ def low_rank_sum(
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
 
+    # ---- Force fp32 for all computations, then cast outputs back ---- #
+    weight_in_orig, weight_out_orig = factors[0]
+    weight_in_dtype = weight_in_orig.dtype
+    weight_out_dtype = weight_out_orig.dtype
+    weight_in_device = weight_in_orig.device
+
+    factors = [(_to_dtype(f_in), _to_dtype(f_out)) for f_in, f_out in factors]
+
     if num_iters == 0:
         num_iters = 1
         alternating = False
@@ -144,7 +160,7 @@ def low_rank_sum(
     # Pay extra attention to the _t suffix, these are the lookahead weights
     weight_in, weight_out = factors[0]
     weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
-    eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
+    eye_r = torch.eye(weight_in_t.shape[0], device=weight_in_device, dtype=weight_in_dtype)
 
     for i in range(int(2 * num_iters)):
         prev_in  = weight_in_t.clone()
@@ -180,7 +196,7 @@ def low_rank_sum(
     if normalize_coefficients:
         weight_in_t, weight_out_t = weight_in_t * coeff_sum ** 0.5, weight_out_t * coeff_sum ** 0.5
 
-    return weight_in_t, weight_out_t
+    return weight_in_t.to(dtype=weight_in_dtype), weight_out_t.to(dtype=weight_out_dtype)
 
 # @torch.jit.script
 def scaled_low_rank_sum(
@@ -197,6 +213,14 @@ def scaled_low_rank_sum(
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
 
+    # ---- Force fp32 for all computations, then cast outputs back ---- #
+    weight_in, _ = factors[0]
+    dtype = weight_in.dtype
+    device = weight_in.device
+
+    factors = [(_to_dtype(f_in), _to_dtype(f_out)) for f_in, f_out in factors]
+    metrics = (_to_dtype(metrics[0]), _to_dtype(metrics[1]))
+
     if num_iters == 0:
         num_iters = 1
         alternating = False
@@ -208,7 +232,7 @@ def scaled_low_rank_sum(
     # input, grad_output_T = factors[1]
     # _, lr = coefficients
     weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
-    eye_r = torch.eye(weight_in_t.shape[0]).to(weight_in_t)
+    eye_r = torch.eye(weight_in_t.shape[0], device=device, dtype=weight_in_t.dtype)
     metric_in, metric_out = metrics
 
     # factor_in: (r, n)
@@ -306,7 +330,7 @@ def scaled_low_rank_sum(
             ).T
             weight_out_t = weight_out_out
 
-    return weight_in_out, weight_out_out
+    return weight_in_out.to(dtype=dtype), weight_out_out.to(dtype=dtype)
 
 
 # @torch.jit.script
