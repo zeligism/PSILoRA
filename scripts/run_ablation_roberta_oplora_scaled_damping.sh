@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Ablation: Scaled OPLoRA metric-specific parameters
-# TOKENIZERS_PARALLELISM=false CUDA_VISIBLE_DEVICES=4 bash scripts/run_ablation_roberta_oplora_scaled.sh
 
 set -euo pipefail
 
 # Experiment configuration
-EXPERIMENT="ablation_oplora_scaled_metric"
+EXPERIMENT="ablation_oplora_scaled_damping"
 RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
@@ -17,11 +16,12 @@ OPLORA_BETA2=0.99
 LR_FOR_NON_LORA=1e-4
 
 # Ablation sweeps
-LRS=(0.1 1.0 10.0)
-KFAC_METRICS=(true false)
-METRIC_POWERS=(0.25 0.5)
-OPLORA_DAMPINGS=(1e-3 1e-1 10)
+LRS=(0.1 1.0)
+KFAC_METRICS=(true)
+METRIC_POWERS=(0.5)
+OPLORA_DAMPINGS=(1e-8 1e-5 1e-3 1e-1)
 SEEDS=(0)
+
 
 for seed in "${SEEDS[@]}"; do
   for lr in "${LRS[@]}"; do
@@ -33,6 +33,8 @@ for seed in "${SEEDS[@]}"; do
           echo "Running run: ${run_id}"
 
           output_dir="output/${EXPERIMENT}/${run_id}"
+
+          # removing --overwrite_output_dir to continue from last checkpoint
           cmd=(
             ${RUN_CMD}
             --model_name_or_path "roberta-base"
@@ -52,7 +54,6 @@ for seed in "${SEEDS[@]}"; do
             --eval_strategy steps
             --save_strategy steps
             --report_to tensorboard
-            --overwrite_output_dir
             --ignore_mismatched_sizes
             --save_total_limit 1
             --optim "sgd"
