@@ -16,7 +16,7 @@ OPLORA_BETA2=0.99
 LR_FOR_NON_LORA=1e-4
 
 # Ablation sweeps
-LRS=(0.1 1.0)
+LRS=(0.01 0.1 1.0 10.0)
 KFAC_METRICS=(true)
 METRIC_POWERS=(0.5)
 OPLORA_DAMPINGS=(1e-8 1e-5 1e-3 1e-1)
@@ -33,6 +33,11 @@ for seed in "${SEEDS[@]}"; do
           echo "Running run: ${run_id}"
 
           output_dir="output/${EXPERIMENT}/${run_id}"
+          if [[ -s "${output_dir}/all_results.json" ]]; then
+            echo "Skipping completed run: ${run_id}"
+            echo "----------------------------------------"
+            continue
+          fi
 
           # removing --overwrite_output_dir to continue from last checkpoint
           cmd=(

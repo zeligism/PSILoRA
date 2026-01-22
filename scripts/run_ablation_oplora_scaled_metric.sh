@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Ablation: Scaled OPLoRA metric-specific parameters
+# TOKENIZERS_PARALLELISM=false CUDA_VISIBLE_DEVICES=5 bash scripts/run_ablation_roberta_oplora_scaled_metric.sh
 
 set -euo pipefail
 
@@ -33,6 +34,13 @@ for seed in "${SEEDS[@]}"; do
           echo "Running run: ${run_id}"
 
           output_dir="output/${EXPERIMENT}/${run_id}"
+
+          # A quick check to skip already completed runs
+          if [[ -s "${output_dir}/all_results.json" ]]; then
+            echo "Skipping completed run: ${run_id}"
+            echo "----------------------------------------"
+            continue
+          fi
 
           # removing --overwrite_output_dir to continue from last checkpoint
           cmd=(
