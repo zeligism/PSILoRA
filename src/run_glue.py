@@ -697,6 +697,13 @@ def main():
             "momentum": training_args.momentum,
             "max_grad_norm": training_args.max_grad_norm,
         }
+        if optimizer_cls == OPLoraOptimizer:
+            optimizer_kwargs.update({
+                "sgd_args_for_other_parameters": {
+                    "lr": training_args.learning_rate_for_non_lora,
+                    "momentum": training_args.momentum,
+                },
+            })
         # Add Scaled OPLoRA specific params
         if training_args.use_oplora_scaled:
             optimizer_kwargs.pop("momentum")  # not used in Scaled OPLoRA
@@ -707,7 +714,6 @@ def main():
                 "kfac_metric": training_args.oplora_kfac_metric,
                 "metric_power": training_args.oplora_metric_power,
                 "loss_reduction": "mean",
-                # TODO: make this more customizable, change "other_parameters" to "non_lora"
                 "adam_args_for_other_parameters": {
                     "lr": training_args.learning_rate_for_non_lora,
                     # "betas": (training_args.oplora_beta1, training_args.oplora_beta2),

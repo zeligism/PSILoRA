@@ -9,12 +9,12 @@ export CUDA_VISIBLE_DEVICES=0
 # Experiment configuration
 model=roberta
 task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
-optim=sgd  # sgd or adamw
-lora=oplora_scaled  # lora, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
+optim=adamw  # sgd or adamw
+lora=lora  # lora, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
 num_train_epochs=3
 
 # Optim
-lr=1e-5  # SGD (~5e-3), AdamW (~5e-5)
+lr=1e-5  # SGD (~5e-3), AdamW (~1e-5)
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.999
@@ -28,8 +28,8 @@ lora_rank=8
 oplora_iters=0
 oplora_lmbd=1e-2
 # Scaled OPLoRA params
-lr=5.0
-oplora_damping=1e-1
+# lr=0.5e-1
+oplora_damping=1e-5
 oplora_beta1=0.9
 oplora_beta2=0.99
 oplora_kfac_metric=true
@@ -201,6 +201,12 @@ exp_name="${model}_${task}_${optim}_${lora}"
 method_id="${optim_id}_${lora_id}"
 output_dir="output/${exp_name}/${method_id}"
 cmd+=(--output_dir "${output_dir}" --logging_dir "${output_dir}/logs/")
+
+# Quick skip if results already exist
+if [[ -s "${output_dir}/all_results.json" ]]; then
+  echo "Run already completed. Skipping: ${output_dir}"
+  exit 0
+fi
 
 # Execute command
 echo ""

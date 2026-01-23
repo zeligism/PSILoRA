@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Runs coarse hyperparameter tuning for baselines on GLUE tasks.
+
+set -euo pipefail
+
+# Experiment configuration
+EXPERIMENT="tune_methods_glue_roberta"
+RUN_CMD="python src/run_glue.py"
+EXTRA_ARGS="$*"
+
+SEEDS=(0)
+GLUE_TASKS=("mnli" "qnli" "sst-2" "cola" "sts-b" "rte")
+METHODS=("lora" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
+LORA_RANKS=(8)
+# Methods: lora, full, svdlora, oplora, oplora_scaled, precond_lora, dora
+
+# - removing --overwrite_output_dir to continue from last checkpoint
+# - not saving models since tuning is fast
+# - constant lr scheduler in order not to mess up tuning
+# - num_train_epochs is 0.5 for big datasets, 3 for small datasets (mnli vs. mrpc)
+cmd=(
+  ${RUN_CMD} \
+    --model_name_or_path roberta-base \
+    --target_modules "query, value" \
+    --do_train \
+    --per_device_train_batch_size 32 \
+    --per_device_eval_batch_size 128 \
+    --max_seq_length 128 \
+    --eval_steps 500 \
+    --save_steps 500 \
+    --logging_steps 10 \
+    --bf16 \
+    --lr_scheduler_type "constant" \
+    --warmup_ratio 0.00 \
+    --eval_strategy steps \
+    --save_strategy steps \
+    --report_to tensorboard \
+    --ignore_mismatched_sizes \
+    --save_total_limit 1 \
+    --max_grad_norm 1.0 \
+    --weight_decay 0.0
+)
+
+for seed in "${SEEDS[@]}"; do
+  for task in "${GLUE_TASKS[@]}"; do
+
+      # Set number of epochs based on task
+      case $task in
+        "mnli"|"qnli"|"sst-2"|"qqp")
+          num_train_epochs=0.5
+          ;;
+        "cola"|"sts-b"|"rte"|"mrpc")
+          num_train_epochs=3
+          ;;
+        *)
+          echo "Unknown task: $task"
+          exit 1
+          ;;
+      esac
+
+      # Method
+      sgd_args=(
+        --optim sgd \
+        --momentum 0.9
+      )
+      adam_args=(
+        --optim adamw_torch \
+        --adam_beta1 0.9 \
+        --adam_beta2 0.99 \
+        --adam_epsilon 1e-8
+      )
+
+    for lora_rank in "${LORA_RANKS[@]}"; do
+      for method in "${METHODS[@]}"; do
+        # Set method-specific hyperparameters
+        case $method in
+          "lora")
+            lrs=(2e-5 5e-5 1e-4)
+            method_args=(
+              --use_lora \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              "${adam_args[@]}"
+            )
+            ;;
+          "full")
+            lrs=(5e-6 1e-5 2e-5)
+            method_args=(
+              "${adam_args[@]}"
+            )
+            ;;
+          "svdlora")
+            lrs=(1e-4)
+            method_args=(
+              --use_lora \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              --use_svdlora \
+              "${adam_args[@]}"
+            )
+            ;;
+          "precond_lora")
+            lrs=(1e-3 2e-3 5e-3)
+            method_args=(
+              "${sgd_args[@]}"
+              --use_lora \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              --use_precond_lora \
+              --oplora_lmbd 1e-2
+            )
+            ;;
+          "oplora")
+            lrs=(1e-3 2e-3 5e-3)
+            method_args=(
+              "${sgd_args[@]}"
+              --use_lora \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              --use_oplora \
+              --oplora_lookahead_iters "0" \
+              --oplora_lmbd "1e-2" \
+              --learning_rate_for_non_lora "5e-3"
+            )
+            ;;
+          "oplora_proj")
+            lrs=(1e-3 2e-3 5e-3)
+            method_args=(
+              "${sgd_args[@]}"
+              --use_lora \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              --use_oplora \
+              --use_oplora_proj \
+              --oplora_lookahead_iters "0" \
+              --oplora_lmbd "1e-2"
+            )
+            ;;
+          "oplora_scaled")
+            lrs=(0.05 0.1 0.2 0.5)
+            method_args=(
+              "${sgd_args[@]}"
+              --use_lora \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              --use_oplora \
+              --use_oplora_scaled \
+              --oplora_lookahead_iters "0" \
+              --oplora_lmbd "1e-2" \
+              --oplora_beta1 "0.9" \
+              --oplora_beta2 "0.99" \
+              --oplora_damping "1e-5" \
+              --oplora_kfac_metric "true" \
+              --oplora_metric_power "0.5" \
+              --learning_rate_for_non_lora "1e-4"
+            )
+            ;;
+          *)
+            echo "Unknown method: $method"
+            exit 1
+            ;;
+        esac
+
+        for lr in "${lrs[@]}"; do
+          echo "========================================"
+          run_id="seed=${seed},task=${task},method=${method},rank=${lora_rank},lr=${lr}"
+          echo "Running run: ${run_id}"
+
+          output_dir="output/${EXPERIMENT}/${run_id}"
+          if [[ -s "${output_dir}/all_results.json" ]]; then
+            echo "Skipping completed run: ${run_id}"
+            echo "----------------------------------------"
+            continue
+          fi
+          if [[ -d "${output_dir}" ]]; then
+            echo "Skipping non-empty directory: ${run_id}"
+            echo "----------------------------------------"
+            continue
+          fi
+
+          # Run command
+          "${cmd[@]}" \
+            --task_name "$task" \
+            --num_train_epochs "$num_train_epochs" \
+            --learning_rate "$lr" \
+            --seed "$seed" \
+            --output_dir "${output_dir}" \
+            --logging_dir "${output_dir}/logs/" \
+            "${method_args[@]}" \
+            ${EXTRA_ARGS}
+          echo "Completed run: ${run_id}"
+          echo "----------------------------------------"
+
+        done
+      done
+    done
+  done
+done
