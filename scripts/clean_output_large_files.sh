@@ -2,7 +2,7 @@
 set -euo pipefail
 
 target_dir="${1:-output}"
-min_size="${2:-100M}"
+min_size="${2:-50M}"
 
 if [[ ! -d "$target_dir" ]]; then
   echo "Directory not found: $target_dir" >&2
