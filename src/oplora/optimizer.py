@@ -1,5 +1,6 @@
 import logging
 from collections import defaultdict
+import threading
 
 import torch
 import torch.nn as nn
@@ -26,6 +27,7 @@ INV_FREE = True
 LR_LMBD = True
 SCALED_OPLORA_LOG_FREQ = 250
 SCALED_OPLORA_MOMENTUM_MODE = "normal"  # "normal", "fista", "naive"
+OPLORA_MODULE_KEY = "_oplora_key"
 
 
 def _apply_matrix_metric_power(metric: torch.Tensor, power: float) -> torch.Tensor:
@@ -42,14 +44,25 @@ def _apply_matrix_metric_power(metric: torch.Tensor, power: float) -> torch.Tens
 class OPLoraOptimizerBase(optim.Optimizer):
     def __init__(self, model, defaults):
 
+        if isinstance(model, nn.DataParallel):
+            logger.warning(
+                "Detected torch.nn.DataParallel wrapping. This is slower and can be fragile with hooks. "
+                "Prefer DDP via `torchrun` (recommended) or `accelerate launch` to avoid DataParallel. "
+                "This optimizer keeps best-effort DataParallel support for robustness."
+            )
+
         self.model = model
         super().__init__(self.model.parameters(), defaults)
 
         self.lora_modules: dict[str, nn.Module] = {}
         self.other_parameters: dict[str, nn.Parameter] = {}
-        self.inputs: dict[nn.Module, torch.Tensor] = {}
-        self.grad_outputs: dict[nn.Module, torch.Tensor] = {}
-        self.is_stale_grad_outputs: defaultdict[nn.Module, bool] = defaultdict(lambda: True)
+        # NOTE: when running with `torch.nn.DataParallel`, the model is replicated per device.
+        # Hooks execute on replica module objects, which won't match the original module object id.
+        # To avoid mismatches at `step()`, we save inputs/grad_outputs by a stable key stored on the module.
+        self.inputs: dict[str, torch.Tensor] = {}
+        self.grad_outputs: dict[str, torch.Tensor] = {}
+        self.is_stale_grad_outputs: defaultdict[str, bool] = defaultdict(lambda: True)
+        self._hook_lock = threading.Lock()
 
         # Handle gradient accumulation internally
         # NOTE: gradient accumulation and compression are experimental and have not yet
@@ -71,6 +84,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 logger.debug(f"Found LoRA module: {name}")
                 # Register hooks to save inputs and gradients
                 self.lora_modules[name] = module
+                setattr(module, OPLORA_MODULE_KEY, name)  # set global name/path to module
                 module.register_forward_pre_hook(self._save_input)
                 module.register_full_backward_hook(self._save_grad_output)
                 # Remove from other parameters
@@ -78,7 +92,8 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 other_parameters_set -= set([weight_in, weight_out])
                 self._init_buffers(weight_in, weight_out)  # TODO: remove, init at first step
             else:
-                logger.debug(f"Skipping non-LoRA module: {name}")
+                # logger.debug(f"Skipping non-LoRA module: {name}")
+                pass
 
         for name, param in self.model.named_parameters():
             if param in other_parameters_set and param.requires_grad:
@@ -103,29 +118,49 @@ class OPLoraOptimizerBase(optim.Optimizer):
         weight_out = getattr(weight_out, "weight", weight_out)
         return weight_in, weight_out
 
+    @staticmethod
+    def _get_module_key(module: nn.Module) -> str:
+        key = getattr(module, OPLORA_MODULE_KEY, None)
+        if key is None:
+            # Shouldn't happen in normal runs!
+            key = f"__unknown__:{module.__class__.__name__}:{id(module)}"
+        return key
+
     def _save_input(self, module, input):
         """
         Save the input to the module for later use in the optimizer step.
-        Whenever an input is passed in grad mode, we save it and mark the grad output as stale.
+        During training we save inputs and mark the grad output as stale.
+
+        Note: the forward pass can actually run under `torch.no_grad()` in some cases,
+        (e.g. activation/gradient checkpointing). For our purposes we only need the values
+        of the activations, not their gradients, so we check for `training`, not `grad_enabled`.
         """
-        if torch.is_grad_enabled():
+        if module.training:
+            key = self._get_module_key(module)
             if len(input) > 1:
                 logger.warning(f"Module {module} received multiple inputs, using the first one.")
             input = input[0]
             input = input.contiguous().view(-1, input.shape[-1]).clone().detach()
-            if module in self.inputs:
-                # Accumulate inputs if multiple forward passes occur before stepping
-                prev_input = self.inputs[module]
-                input = self._accumulate_vectors(prev_input, input, self.accumulated_vectors_limit)
-            self.inputs[module] = input
-            self.is_stale_grad_outputs[module] = True  # should save grad_output
+            with self._hook_lock:
+                if key in self.inputs:
+                    # Accumulate inputs if multiple forward passes occur before stepping
+                    prev_input = self.inputs[key]
+                    input = self._accumulate_vectors(prev_input, input, self.accumulated_vectors_limit)
+                self.inputs[key] = input
+                self.is_stale_grad_outputs[key] = True  # should save grad_output
+        else:
+            # Evaluation mode, do nothing
+            pass
 
     def _save_grad_output(self, module, grad_input, grad_output):
         """
         Save the gradient output to the module for later use in the optimizer step.
         grad_output becomes stale when a new input is saved.
         """
-        if self.is_stale_grad_outputs[module]:
+        key = self._get_module_key(module)
+        with self._hook_lock:
+            is_stale = self.is_stale_grad_outputs[key]
+        if is_stale:
             if len(grad_output) > 1:
                 logger.warning(f"Module {module} received multiple grad outputs, using the first one.")
             grad_output = grad_output[0]
@@ -135,37 +170,39 @@ class OPLoraOptimizerBase(optim.Optimizer):
             if self._cached_batch_size is None:
                 self._cached_batch_size = grad_output.shape[0]
 
-            if module in self.grad_outputs:
-                # Accumulate grad outputs if multiple backward passes occur before stepping
-                prev_grad_output = self.grad_outputs[module]
-                if self.loss_reduction == "mean":
-                    prev_grad_output *= prev_grad_output.shape[0]
-                grad_output = self._accumulate_vectors(prev_grad_output, grad_output, self.accumulated_vectors_limit)
-                if self.loss_reduction == "mean":
-                    grad_output *= 1.0 / grad_output.shape[0]
-                # Adjust grad_output to account for accumulation
-                self.num_grad_accumulated += 1
-            else:
-                self.num_grad_accumulated = 1
-            self.grad_outputs[module] = grad_output
-            self.is_stale_grad_outputs[module] = False  # saved grad_output
+            with self._hook_lock:
+                if key in self.grad_outputs:
+                    # Accumulate grad outputs if multiple backward passes occur before stepping
+                    prev_grad_output = self.grad_outputs[key]
+                    if self.loss_reduction == "mean":
+                        prev_grad_output *= prev_grad_output.shape[0]
+                    grad_output = self._accumulate_vectors(prev_grad_output, grad_output, self.accumulated_vectors_limit)
+                    if self.loss_reduction == "mean":
+                        grad_output *= 1.0 / grad_output.shape[0]
+                    # Adjust grad_output to account for accumulation
+                    self.num_grad_accumulated += 1
+                else:
+                    self.num_grad_accumulated = 1
+                self.grad_outputs[key] = grad_output
+                self.is_stale_grad_outputs[key] = False  # saved grad_output
 
             # Compress vectors after accumulation
             if self.num_grad_accumulated > 1:
-                self.inputs[module], self.grad_outputs[module] = (
-                    self._compress_grad_factors(
-                        self.inputs[module],
-                        self.grad_outputs[module],
-                        # Assuming a budget of batch_size TODO: What should we use here?
-                        ratio=self._cached_batch_size,
-                        # ratio=self.grad_compression_ratio,
-                        lorsum_args={
-                            "num_iters": self.defaults["lookahead_iters"],
-                            "lmbd": self.defaults["lr"] * self.defaults["lmbd"],
-                        },
-                        method=self.grad_compression_method,
+                with self._hook_lock:
+                    self.inputs[key], self.grad_outputs[key] = (
+                        self._compress_grad_factors(
+                            self.inputs[key],
+                            self.grad_outputs[key],
+                            # Assuming a budget of batch_size TODO: What should we use here?
+                            ratio=self._cached_batch_size,
+                            # ratio=self.grad_compression_ratio,
+                            lorsum_args={
+                                "num_iters": self.defaults["lookahead_iters"],
+                                "lmbd": self.defaults["lr"] * self.defaults["lmbd"],
+                            },
+                            method=self.grad_compression_method,
+                        )
                     )
-                )
 
 
     @staticmethod
@@ -238,7 +275,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
 
     @torch.no_grad()
     def clip_grads_(self, max_grad_norm, use_lora_norm=False, dont_clip=False, use_metric=False):
-        # XXX: dont_clip is an experimental argument to get the clip scale without applying it.
+        # XXX: `dont_clip` is an experimental argument to get the clip scale without applying it.
         total_norm_square = 0.0
         lora_total_norm_square = 0.0
 
@@ -246,8 +283,9 @@ class OPLoraOptimizerBase(optim.Optimizer):
         # Use ||S^T X||_KFAC^2 = Tr(( E[SS^T]^-p S^T X E[XX^T]^-p )^T E[SS^T]^-p S^T X E[XX^T]^-p)
         #   = Tr(X E[XX^T]^-2p X^T S E[SS^T]^-2p S^T)
         for name, module in self.lora_modules.items():
-            input = self.inputs.get(module, None)
-            grad_output = self.grad_outputs.get(module, None)
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            input = self.inputs.get(key, None)
+            grad_output = self.grad_outputs.get(key, None)
             if input is None or grad_output is None:
                 continue
             group = self.param_groups[0]
@@ -298,10 +336,11 @@ class OPLoraOptimizerBase(optim.Optimizer):
         # Implicitly clip FULL grads, not lora grads
         # XXX: Will not work correctly with gradient accumulation across steps
         for name, module in self.lora_modules.items():
-            if module in self.inputs and module in self.grad_outputs:
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            if key in self.inputs and key in self.grad_outputs:
                 # TODO: Distribute clipping scale evenly?
-                self.inputs[module].mul_(clip_coef)
-                # self.grad_outputs[module].mul_(clip_coef ** 0.5)
+                self.inputs[key].mul_(clip_coef)
+                # self.grad_outputs[key].mul_(clip_coef ** 0.5)
         # Then clip other grads normally
         for name, param in self.other_parameters.items():
             if param.grad is not None:
@@ -461,9 +500,10 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
             # Get (and clear out) input and grad_output
-            input = self.inputs.pop(module, None)
-            grad_output = self.grad_outputs.pop(module, None)
-            self.is_stale_grad_outputs[module] = True
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            input = self.inputs.pop(key, None)
+            grad_output = self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
 
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
@@ -687,9 +727,10 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
-            input = self.inputs.pop(module, None)
-            grad_output = self.grad_outputs.pop(module, None)
-            self.is_stale_grad_outputs[module] = True
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            input = self.inputs.pop(key, None)
+            grad_output = self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
 
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
@@ -889,9 +930,10 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
         # OPLoRA
         for name, module in self.lora_modules.items():
-            input = self.inputs.pop(module, None)
-            grad_output = self.grad_outputs.pop(module, None)
-            self.is_stale_grad_outputs[module] = True
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            input = self.inputs.pop(key, None)
+            grad_output = self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
 
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
@@ -1094,8 +1136,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_in = metric_in.add(eye_in, alpha=group["damping"])
             metric_out = metric_out.add(eye_out, alpha=group["damping"])
             metric_power = group["metric_power"]
-            metric_in = __apply_matrix_metric_power(metric_in, metric_power)
-            metric_out = __apply_matrix_metric_power(metric_out, metric_power)
+            metric_in = _apply_matrix_metric_power(metric_in, metric_power)
+            metric_out = _apply_matrix_metric_power(metric_out, metric_power)
 
             return metric_in, metric_out
 
@@ -1273,9 +1315,10 @@ class SGDWithPreconditionedLora(OPLoraOptimizerBase):
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
             # Clear gradients
-            self.inputs.pop(module, None)
-            self.grad_outputs.pop(module, None)
-            self.is_stale_grad_outputs[module] = True
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            self.inputs.pop(key, None)
+            self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
 
             # Precondition then step
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
@@ -1399,9 +1442,10 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
-            input = self.inputs.pop(module, None)
-            grad_output = self.grad_outputs.pop(module, None)
-            self.is_stale_grad_outputs[module] = True
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            input = self.inputs.pop(key, None)
+            grad_output = self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
 
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
@@ -1546,9 +1590,10 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
 
         # For LoRA modules
         for name, module in self.lora_modules.items():
-            input = self.inputs.pop(module)
-            grad_output = self.grad_outputs.pop(module)
-            self.is_stale_grad_outputs[module] = True
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            input = self.inputs.pop(key, None)
+            grad_output = self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
             pstate_in, pstate_out = self.state[weight_in], self.state[weight_out]
             if input is None or grad_output is None:
@@ -1591,12 +1636,16 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
                 raise ValueError(f"Unknown variance reduction type: {group['which_vr']}")
 
         for name, module in self.lora_modules.items():
-            prev_input = self.inputs.pop(module)
-            prev_grad_output = self.grad_outputs.pop(module)
-            self.is_stale_grad_outputs[module] = True
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            prev_input = self.inputs.pop(key, None)
+            prev_grad_output = self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
             pstate_in, pstate_out = self.state[weight_in], self.state[weight_out]
             (input, grad_output) = pstate_in.pop("_cached_grad")
+            if prev_input is None or prev_grad_output is None:
+                logger.warning(f"Missing VR factors for {name}; skipping this module")
+                continue
             prev_input, prev_grad_output = prev_input.to(weight_in.dtype), prev_grad_output.to(weight_in.dtype)
 
             if group["which_vr"] == "storm":

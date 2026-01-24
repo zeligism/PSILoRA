@@ -6,6 +6,9 @@
 export TOKENIZERS_PARALLELISM=false
 export CUDA_VISIBLE_DEVICES=0
 
+source "scripts/gpu_count.sh"
+RUNNER=(torchrun --standalone --nproc_per_node "$(gpu_count)")
+
 # Experiment configuration
 model=gpt2
 task=wikitext
@@ -49,7 +52,7 @@ lr_for_non_lora=1e-3
 # Default command
 # TODO: --gradient_accumulation_steps 8
 cmd=(
-    python src/run_clm.py \
+  "${RUNNER[@]}" src/run_clm.py \
     --model_name_or_path $model \
     --dataset_name wikitext \
     --dataset_config_name wikitext-2-raw-v1 \

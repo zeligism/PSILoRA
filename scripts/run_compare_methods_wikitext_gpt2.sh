@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Runs coarse hyperparameter tuning for baselines on GLUE tasks.
+
+set -euo pipefail
+
+source "scripts/gpu_count.sh"
+RUNNER=(torchrun --standalone --nproc_per_node "$(gpu_count)")
+
+# Experiment configuration
+EXPERIMENT="compare_methods_wikitext_gpt2"
+EXTRA_ARGS="$*"
+
+SEEDS=(0)
+LORA_RANKS=(8)
+METHODS=("lora" "oplora_scaled" "full")
+
+sgd_args=(
+  --optim sgd \
+  --momentum 0.9
+)
+adam_args=(
+  --optim adamw_torch \
+  --adam_beta1 0.9 \
+  --adam_beta2 0.99 \
+  --adam_epsilon 1e-8
+)
+lora_rank=8
+num_train_epochs=3
+
+cmd=(
+  "${RUNNER[@]}" src/run_clm.py \
+    --model_name_or_path gpt2 \
+    --dataset_name wikitext \
+    --dataset_config_name wikitext-2-raw-v1 \
+    --target_modules c_attn,c_proj \
+    --do_train \
+    --do_eval \
+    --block_size 1024 \
+    --per_device_train_batch_size 4 \
+    --eval_steps 500 \
+    --logging_steps 10 \
+    --bf16 \
+    --lr_scheduler_type "linear" \
+    --warmup_ratio 0.03 \
+    --eval_strategy steps \
+    --save_strategy epoch \
+    --report_to tensorboard \
+    --save_total_limit 1
+)
+
+for seed in "${SEEDS[@]}"; do
+  for method in "${METHODS[@]}"; do
+    # Set method-specific hyperparameters
+    case $method in
+      "lora")
+        lrs=(1e-3 2e-3 5e-3)
+        method_args=(
+          --use_lora \
+          --lora_rank "$lora_rank" \
+          --lora_alpha "$lora_rank" \
+          "${adam_args[@]}"
+        )
+        ;;
+      "full")
+        lrs=(1e-4 2e-4 5e-4)
+        method_args=(
+          "${adam_args[@]}"
+        )
+        ;;
+      "oplora_scaled")
+        lrs=(1.0 5.0 20.0)
+        method_args=(
+          "${sgd_args[@]}"
+          --use_lora \
+          --lora_rank "$lora_rank" \
+          --lora_alpha "$lora_rank" \
+          --use_oplora \
+          --use_oplora_scaled \
+          --oplora_lookahead_iters "0" \
+          --oplora_lmbd "1e-2" \
+          --oplora_beta1 "0.9" \
+          --oplora_beta2 "0.99" \
+          --oplora_damping "1e-5" \
+          --oplora_kfac_metric "true" \
+          --oplora_metric_power "0.5" \
+          --learning_rate_for_non_lora "2e-3"
+        )
+        ;;
+      *)
+        echo "Unknown method: $method"
+        exit 1
+        ;;
+    esac
+
+    for lr in "${lrs[@]}"; do
+      echo "========================================"
+      run_id="seed=${seed},method=${method},rank=${lora_rank},lr=${lr}"
+      echo "Running run: ${run_id}"
+
+      output_dir="output/${EXPERIMENT}/${run_id}"
+      if [[ -s "${output_dir}/all_results.json" ]]; then
+        echo "Skipping completed run: ${run_id}"
+        echo "----------------------------------------"
+        continue
+      fi
+      if [[ -d "${output_dir}" ]]; then
+        echo "Skipping non-empty directory: ${run_id}"
+        echo "----------------------------------------"
+        continue
+      fi
+
+      # Run command
+      set +e  # don't exit on failure
+      set -x  # print full command
+      "${cmd[@]}" \
+        --num_train_epochs "$num_train_epochs" \
+        --learning_rate "$lr" \
+        --seed "$seed" \
+        --output_dir "${output_dir}" \
+        --logging_dir "${output_dir}/logs/" \
+        "${method_args[@]}" \
+        ${EXTRA_ARGS}
+      run_status=$?
+      set +x
+      set -e
+
+      if [[ $run_status -eq 0 ]]; then
+        echo "Completed run: ${run_id}"
+      else
+        echo "Run failed (continuing): ${run_id}"
+      fi
+      echo "----------------------------------------"
+
+    done
+  done
+done
