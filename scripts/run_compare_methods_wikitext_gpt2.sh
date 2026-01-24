@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs coarse hyperparameter tuning for baselines on GLUE tasks.
+# Compares different training methods on WikiText with GPT-2
 
 set -euo pipefail
 
@@ -25,27 +25,28 @@ adam_args=(
   --adam_epsilon 1e-8
 )
 lora_rank=8
-num_train_epochs=3
 
 cmd=(
   "${RUNNER[@]}" src/run_clm.py \
     --model_name_or_path gpt2 \
     --dataset_name wikitext \
-    --dataset_config_name wikitext-2-raw-v1 \
+    --dataset_config_name wikitext-103-raw-v1 \
     --target_modules c_attn,c_proj \
     --do_train \
     --do_eval \
     --block_size 1024 \
     --per_device_train_batch_size 4 \
     --eval_steps 500 \
+    --save_steps 500 \
     --logging_steps 10 \
     --bf16 \
     --lr_scheduler_type "linear" \
     --warmup_ratio 0.03 \
     --eval_strategy steps \
-    --save_strategy epoch \
+    --save_strategy steps \
     --report_to tensorboard \
-    --save_total_limit 1
+    --save_total_limit 1 \
+    --max_steps 8000
 )
 
 for seed in "${SEEDS[@]}"; do
@@ -53,7 +54,7 @@ for seed in "${SEEDS[@]}"; do
     # Set method-specific hyperparameters
     case $method in
       "lora")
-        lrs=(1e-3 2e-3 5e-3)
+        lrs=(2e-4)
         method_args=(
           --use_lora \
           --lora_rank "$lora_rank" \
@@ -62,13 +63,13 @@ for seed in "${SEEDS[@]}"; do
         )
         ;;
       "full")
-        lrs=(1e-4 2e-4 5e-4)
+        lrs=(5e-5)
         method_args=(
           "${adam_args[@]}"
         )
         ;;
       "oplora_scaled")
-        lrs=(1.0 5.0 20.0)
+        lrs=(0.5 5.0)
         method_args=(
           "${sgd_args[@]}"
           --use_lora \
@@ -113,7 +114,6 @@ for seed in "${SEEDS[@]}"; do
       set +e  # don't exit on failure
       set -x  # print full command
       "${cmd[@]}" \
-        --num_train_epochs "$num_train_epochs" \
         --learning_rate "$lr" \
         --seed "$seed" \
         --output_dir "${output_dir}" \
