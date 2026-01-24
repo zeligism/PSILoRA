@@ -12,7 +12,7 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0)
 LORA_RANKS=(8)
-METHODS=("lora" "oplora_scaled" "full")
+METHODS=("lora" "oplora_scaled" "svdlora" "full")
 
 sgd_args=(
   --optim sgd \
@@ -54,7 +54,7 @@ for seed in "${SEEDS[@]}"; do
     # Set method-specific hyperparameters
     case $method in
       "lora")
-        lrs=(2e-4)
+        lrs=(1e-4 2e-4)
         method_args=(
           --use_lora \
           --lora_rank "$lora_rank" \
@@ -63,8 +63,18 @@ for seed in "${SEEDS[@]}"; do
         )
         ;;
       "full")
-        lrs=(5e-5)
+        lrs=(5e-5 1e-4)
         method_args=(
+          "${adam_args[@]}"
+        )
+        ;;
+      "svdlora")
+        lrs=(1e-4)
+        method_args=(
+          --use_lora \
+          --lora_rank "$lora_rank" \
+          --lora_alpha "$lora_rank" \
+          --use_svdlora \
           "${adam_args[@]}"
         )
         ;;
