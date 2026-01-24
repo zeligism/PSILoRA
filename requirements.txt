@@ -4,6 +4,7 @@ transformers
 datasets
 evaluate
 peft
+lm_eval[hf]
 tensorboard
 ipykernel
 jupyter
@@ -11,8 +12,7 @@ scipy
 scikit-learn
 matplotlib
 seaborn
-# omegaconf
 hydra-core
 hydra-optuna-sweeper
 hydra-submitit-launcher
-# tbparse
+tbparse
