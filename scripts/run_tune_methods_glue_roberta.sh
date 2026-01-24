@@ -9,13 +9,12 @@ RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
 SEEDS=(0)
-GLUE_TASKS=("mnli" "qnli" "sst-2" "cola" "sts-b" "rte")
+GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "rte")
 METHODS=("lora" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
 LORA_RANKS=(8)
 # Methods: lora, full, svdlora, oplora, oplora_scaled, precond_lora, dora
 
-# - removing --overwrite_output_dir to continue from last checkpoint
-# - not saving models since tuning is fast
+# - no saving models, an interrupted run has to restart from scratch
 # - constant lr scheduler in order not to mess up tuning
 # - num_train_epochs is 0.5 for big datasets, 3 for small datasets (mnli vs. mrpc)
 cmd=(
@@ -27,29 +26,37 @@ cmd=(
     --per_device_eval_batch_size 128 \
     --max_seq_length 128 \
     --eval_steps 500 \
-    --save_steps 500 \
     --logging_steps 10 \
     --bf16 \
     --lr_scheduler_type "constant" \
     --warmup_ratio 0.00 \
     --eval_strategy steps \
-    --save_strategy steps \
+    --save_strategy no \
+    --load_best_model_at_end False \
     --report_to tensorboard \
     --ignore_mismatched_sizes \
-    --save_total_limit 1 \
     --max_grad_norm 1.0 \
     --weight_decay 0.0
 )
 
-for seed in "${SEEDS[@]}"; do
-  for task in "${GLUE_TASKS[@]}"; do
+shuffle_array() {
+  printf '%s\n' "$@" | shuf
+}
+
+mapfile -t SEEDS_SHUFFLED < <(shuffle_array "${SEEDS[@]}")
+mapfile -t GLUE_TASKS_SHUFFLED < <(shuffle_array "${GLUE_TASKS[@]}")
+mapfile -t METHODS_SHUFFLED < <(shuffle_array "${METHODS[@]}")
+mapfile -t LORA_RANKS_SHUFFLED < <(shuffle_array "${LORA_RANKS[@]}")
+
+for seed in "${SEEDS_SHUFFLED[@]}"; do
+  for task in "${GLUE_TASKS_SHUFFLED[@]}"; do
 
       # Set number of epochs based on task
       case $task in
-        "mnli"|"qnli"|"sst-2"|"qqp")
+        "mnli"|"qnli"|"sst2"|"qqp")
           num_train_epochs=0.5
           ;;
-        "cola"|"sts-b"|"rte"|"mrpc")
+        "cola"|"stsb"|"rte"|"mrpc")
           num_train_epochs=3
           ;;
         *)
@@ -70,8 +77,8 @@ for seed in "${SEEDS[@]}"; do
         --adam_epsilon 1e-8
       )
 
-    for lora_rank in "${LORA_RANKS[@]}"; do
-      for method in "${METHODS[@]}"; do
+    for lora_rank in "${LORA_RANKS_SHUFFLED[@]}"; do
+      for method in "${METHODS_SHUFFLED[@]}"; do
         # Set method-specific hyperparameters
         case $method in
           "lora")
@@ -111,7 +118,8 @@ for seed in "${SEEDS[@]}"; do
             )
             ;;
           "oplora")
-            lrs=(1e-3 2e-3 5e-3)
+            # lrs=(1e-3 2e-3 5e-3)
+            lrs=()
             method_args=(
               "${sgd_args[@]}"
               --use_lora \
@@ -179,6 +187,7 @@ for seed in "${SEEDS[@]}"; do
           fi
 
           # Run command
+          set +e  # don't exit on failure
           "${cmd[@]}" \
             --task_name "$task" \
             --num_train_epochs "$num_train_epochs" \
@@ -188,7 +197,14 @@ for seed in "${SEEDS[@]}"; do
             --logging_dir "${output_dir}/logs/" \
             "${method_args[@]}" \
             ${EXTRA_ARGS}
-          echo "Completed run: ${run_id}"
+          run_status=$?
+          set -e
+
+          if [[ $run_status -eq 0 ]]; then
+            echo "Completed run: ${run_id}"
+          else
+            echo "Run failed (continuing): ${run_id}"
+          fi
           echo "----------------------------------------"
 
         done
