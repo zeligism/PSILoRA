@@ -37,7 +37,7 @@ cmd=(
     --block_size 1024 \
     --per_device_train_batch_size 4 \
     --eval_steps 500 \
-    --save_steps 500 \
+    --save_steps 1000 \
     --logging_steps 10 \
     --bf16 \
     --lr_scheduler_type "linear" \
@@ -46,7 +46,7 @@ cmd=(
     --save_strategy steps \
     --report_to tensorboard \
     --save_total_limit 1 \
-    --max_steps 8000
+    --max_steps 18000
 )
 
 for seed in "${SEEDS[@]}"; do
@@ -54,7 +54,7 @@ for seed in "${SEEDS[@]}"; do
     # Set method-specific hyperparameters
     case $method in
       "lora")
-        lrs=(1e-4 2e-4)
+        lrs=(1e-4 2e-4 5e-4)
         method_args=(
           --use_lora \
           --lora_rank "$lora_rank" \
@@ -69,7 +69,7 @@ for seed in "${SEEDS[@]}"; do
         )
         ;;
       "svdlora")
-        lrs=(1e-4)
+        lrs=()
         method_args=(
           --use_lora \
           --lora_rank "$lora_rank" \
@@ -79,7 +79,7 @@ for seed in "${SEEDS[@]}"; do
         )
         ;;
       "oplora_scaled")
-        lrs=(0.5 5.0)
+        lrs=(0.5 1.0 2.0 5.0)
         method_args=(
           "${sgd_args[@]}"
           --use_lora \
