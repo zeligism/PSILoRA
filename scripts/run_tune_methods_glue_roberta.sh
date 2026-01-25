@@ -9,10 +9,9 @@ RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
 SEEDS=(0)
-GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "rte")
+GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
 METHODS=("lora" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
 LORA_RANKS=(8)
-# Methods: lora, full, svdlora, oplora, oplora_scaled, precond_lora, dora
 
 # - no saving models, an interrupted run has to restart from scratch
 # - constant lr scheduler in order not to mess up tuning
@@ -118,8 +117,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             )
             ;;
           "oplora")
-            # lrs=(1e-3 2e-3 5e-3)
-            lrs=()
+            lrs=()  # XXX
             method_args=(
               "${sgd_args[@]}"
               --use_lora \
@@ -145,7 +143,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             )
             ;;
           "oplora_scaled")
-            lrs=(0.05 0.1 0.2 0.5)
+            lrs=(0.1 0.2 0.5)
             method_args=(
               "${sgd_args[@]}"
               --use_lora \
@@ -172,7 +170,6 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
         for lr in "${lrs[@]}"; do
           echo "========================================"
           run_id="seed=${seed},task=${task},method=${method},rank=${lora_rank},lr=${lr}"
-          echo "Running run: ${run_id}"
 
           output_dir="output/${EXPERIMENT}/${run_id}"
           if [[ -s "${output_dir}/all_results.json" ]]; then
@@ -187,6 +184,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
           fi
 
           # Run command
+          echo "Running run: ${run_id}"
           set +e  # don't exit on failure
           "${cmd[@]}" \
             --task_name "$task" \
