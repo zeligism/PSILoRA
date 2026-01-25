@@ -4,11 +4,11 @@
 set -euo pipefail
 
 # Experiment configuration
-EXPERIMENT="tune_methods_glue_roberta"
+EXPERIMENT="compare_methods_glue_roberta"
 RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
-SEEDS=(0)
+SEEDS=(0 1)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
 METHODS=("lora" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
 LORA_RANKS=(8)
