@@ -69,7 +69,7 @@ for seed in "${SEEDS[@]}"; do
         )
         ;;
       "svdlora")
-        lrs=()
+        lrs=(1e-4 2e-4 5e-4)
         method_args=(
           --use_lora \
           --lora_rank "$lora_rank" \
@@ -106,7 +106,6 @@ for seed in "${SEEDS[@]}"; do
     for lr in "${lrs[@]}"; do
       echo "========================================"
       run_id="seed=${seed},method=${method},rank=${lora_rank},lr=${lr}"
-      echo "Running run: ${run_id}"
 
       output_dir="output/${EXPERIMENT}/${run_id}"
       if [[ -s "${output_dir}/all_results.json" ]]; then
@@ -121,6 +120,7 @@ for seed in "${SEEDS[@]}"; do
       fi
 
       # Run command
+      echo "Running run: ${run_id}"
       set +e  # don't exit on failure
       set -x  # print full command
       "${cmd[@]}" \

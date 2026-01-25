@@ -21,9 +21,9 @@ class SVDLoRALinear(Linear, nn.Module):
         self._move_adapter_to_device_of_base_layer(adapter_name)
         self.set_adapter(adapter_name)
 
-    def set_adapter(self, adapter_names):
+    def set_adapter(self, adapter_names, **kwargs):
         # Override set_adapter so that lora_A and lora_B are always turned off
-        super().set_adapter(adapter_names)
+        super().set_adapter(adapter_names, **kwargs)
         self.lora_A.requires_grad = False
         self.lora_B.requires_grad = False
 

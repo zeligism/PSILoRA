@@ -423,8 +423,18 @@ def main():
         if training_args.use_svdlora:
             # Replace all nn.Linear with SVDLoRALinear
             from torch.nn import Linear
-            from svdlora_for_glue import SVDLoRALinear
-            peft_config._register_custom_module({Linear: SVDLoRALinear})
+            from svdlora_for_hf import SVDLoRALinear
+            custom_modules = {Linear: SVDLoRALinear}
+            # Some models (like gpt-2) use `transformers.pytorch_utils.Conv1D`.
+            # If we don't register it here, PEFT will wrap Conv1D with its standard LoRA layer.
+            # Forget about the term "Linear", it's agnostic to the base layer.
+            try:
+                from transformers.pytorch_utils import Conv1D
+                custom_modules[Conv1D] = SVDLoRALinear
+            except Exception:
+                pass
+
+            peft_config._register_custom_module(custom_modules)
 
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
@@ -664,11 +674,11 @@ def main():
     if training_args.use_svdlora:
         if training_args.use_svdlora_fista:
             logger.info("-----> Using SVDLoRA with FISTA")
-            from svdlora_for_glue import SVDFISTACallback
+            from svdlora_for_hf import SVDFISTACallback
             callbacks.append(SVDFISTACallback(momentum=training_args.momentum))
         else:
             logger.info("-----> Using SVDLoRA")
-            from svdlora_for_glue import SVDCallback
+            from svdlora_for_hf import SVDCallback
             callbacks.append(SVDCallback)
 
     trainer = Trainer(
