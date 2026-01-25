@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Optional
-from transformers import TrainingArguments
+from transformers import TrainingArguments, Seq2SeqTrainingArguments
 
 
 @dataclass
@@ -70,3 +70,8 @@ class OPLoRATrainingArguments(TrainingArguments):
     momentum: float = field(
         default=0.9, metadata={"help": "SGD's momentum"}
     )
+
+
+@dataclass
+class OPLoRASeq2SeqTrainingArguments(Seq2SeqTrainingArguments, OPLoRATrainingArguments):
+    pass
