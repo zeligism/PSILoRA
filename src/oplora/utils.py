@@ -162,11 +162,11 @@ def low_rank_sum(
     weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
     eye_r = torch.eye(weight_in_t.shape[0], device=weight_in_device, dtype=weight_in_dtype)
 
-    for i in range(int(2 * num_iters)):
+    for t in range(int(2 * num_iters)):
         prev_in  = weight_in_t.clone()
         prev_out = weight_out_t.clone()
 
-        if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
+        if start_turn == "in" and t % 2 == 0 or start_turn == "out" and t % 2 == 1:
             # ---------- Weight in ---------- #
             sum_in = weight_in.mul(lmbd_in if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
@@ -212,6 +212,7 @@ def scaled_low_rank_sum(
     lmbd_in = lmbd_out = lmbd
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+    # assert abs(coefficients[0] - 1.0) < 1e-6, "first coefficient must be 1.0"
 
     # ---- Force fp32 for all computations, then cast outputs back ---- #
     weight_in, _ = factors[0]
@@ -278,8 +279,8 @@ def scaled_low_rank_sum(
 
     # --- Main loop --- #
     weight_in_out, weight_out_out =  weight_in_t, weight_out_t
-    for i in range(int(2 * num_iters)):
-        if start_turn == "in" and i % 2 == 0 or start_turn == "out" and i % 2 == 1:
+    for t in range(int(2 * num_iters)):
+        if start_turn == "in" and t % 2 == 0 or start_turn == "out" and t % 2 == 1:
             # ---------- Weight in ---------- #
             # Compute scaled weight_out_t
             if metric_out.ndim == 1:
@@ -287,14 +288,15 @@ def scaled_low_rank_sum(
             else:
                 sweight_out_t = metric_out @ weight_out_t
             # Compute update
-            pivot = weight_in.mul(lmbd_in) + (sweight_out_t.T @ weight_out) @ weight_in
-            for i in range(1, len(coefficients)):
-                pfactor_in, _ = pfactors[i]
-                _, factor_out = factors[i]
-                # _, sfactor_out = sfactors[i]
+            pivot = weight_in.mul(lmbd_in)
+            pivot.add_((sweight_out_t.T @ weight_out) @ weight_in, alpha=coefficients[0])
+            for j in range(1, len(coefficients)):
+                pfactor_in, _ = pfactors[j]
+                _, factor_out = factors[j]
+                # _, sfactor_out = sfactors[j]
                 pivot.add_(
                     (weight_out_t.T @ factor_out) @ pfactor_in,
-                    alpha=coefficients[i]
+                    alpha=coefficients[j]
                 )
             # Precondition
             weight_in_out = _solve(
@@ -313,14 +315,15 @@ def scaled_low_rank_sum(
             else:
                 sweight_in_t = weight_in_t @ metric_in
             # Compute update
-            pivot = weight_out.mul(lmbd_out) + weight_out @ (weight_in @ sweight_in_t.T)
-            for i in range(1, len(coefficients)):
-                _, pfactor_out = pfactors[i]
-                factor_in, _ = factors[i]
-                # sfactor_in, _ = sfactors[i]
+            pivot = weight_out.mul(lmbd_out)
+            pivot.add_(weight_out @ (weight_in @ sweight_in_t.T), alpha=coefficients[0])
+            for j in range(1, len(coefficients)):
+                _, pfactor_out = pfactors[j]
+                factor_in, _ = factors[j]
+                # sfactor_in, _ = sfactors[j]
                 pivot.add_(
                     pfactor_out @ (factor_in @ weight_in_t.T),
-                    alpha=coefficients[i]
+                    alpha=coefficients[j]
                 )
             # Precondition
             weight_out_out = _solve(

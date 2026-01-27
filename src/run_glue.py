@@ -408,7 +408,7 @@ def main():
         target_modules = [target_module.strip() for target_module in target_modules]
         peft_config = LoraConfig(
             task_type="SEQ_CLS",
-            fan_in_fan_out=True,
+            fan_in_fan_out=True,  # XXX: This is not needed / degrading for Roberta-base, but keeping it for BC
             target_modules=target_modules,
             r=training_args.lora_rank,
             lora_alpha=training_args.lora_alpha,

@@ -16,6 +16,7 @@ LORA_RANKS=(8)
 # - no saving models, an interrupted run has to restart from scratch
 # - constant lr scheduler in order not to mess up tuning
 # - num_train_epochs is 0.5 for big datasets, 3 for small datasets (mnli vs. mrpc)
+# TODO: lr_scheduler_type should be linear!
 cmd=(
   ${RUN_CMD} \
     --model_name_or_path roberta-base \
@@ -143,7 +144,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             )
             ;;
           "oplora_scaled")
-            lrs=(0.2 0.5)
+            lrs=(0.2)
             method_args=(
               "${sgd_args[@]}"
               --use_lora \
@@ -173,8 +174,8 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
 
           output_dir="output/${EXPERIMENT}/${run_id}"
           if [[ -s "${output_dir}/all_results.json" ]]; then
-            echo "Skipping completed run: ${run_id}"
-            echo "----------------------------------------"
+            # echo "Skipping completed run: ${run_id}"
+            # echo "----------------------------------------"
             continue
           fi
           if [[ -d "${output_dir}" ]]; then
