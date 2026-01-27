@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Train on CIFAR-100 dataset with PatchMLP
-export CUDA_VISIBLE_DEVICES=3
+export CUDA_VISIBLE_DEVICES=0
 set -euo pipefail
 
 # Experiment configuration
@@ -57,7 +57,7 @@ for seed in "${SEEDS[@]}"; do
       for lr in "${LRs[@]}"; do
         echo "========================================"
         echo "Running seed=${seed} with method args: ${METHOD_ARGS}"
-        CMD="${RUN_CMD} seed=${seed} experiment=${EXPERIMENT} task=${TASK} ${METHOD_ARGS} lr=${lr} oplora_damping=${damping} two_level_kfac=true ${EXTRA_ARGS} continue_training=true" #     oplora_betas.0=0.0 oplora_betas.1=0.9 
+        CMD="${RUN_CMD} seed=${seed} experiment=${EXPERIMENT} task=${TASK} ${METHOD_ARGS} lr=${lr} oplora_damping=${damping} two_level_kfac=false ${EXTRA_ARGS} continue_training=true" #     oplora_betas.0=0.0 oplora_betas.1=0.9 
         echo "+ ${CMD}"
         eval "${CMD}"
         echo "Finished seed=${seed} with method args: ${METHOD_ARGS}"
