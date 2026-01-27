@@ -45,6 +45,9 @@ from transformers.utils.versions import require_version
 from peft import LoraConfig, get_peft_model
 from oplora_training_args import OPLoRASeq2SeqTrainingArguments
 
+RETURN_OVERFLOWING_TOKENS = True
+NO_ANSWER = ""
+
 
 # Will error if the minimal version of Transformers is not installed. Remove at your own risks.
 # check_min_version("4.57.0.dev0")
@@ -392,7 +395,6 @@ def main():
         target_modules = [target_module.strip() for target_module in target_modules]
         peft_config = LoraConfig(
             task_type="SEQ_2_SEQ_LM",
-            fan_in_fan_out=True,
             target_modules=target_modules,
             r=training_args.lora_rank,
             lora_alpha=training_args.lora_alpha,
@@ -503,7 +505,7 @@ def main():
             return " ".join(["question:", _question.lstrip(), "context:", _context.lstrip()])
 
         inputs = [generate_input(question, context) for question, context in zip(questions, contexts)]
-        targets = [answer["text"][0] if len(answer["text"]) > 0 else "" for answer in answers]
+        targets = [answer["text"][0] if len(answer["text"]) > 0 else NO_ANSWER for answer in answers]
         return inputs, targets
 
     def preprocess_function(examples):
@@ -527,14 +529,11 @@ def main():
     def preprocess_validation_function(examples):
         inputs, targets = preprocess_squad_batch(examples, question_column, context_column, answer_column)
 
-        model_inputs = tokenizer(
-            inputs,
-            max_length=max_seq_length,
-            padding=padding,
-            truncation=True,
-            return_overflowing_tokens=True,
-            return_offsets_mapping=True,
+        model_inputs = tokenizer(inputs, max_length=max_seq_length, padding=padding, truncation=True,
+            return_overflowing_tokens=RETURN_OVERFLOWING_TOKENS,
+            return_offsets_mapping=RETURN_OVERFLOWING_TOKENS,
         )
+
         # Tokenize targets with the `text_target` keyword argument
         labels = tokenizer(text_target=targets, max_length=max_answer_length, padding=padding, truncation=True)
 
@@ -544,24 +543,30 @@ def main():
             labels["input_ids"] = [
                 [(l if l != tokenizer.pad_token_id else -100) for l in label] for label in labels["input_ids"]
             ]
+        
+        if RETURN_OVERFLOWING_TOKENS:
+            # Since one example might give us several features if it has a long context, we need a map from a feature to
+            # its corresponding example. This key gives us just that.
+            sample_mapping = model_inputs.pop("overflow_to_sample_mapping")
 
-        # Since one example might give us several features if it has a long context, we need a map from a feature to
-        # its corresponding example. This key gives us just that.
-        sample_mapping = model_inputs.pop("overflow_to_sample_mapping")
+            # For evaluation, we will need to convert our predictions to substrings of the context, so we keep the
+            # corresponding example_id and we will store the offset mappings.
+            model_inputs["example_id"] = []
+            # Augment the overflowing tokens to the labels
+            labels_out = []
 
-        # For evaluation, we will need to convert our predictions to substrings of the context, so we keep the
-        # corresponding example_id and we will store the offset mappings.
-        model_inputs["example_id"] = []
-        # Augment the overflowing tokens to the labels
-        labels_out = []
+            for i in range(len(model_inputs["input_ids"])):
+                # One example can give several spans, this is the index of the example containing this span of text.
+                sample_index = sample_mapping[i]
+                model_inputs["example_id"].append(examples["id"][sample_index])
+                labels_out.append(labels["input_ids"][sample_index])
 
-        for i in range(len(model_inputs["input_ids"])):
-            # One example can give several spans, this is the index of the example containing this span of text.
-            sample_index = sample_mapping[i]
-            model_inputs["example_id"].append(examples["id"][sample_index])
-            labels_out.append(labels["input_ids"][sample_index])
+            model_inputs["labels"] = labels_out
 
-        model_inputs["labels"] = labels_out
+        else:
+            model_inputs["example_id"] = examples["id"]
+            model_inputs["labels"] = labels["input_ids"]
+
         return model_inputs
 
     if training_args.do_train:
@@ -660,23 +665,40 @@ def main():
         preds = np.where(preds != -100, preds, tokenizer.pad_token_id)
         decoded_preds = tokenizer.batch_decode(preds, skip_special_tokens=True)
 
-        # Build a map example to its corresponding features.
-        example_id_to_index = {k: i for i, k in enumerate(examples["id"])}
-        feature_per_example = {example_id_to_index[feature["example_id"]]: i for i, feature in enumerate(features)}
-        predictions = {}
-        # Let's loop over all the examples!
-        for example_index, example in enumerate(examples):
-            # This is the index of the feature associated to the current example.
-            feature_index = feature_per_example[example_index]
-            predictions[example["id"]] = decoded_preds[feature_index]
+        if RETURN_OVERFLOWING_TOKENS:
+            # Build a map example to its corresponding features.
+            example_id_to_index = {k: i for i, k in enumerate(examples["id"])}
+            feature_per_example = {example_id_to_index[feature["example_id"]]: i for i, feature in enumerate(features)}
+            predictions = {}
+            # Let's loop over all the examples!
+            for example_index, example in enumerate(examples):
+                # This is the index of the feature associated to the current example.
+                feature_index = feature_per_example[example_index]
+                predictions[example["id"]] = decoded_preds[feature_index]
 
-        # Format the result to the format the metric expects.
-        if data_args.version_2_with_negative:
-            formatted_predictions = [
-                {"id": k, "prediction_text": v, "no_answer_probability": 0.0} for k, v in predictions.items()
-            ]
+            # Format the result to the format the metric expects.
+            if data_args.version_2_with_negative:
+                formatted_predictions = [
+                    {"id": k, "prediction_text": v, "no_answer_probability": 0.0} for k, v in predictions.items()
+                ]
+            else:
+                formatted_predictions = [{"id": k, "prediction_text": v} for k, v in predictions.items()]
+        
         else:
-            formatted_predictions = [{"id": k, "prediction_text": v} for k, v in predictions.items()]
+            decoded_preds = [p.strip() for p in decoded_preds]
+            predictions = {i: pred for i, pred in zip(features["example_id"], decoded_preds)}
+
+            if data_args.version_2_with_negative:
+                formatted_predictions = [
+                    {
+                        "id": i, 
+                        "prediction_text": "" if pred == NO_ANSWER else pred,
+                        "no_answer_probability": 0.0
+                    }
+                    for i, pred in predictions.items()
+                ]
+            else:
+                formatted_predictions = [{"id": i, "prediction_text": pred} for i, pred in predictions.items()]
 
         references = [{"id": ex["id"], "answers": ex[answer_column]} for ex in examples]
         return EvalPrediction(predictions=formatted_predictions, label_ids=references)

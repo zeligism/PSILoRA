@@ -11,12 +11,13 @@ RUNNER=(torchrun --standalone --nproc_per_node "$(gpu_count)")
 # Experiment configuration
 model=t5
 task=squadv2
-optim=sgd  # sgd or adamw
-lora=oplora_scaled  # lora, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
-num_train_epochs=3
+optim=adamw  # sgd or adamw
+lora=lora  # lora, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
+num_train_epochs=2
 
 # Optim
-lr=1e-3  # SGD (~5e-3), AdamW (~1e-5)
+
+lr=1e-4  # SGD (~5e-3), AdamW (~1e-5)
 momentum=0.9
 adam_beta1=0.9
 adam_beta2=0.999
@@ -30,10 +31,10 @@ lora_rank=8
 oplora_iters=0
 oplora_lmbd=1e-2
 # Scaled OPLoRA params
-lr=0.5
-oplora_damping=1e-8
+# lr=0.05
+oplora_damping=1e-5
 oplora_beta1=0.9
-oplora_beta2=0.99
+oplora_beta2=0.9
 oplora_kfac_metric=true
 oplora_metric_power=0.5
 lr_for_non_lora=1e-3
@@ -59,15 +60,27 @@ cmd=(
     --answer_column answers \
     --do_train \
     --do_eval \
+    --lr_scheduler_type "linear" \
+    --evaluation_strategy steps \
+    --save_strategy steps \
+    --eval_steps 2000 \
+    --save_steps 4000 \
+    --logging_steps 50 \
     --per_device_train_batch_size 12 \
     --max_seq_length 384 \
     --doc_stride 128 \
     --num_train_epochs $num_train_epochs \
+    --warmup_ratio 0.03 \
     --bf16 \
+    --report_to tensorboard \
     --version_2_with_negative \
     --predict_with_generate \
     --generation_max_length 16 \
-    --generation_num_beams 1
+    --generation_num_beams 1 \
+    --load_best_model_at_end \
+    --metric_for_best_model eval_f1 \
+    --greater_is_better True \
+    --save_total_limit 1
 )
 
 
