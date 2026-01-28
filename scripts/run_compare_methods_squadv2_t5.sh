@@ -70,7 +70,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
       # Set method-specific hyperparameters
       case $method in
         "lora")
-          lrs=(2e-4 5e-4)
+          lrs=(2e-4 5e-4 1e-3)
           method_args=(
             --use_lora \
             --lora_rank "$lora_rank" \
@@ -79,7 +79,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
           )
           ;;
         "full")
-          lrs=(2e-5 5e-5)
+          lrs=(2e-5 5e-5 1e-4)
           method_args=(
             "${adam_args[@]}"
           )
@@ -132,7 +132,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
           )
           ;;
         "oplora_scaled")
-          lrs=(0.2 0.5)
+          lrs=(0.2 0.5 1.0)
           method_args=(
             "${sgd_args[@]}"
             --use_lora \
