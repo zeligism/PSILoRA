@@ -5,6 +5,7 @@ import threading
 import torch
 import torch.nn as nn
 import torch.optim as optim
+import torch.distributed as dist
 
 from .utils import (
     _solve,
@@ -953,6 +954,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_in, metric_out = self.compute_metrics_and_update(
                 weight_in, weight_out, input, grad_output
             )
+
+            # TODO: remove precomputed inverses
             if isinstance(metric_in, tuple):
                 metric_in, metric_in_inv = metric_in
                 metric_out, metric_out_inv = metric_out
@@ -1069,26 +1072,6 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 if beta1 > 0.0:
                     self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
 
-            # if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
-            #     if metric_in.ndim == 2:
-            #         sv_in = torch.linalg.svdvals(metric_in)
-            #         sv_out = torch.linalg.svdvals(metric_out)
-            #         mean_in = torch.trace(metric_in).div(len(metric_in))
-            #         mean_out = torch.trace(metric_out).div(len(metric_out))
-            #     else:
-            #         sv_in = metric_in
-            #         sv_out = metric_out
-            #         mean_in = metric_in.mean()
-            #         mean_out = metric_out.mean()
-            #     cond_in = (sv_in[0] / sv_in[-1].clamp_min(1e-12)).item() if sv_in.numel() > 0 else float("inf")
-            #     cond_out = (sv_out[0] / sv_out[-1].clamp_min(1e-12)).item() if sv_out.numel() > 0 else float("inf")
-            #     logger.info(
-            #         f"[ScaledOPLoRA] step={group['step']:d} module={name} "
-            #         f"mean_in={mean_in.item():.3e} "
-            #         f"mean_out={mean_out.item():.3e} "
-            #         f"cond_in={cond_in:.3e} cond_out={cond_out:.3e}",
-            #     )
-
         for name, param in self.other_parameters.items():
             adam_args_for_other_parameters = self.adam_args_for_other_parameters.copy()
             lr = adam_args_for_other_parameters.pop("lr", 1e-3)
@@ -1129,6 +1112,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 GGt = grad_output.T @ (input @ input.T) @ grad_output
             metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
             metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
+            if dist.is_initialized():
+                dist.all_reduce(metric_in, op=dist.ReduceOp.AVG)
+                dist.all_reduce(metric_out, op=dist.ReduceOp.AVG)
 
             # Adding a damping term to the metrics is important
             eye_in = torch.eye(metric_in.shape[0]).to(metric_in)
@@ -1156,6 +1142,10 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
                 GGt = (grad_output * ((input @ input.T) @ grad_output)).sum(dim=0)
             metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
             metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
+            if dist.is_initialized():
+                dist.all_reduce(metric_in, op=dist.ReduceOp.AVG)
+                dist.all_reduce(metric_out, op=dist.ReduceOp.AVG)
+
             metric_in = metric_in.add(group["damping"])
             metric_out = metric_out.add(group["damping"])
             metric_power = group["metric_power"]

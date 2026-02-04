@@ -79,7 +79,7 @@ for seed in "${SEEDS[@]}"; do
         )
         ;;
       "oplora_scaled")
-        lrs=(0.5 1.0 2.0 5.0)
+        lrs=(0.2 0.5 1.0 2.0)
         method_args=(
           "${sgd_args[@]}"
           --use_lora \

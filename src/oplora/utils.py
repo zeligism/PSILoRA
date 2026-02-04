@@ -1,4 +1,5 @@
 import torch
+import torch.distributed as dist
 
 DEBUG = False
 _PRINTED_MSGS = set()
@@ -208,7 +209,12 @@ def scaled_low_rank_sum(
     lmbd: float = 0.0,
     inv_free: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-
+    """
+    factor_in: (r, n)
+    factor_out: (m, r)
+    metric_in: (n, n) or (n,)
+    metric_out: (m, m) or (m,)
+    """
     lmbd_in = lmbd_out = lmbd
     assert len(factors) >= 2, "factors must be a list of at least two tuples"
     assert len(factors) == len(coefficients), "coefficients must match the number of factors"
@@ -236,11 +242,6 @@ def scaled_low_rank_sum(
     eye_r = torch.eye(weight_in_t.shape[0], device=device, dtype=weight_in_t.dtype)
     metric_in, metric_out = metrics
 
-    # factor_in: (r, n)
-    # factor_out: (m, r)
-    # metric_in: (n, n) or (n,)
-    # metric_out: (m, m) or (m,)
-
     # Precompute preconditioned and scaled factors
     if metric_in.ndim == 1:
         pfactors = [
@@ -260,23 +261,6 @@ def scaled_low_rank_sum(
         ]
     pfactors = [None] + pfactors  # add dummy for the first factor to match length
 
-    # if metric_in.ndim == 1:
-    #     sfactors = [
-    #         (
-    #             factor_in * metric_in.view(1, -1),
-    #             metric_out.view(-1, 1) * factor_out,
-    #         )
-    #         for factor_in, factor_out in factors
-    #     ]
-    # else:
-    #     sfactors = [
-    #         (
-    #             factor_in @ metric_in,
-    #             metric_out @ factor_out,
-    #         )
-    #         for factor_in, factor_out in factors
-    #     ]
-
     # --- Main loop --- #
     weight_in_out, weight_out_out =  weight_in_t, weight_out_t
     for t in range(int(2 * num_iters)):
@@ -293,11 +277,10 @@ def scaled_low_rank_sum(
             for j in range(1, len(coefficients)):
                 pfactor_in, _ = pfactors[j]
                 _, factor_out = factors[j]
-                # _, sfactor_out = sfactors[j]
-                pivot.add_(
-                    (weight_out_t.T @ factor_out) @ pfactor_in,
-                    alpha=coefficients[j]
-                )
+                proj_factor = (weight_out_t.T @ factor_out) @ pfactor_in
+                if dist.is_initialized():
+                    dist.all_reduce(proj_factor, op=dist.ReduceOp.AVG)
+                pivot.add_(proj_factor, alpha=coefficients[j])
             # Precondition
             weight_in_out = _solve(
                 sweight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in),
@@ -320,11 +303,10 @@ def scaled_low_rank_sum(
             for j in range(1, len(coefficients)):
                 _, pfactor_out = pfactors[j]
                 factor_in, _ = factors[j]
-                # sfactor_in, _ = sfactors[j]
-                pivot.add_(
-                    pfactor_out @ (factor_in @ weight_in_t.T),
-                    alpha=coefficients[j]
-                )
+                proj_factor = pfactor_out @ (factor_in @ weight_in_t.T)
+                if dist.is_initialized():
+                    dist.all_reduce(proj_factor, op=dist.ReduceOp.AVG)
+                pivot.add_(proj_factor, alpha=coefficients[j])
             # Precondition
             weight_out_out = _solve(
                 weight_in_t @ sweight_in_t.T + eye_r.mul(lmbd_out),
