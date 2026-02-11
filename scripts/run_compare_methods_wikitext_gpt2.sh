@@ -63,7 +63,7 @@ for seed in "${SEEDS[@]}"; do
         )
         ;;
       "full")
-        lrs=(5e-5 1e-4)
+        lrs=(5e-5 1e-4 2e-4)
         method_args=(
           "${adam_args[@]}"
         )
@@ -79,7 +79,7 @@ for seed in "${SEEDS[@]}"; do
         )
         ;;
       "oplora_scaled")
-        lrs=(0.2 0.5 1.0 2.0)
+        lrs=(0.5 1.0 2.0)
         method_args=(
           "${sgd_args[@]}"
           --use_lora \
