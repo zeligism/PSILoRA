@@ -1,7 +1,19 @@
 import torch
 import torch.nn as nn
+import torch.distributed as dist
 from peft.tuners.lora import Linear
 from transformers import TrainerCallback
+
+
+@torch.no_grad()
+def _broadcast_module_params(module, src=0):
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    for p in module.parameters(recurse=False):
+        if p is not None:
+            dist.broadcast(p.data, src=src)
+    for b in module.buffers(recurse=False):
+        dist.broadcast(b.data, src=src)
 
 
 class SVDLoRALinear(Linear, nn.Module):
@@ -63,16 +75,37 @@ class SVDLoRALinear(Linear, nn.Module):
         return result
 
     @torch.no_grad()
-    def project_back(self):
+    def project_back_local(self):
         for adapter_name in self.lora_W.keys():
             r = self.r[adapter_name]
-            U, S, Vt = torch.linalg.svd(self.lora_W[adapter_name].weight)
+            W = self.lora_W[adapter_name].weight
+            U, S, Vt = torch.linalg.svd(W.float(), full_matrices=False)
+
             S_r_sqrt = torch.diag(S[:r]).sqrt()
-            self.lora_A[adapter_name].weight.copy_(S_r_sqrt @ Vt[:r, :])
-            self.lora_B[adapter_name].weight.copy_(U[:, :r] @ S_r_sqrt)
+            lora_A_weight = (S_r_sqrt @ Vt[:r, :]).to(self.lora_A[adapter_name].weight.dtype)
+            lora_B_weight = (U[:, :r] @ S_r_sqrt).to(self.lora_B[adapter_name].weight.dtype)
+            self.lora_A[adapter_name].weight.copy_(lora_A_weight)
+            self.lora_B[adapter_name].weight.copy_(lora_B_weight)
+
             if self.lora_bias[adapter_name]:
                 self.lora_B[adapter_name].bias.copy_(self.lora_W[adapter_name].bias)
-            self.lora_W[adapter_name].weight.copy_(self.lora_B[adapter_name].weight @ self.lora_A[adapter_name].weight)
+
+            self.lora_W[adapter_name].weight.copy_(lora_B_weight @ lora_A_weight)
+
+    @torch.no_grad()
+    def project_back(self):
+        do_proj = True
+        if dist.is_available() and dist.is_initialized():
+            do_proj = dist.get_rank() == 0
+
+        if do_proj:
+            self.project_back_local()
+
+        if dist.is_available() and dist.is_initialized():
+            for adapter_name in self.lora_W.keys():
+                _broadcast_module_params(self.lora_A[adapter_name], src=0)
+                _broadcast_module_params(self.lora_B[adapter_name], src=0)
+                _broadcast_module_params(self.lora_W[adapter_name], src=0)
 
     @torch.no_grad()
     def fista(self, momentum, reproject_back=False):
