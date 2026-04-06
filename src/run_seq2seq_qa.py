@@ -43,7 +43,8 @@ from transformers.utils import check_min_version
 from transformers.utils.versions import require_version
 
 from peft import LoraConfig, get_peft_model
-from oplora_training_args import OPLoRASeq2SeqTrainingArguments
+from lora_one_for_hf import initialize_lora_one
+from oplora_training_args import OPLoRASeq2SeqTrainingArguments, validate_adapter_flags
 
 RETURN_OVERFLOWING_TOKENS = True
 NO_ANSWER = ""
@@ -286,6 +287,7 @@ def main():
         model_args, data_args, training_args = parser.parse_json_file(json_file=os.path.abspath(sys.argv[1]))
     else:
         model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+    validate_adapter_flags(training_args)
 
     # Setup logging
     logging.basicConfig(
@@ -385,7 +387,7 @@ def main():
     )
 
     # ==================================================================================================== #
-    uses_adapters = training_args.use_lora or training_args.use_svdlora or training_args.use_oplora
+    uses_adapters = training_args.use_lora or training_args.use_lora_one or training_args.use_svdlora or training_args.use_oplora
     assert not (training_args.use_svdlora and training_args.use_oplora), "Can't use SVDLoRA and OPLoRA together"
     if uses_adapters:
         logger.info("-----> Using LoRA")
@@ -645,6 +647,16 @@ def main():
         label_pad_token_id=label_pad_token_id,
         pad_to_multiple_of=8 if training_args.fp16 else None,
     )
+
+    if training_args.use_lora_one:
+        logger.info("-----> Using LoRA-One")
+        initialize_lora_one(
+            model=model,
+            train_dataset=train_dataset,
+            data_collator=data_collator,
+            training_args=training_args,
+            log=logger,
+        )
 
     metric = evaluate.load(
         "squad_v2" if data_args.version_2_with_negative else "squad", cache_dir=model_args.cache_dir

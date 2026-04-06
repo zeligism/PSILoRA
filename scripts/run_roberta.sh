@@ -10,7 +10,7 @@ export TOKENIZERS_PARALLELISM=false
 model=roberta
 task=cola    # mnli, mrpc, cola, rte, sts-b, etc.
 optim=sgd  # sgd or adamw
-lora=oplora_scaled  # lora, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
+lora=oplora_scaled  # lora, lora_one, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
 num_train_epochs=3
 
 # Optim
@@ -24,6 +24,9 @@ max_grad_norm=1.0
 
 # LoRA
 lora_rank=8
+lora_one_init_batch_size=1
+lora_one_init_iters=8
+lora_one_gamma=128
 # OPLoRA params
 oplora_iters=0
 oplora_lmbd=1e-2
@@ -103,6 +106,18 @@ if [[ $lora == "lora" ]]; then
     --lora_alpha $lora_rank
   )
   lora_id="lora(rank=${lora_rank})"
+
+elif [[ $lora == "lora_one" ]]; then
+  cmd+=(
+    --use_lora \
+    --use_lora_one \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank \
+    --lora_one_init_batch_size $lora_one_init_batch_size \
+    --lora_one_init_iters $lora_one_init_iters \
+    --lora_one_gamma $lora_one_gamma
+  )
+  lora_id="lora_one(rank=${lora_rank}_bsz=${lora_one_init_batch_size}_iters=${lora_one_init_iters}_gamma=${lora_one_gamma})"
 
 elif [[ $lora == "svdlora" ]]; then
   cmd+=(

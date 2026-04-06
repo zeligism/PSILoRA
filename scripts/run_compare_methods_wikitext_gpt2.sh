@@ -12,7 +12,7 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0)
 LORA_RANKS=(8)
-METHODS=("lora" "oplora_scaled" "svdlora" "full")
+METHODS=("lora" "lora_one" "oplora_scaled" "svdlora" "full")
 
 sgd_args=(
   --optim sgd \
@@ -65,6 +65,19 @@ for seed in "${SEEDS[@]}"; do
       "full")
         lrs=(5e-5 1e-4 2e-4)
         method_args=(
+          "${adam_args[@]}"
+        )
+        ;;
+      "lora_one")
+        lrs=(1e-4 2e-4 5e-4)
+        method_args=(
+          --use_lora \
+          --use_lora_one \
+          --lora_rank "$lora_rank" \
+          --lora_alpha "$lora_rank" \
+          --lora_one_init_batch_size 1 \
+          --lora_one_init_iters 8 \
+          --lora_one_gamma 128 \
           "${adam_args[@]}"
         )
         ;;

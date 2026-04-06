@@ -3,6 +3,34 @@ from typing import Optional
 from transformers import TrainingArguments, Seq2SeqTrainingArguments
 
 
+def validate_adapter_flags(training_args):
+    if training_args.use_lora_one:
+        if not training_args.use_lora:
+            raise ValueError("`--use_lora_one` requires `--use_lora`.")
+        if training_args.lora_one_init_batch_size <= 0:
+            raise ValueError("`--lora_one_init_batch_size` must be positive.")
+        if training_args.lora_one_init_iters <= 0:
+            raise ValueError("`--lora_one_init_iters` must be positive.")
+        if training_args.lora_one_gamma <= 0:
+            raise ValueError("`--lora_one_gamma` must be positive.")
+        conflicting_flags = [
+            "use_svdlora",
+            "use_svdlora_fista",
+            "use_oplora",
+            "use_oplora_proj",
+            "use_oplora_fista",
+            "use_oplora_scaled",
+            "use_precond_lora",
+        ]
+        enabled_conflicts = [f"--{flag}" for flag in conflicting_flags if getattr(training_args, flag)]
+        if enabled_conflicts:
+            raise ValueError(
+                "`--use_lora_one` is mutually exclusive with: " + ", ".join(enabled_conflicts)
+            )
+        if not training_args.do_train:
+            raise ValueError("`--use_lora_one` requires `--do_train`.")
+
+
 @dataclass
 class OPLoRATrainingArguments(TrainingArguments):
     lora_rank: int = field(
@@ -21,6 +49,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     )
     use_lora: bool = field(
         default=False, metadata={"help": "whether to finetune using LoRA"}
+    )
+    use_lora_one: bool = field(
+        default=False, metadata={"help": "whether to initialize LoRA with LoRA-One before training"}
     )
     use_precond_lora: bool = field(
         default=False, metadata={"help": "whether to finetune using Precond. LoRA.  `use_lora` must also be true."}
@@ -69,6 +100,15 @@ class OPLoRATrainingArguments(TrainingArguments):
     )
     momentum: float = field(
         default=0.9, metadata={"help": "SGD's momentum"}
+    )
+    lora_one_init_batch_size: int = field(
+        default=1, metadata={"help": "micro-batch size used for LoRA-One gradient estimation"}
+    )
+    lora_one_init_iters: int = field(
+        default=8, metadata={"help": "number of batches used for LoRA-One gradient estimation"}
+    )
+    lora_one_gamma: float = field(
+        default=128.0, metadata={"help": "LoRA-One gamma scaling used in spectral initialization"}
     )
 
 

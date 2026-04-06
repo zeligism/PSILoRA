@@ -66,7 +66,8 @@ from transformers.utils import check_min_version
 from transformers.utils.versions import require_version
 
 from peft import LoraConfig, get_peft_model
-from oplora_training_args import OPLoRATrainingArguments
+from lora_one_for_hf import initialize_lora_one
+from oplora_training_args import OPLoRATrainingArguments, validate_adapter_flags
 
 
 # Will error if the minimal version of Transformers is not installed. Remove at your own risks.
@@ -292,6 +293,7 @@ def main():
         model_args, data_args, training_args = parser.parse_json_file(json_file=os.path.abspath(sys.argv[1]))
     else:
         model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+    validate_adapter_flags(training_args)
 
     # Setup logging
     logging.basicConfig(
@@ -486,7 +488,7 @@ def main():
         logger.info(f"Training new model from scratch - Total size={n_params / 2**20:.2f}M params")
 
     # ==================================================================================================== #
-    uses_adapters = training_args.use_lora or training_args.use_svdlora or training_args.use_oplora
+    uses_adapters = training_args.use_lora or training_args.use_lora_one or training_args.use_svdlora or training_args.use_oplora
     assert not (training_args.use_svdlora and training_args.use_oplora), "Can't use SVDLoRA and OPLoRA together"
     if uses_adapters:
         logger.info("-----> Using LoRA")
@@ -673,6 +675,16 @@ def main():
             labels = labels[:, 1:].reshape(-1)
             preds = preds[:, :-1].reshape(-1)
             return metric.compute(predictions=preds, references=labels)
+
+    if training_args.use_lora_one:
+        logger.info("-----> Using LoRA-One")
+        initialize_lora_one(
+            model=model,
+            train_dataset=train_dataset,
+            data_collator=default_data_collator,
+            training_args=training_args,
+            log=logger,
+        )
 
 
     # ==================================================================================================== #
