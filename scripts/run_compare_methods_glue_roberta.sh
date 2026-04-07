@@ -10,7 +10,7 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0 1)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
-METHODS=("lora" "lora_one" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
+METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -106,6 +106,16 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_one_init_batch_size 1 \
               --lora_one_init_iters 8 \
               --lora_one_gamma 128 \
+              "${adam_args[@]}"
+            )
+            ;;
+          "lora_pro")
+            lrs=(2e-4)
+            method_args=(
+              --use_lora \
+              --use_lora_pro \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
               "${adam_args[@]}"
             )
             ;;

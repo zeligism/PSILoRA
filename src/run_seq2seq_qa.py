@@ -387,7 +387,13 @@ def main():
     )
 
     # ==================================================================================================== #
-    uses_adapters = training_args.use_lora or training_args.use_lora_one or training_args.use_svdlora or training_args.use_oplora
+    uses_adapters = (
+        training_args.use_lora
+        or training_args.use_lora_one
+        or training_args.use_lora_pro
+        or training_args.use_svdlora
+        or training_args.use_oplora
+    )
     assert not (training_args.use_svdlora and training_args.use_oplora), "Can't use SVDLoRA and OPLoRA together"
     if uses_adapters:
         logger.info("-----> Using LoRA")
@@ -727,6 +733,37 @@ def main():
                 "momentum": training_args.momentum
             }
         )
+
+    # --- LoRA-Pro --- #
+    if training_args.use_lora and training_args.use_lora_pro:
+        from oplora.optimizer import SGDWithLoRAPro, AdamWWithLoRAPro
+        logger.info("-----> Using LoRA-Pro")
+        if training_args.optim.startswith("sgd"):
+            optimizer_cls_and_kwargs = (
+                SGDWithLoRAPro,
+                {
+                    "model": model,  # trick to make HF pass model instead of params
+                    "lr": training_args.learning_rate,
+                    "momentum": training_args.momentum,
+                    "weight_decay": training_args.weight_decay,
+                    "max_grad_norm": training_args.max_grad_norm,
+                }
+            )
+        else:
+            optimizer_cls_and_kwargs = (
+                AdamWWithLoRAPro,
+                {
+                    "model": model,  # trick to make HF pass model instead of params
+                    "lr": training_args.learning_rate,
+                    "betas": (training_args.adam_beta1, training_args.adam_beta2),
+                    "eps": training_args.adam_epsilon,
+                    "weight_decay": training_args.weight_decay,
+                    "max_grad_norm": training_args.max_grad_norm,
+                }
+            )
+
+        # LoRA-Pro clips the equivalent full gradient internally.
+        training_args.max_grad_norm = 1e10
 
     # --- Precond. LoRA --- #
     if training_args.use_lora and training_args.use_precond_lora:

@@ -30,6 +30,32 @@ def validate_adapter_flags(training_args):
         if not training_args.do_train:
             raise ValueError("`--use_lora_one` requires `--do_train`.")
 
+    if training_args.use_lora_pro:
+        if not training_args.use_lora:
+            raise ValueError("`--use_lora_pro` requires `--use_lora`.")
+        conflicting_flags = [
+            "use_lora_one",
+            "use_svdlora",
+            "use_svdlora_fista",
+            "use_oplora",
+            "use_oplora_proj",
+            "use_oplora_fista",
+            "use_oplora_scaled",
+            "use_precond_lora",
+        ]
+        enabled_conflicts = [f"--{flag}" for flag in conflicting_flags if getattr(training_args, flag)]
+        if enabled_conflicts:
+            raise ValueError(
+                "`--use_lora_pro` is mutually exclusive with: " + ", ".join(enabled_conflicts)
+            )
+        if not training_args.do_train:
+            raise ValueError("`--use_lora_pro` requires `--do_train`.")
+        if training_args.weight_decay != 0.0:
+            raise ValueError(
+                "`--use_lora_pro` currently requires `--weight_decay 0.0` "
+                "on the HF adapter-only path."
+            )
+
 
 @dataclass
 class OPLoRATrainingArguments(TrainingArguments):
@@ -52,6 +78,9 @@ class OPLoRATrainingArguments(TrainingArguments):
     )
     use_lora_one: bool = field(
         default=False, metadata={"help": "whether to initialize LoRA with LoRA-One before training"}
+    )
+    use_lora_pro: bool = field(
+        default=False, metadata={"help": "whether to finetune using LoRA-Pro. `use_lora` must also be true."}
     )
     use_precond_lora: bool = field(
         default=False, metadata={"help": "whether to finetune using Precond. LoRA.  `use_lora` must also be true."}

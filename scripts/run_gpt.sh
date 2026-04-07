@@ -13,7 +13,7 @@ RUNNER=(torchrun --standalone --nproc_per_node "$(gpu_count)")
 model=gpt2
 task=wikitext
 optim=sgd  # sgd or adamw
-lora=oplora_scaled  # lora, lora_one, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
+lora=oplora_scaled  # lora, lora_one, lora_pro, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
 num_train_epochs=3
 
 # Optim
@@ -123,6 +123,15 @@ elif [[ $lora == "lora_one" ]]; then
     --lora_one_gamma $lora_one_gamma
   )
   lora_id="lora_one(rank=${lora_rank}_bsz=${lora_one_init_batch_size}_iters=${lora_one_init_iters}_gamma=${lora_one_gamma})"
+
+elif [[ $lora == "lora_pro" ]]; then
+  cmd+=(
+    --use_lora \
+    --use_lora_pro \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank
+  )
+  lora_id="lora_pro(rank=${lora_rank})"
 
 elif [[ $lora == "svdlora" ]]; then
   cmd+=(

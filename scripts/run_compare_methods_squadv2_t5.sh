@@ -9,8 +9,8 @@ RUN_CMD="python src/run_seq2seq_qa.py"
 EXTRA_ARGS="$*"
 
 SEEDS=(0 1)
-# METHODS=("lora" "lora_one" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
-METHODS=("lora" "lora_one" "full" "oplora_scaled")
+# METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
+METHODS=("lora" "lora_one" "lora_pro" "full" "oplora_scaled")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -94,6 +94,16 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             --lora_one_init_batch_size 1 \
             --lora_one_init_iters 8 \
             --lora_one_gamma 128 \
+            "${adam_args[@]}"
+          )
+          ;;
+        "lora_pro")
+          lrs=(2e-4 5e-4 1e-3)
+          method_args=(
+            --use_lora \
+            --use_lora_pro \
+            --lora_rank "$lora_rank" \
+            --lora_alpha "$lora_rank" \
             "${adam_args[@]}"
           )
           ;;
