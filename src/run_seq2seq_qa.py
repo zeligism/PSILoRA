@@ -42,8 +42,8 @@ from transformers.trainer_utils import EvalLoopOutput, EvalPrediction
 from transformers.utils import check_min_version
 from transformers.utils.versions import require_version
 
-from peft import LoraConfig, get_peft_model
-from lora_one_for_hf import initialize_lora_one
+from hf_adapter_utils import build_hf_callbacks, maybe_initialize_hf_lora_one, wrap_hf_model_with_lora
+from hf_optimizer_utils import build_hf_optimizer_cls_and_kwargs
 from oplora_training_args import OPLoRASeq2SeqTrainingArguments, validate_adapter_flags
 
 RETURN_OVERFLOWING_TOKENS = True
@@ -386,53 +386,12 @@ def main():
         trust_remote_code=model_args.trust_remote_code,
     )
 
-    # ==================================================================================================== #
-    uses_adapters = (
-        training_args.use_lora
-        or training_args.use_lora_one
-        or training_args.use_lora_pro
-        or training_args.use_svdlora
-        or training_args.use_oplora
+    model = wrap_hf_model_with_lora(
+        model,
+        training_args,
+        task_type="SEQ_2_SEQ_LM",
+        log=logger,
     )
-    assert not (training_args.use_svdlora and training_args.use_oplora), "Can't use SVDLoRA and OPLoRA together"
-    if uses_adapters:
-        logger.info("-----> Using LoRA")
-        target_modules = training_args.target_modules
-        assert target_modules is not None
-        target_modules = target_modules.split(",")
-        target_modules = [target_module.strip() for target_module in target_modules]
-        peft_config = LoraConfig(
-            task_type="SEQ_2_SEQ_LM",
-            target_modules=target_modules,
-            r=training_args.lora_rank,
-            lora_alpha=training_args.lora_alpha,
-            lora_dropout=training_args.lora_dropout,
-        )
-        if training_args.gradient_checkpointing:
-            model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={"use_reentrant": False}
-            )
-
-        if training_args.use_svdlora:
-            # Replace all nn.Linear with SVDLoRALinear
-            from torch.nn import Linear
-            from svdlora_for_hf import SVDLoRALinear
-            custom_modules = {Linear: SVDLoRALinear}
-            # Some models (like gpt-2) use `transformers.pytorch_utils.Conv1D`.
-            # If we don't register it here, PEFT will wrap Conv1D with its standard LoRA layer.
-            # Forget about the term "Linear", it's agnostic to the base layer.
-            try:
-                from transformers.pytorch_utils import Conv1D
-                custom_modules[Conv1D] = SVDLoRALinear
-            except Exception:
-                pass
-
-            peft_config._register_custom_module(custom_modules)
-
-        model = get_peft_model(model, peft_config)
-        model.print_trainable_parameters()
-
-    # ==================================================================================================== #
 
     # We resize the embeddings only when necessary to avoid index errors. If you are creating a model from scratch
     # on a small vocab and want a smaller embedding size, remove this test.
@@ -654,15 +613,13 @@ def main():
         pad_to_multiple_of=8 if training_args.fp16 else None,
     )
 
-    if training_args.use_lora_one:
-        logger.info("-----> Using LoRA-One")
-        initialize_lora_one(
-            model=model,
-            train_dataset=train_dataset,
-            data_collator=data_collator,
-            training_args=training_args,
-            log=logger,
-        )
+    maybe_initialize_hf_lora_one(
+        model=model,
+        train_dataset=train_dataset,
+        data_collator=data_collator,
+        training_args=training_args,
+        log=logger,
+    )
 
     metric = evaluate.load(
         "squad_v2" if data_args.version_2_with_negative else "squad", cache_dir=model_args.cache_dir
@@ -721,146 +678,8 @@ def main():
         references = [{"id": ex["id"], "answers": ex[answer_column]} for ex in examples]
         return EvalPrediction(predictions=formatted_predictions, label_ids=references)
 
-    # ==================================================================================================== #
-    # Add option for SGD + momentum
-    optimizer_cls_and_kwargs = None
-    if training_args.optim.startswith("sgd"):
-        from torch.optim import SGD
-        optimizer_cls_and_kwargs = (
-            SGD,
-            {
-                "lr": training_args.learning_rate,
-                "momentum": training_args.momentum
-            }
-        )
-
-    # --- LoRA-Pro --- #
-    if training_args.use_lora and training_args.use_lora_pro:
-        from oplora.optimizer import SGDWithLoRAPro, AdamWWithLoRAPro
-        logger.info("-----> Using LoRA-Pro")
-        if training_args.optim.startswith("sgd"):
-            optimizer_cls_and_kwargs = (
-                SGDWithLoRAPro,
-                {
-                    "model": model,  # trick to make HF pass model instead of params
-                    "lr": training_args.learning_rate,
-                    "momentum": training_args.momentum,
-                    "weight_decay": training_args.weight_decay,
-                    "max_grad_norm": training_args.max_grad_norm,
-                }
-            )
-        else:
-            optimizer_cls_and_kwargs = (
-                AdamWWithLoRAPro,
-                {
-                    "model": model,  # trick to make HF pass model instead of params
-                    "lr": training_args.learning_rate,
-                    "betas": (training_args.adam_beta1, training_args.adam_beta2),
-                    "eps": training_args.adam_epsilon,
-                    "weight_decay": training_args.weight_decay,
-                    "max_grad_norm": training_args.max_grad_norm,
-                }
-            )
-
-        # LoRA-Pro clips the equivalent full gradient internally.
-        training_args.max_grad_norm = 1e10
-
-    # --- Precond. LoRA --- #
-    if training_args.use_lora and training_args.use_precond_lora:
-        from oplora.optimizer import SGDWithPreconditionedLora, AdamWWithPreconditionedLora
-        if training_args.optim.startswith("sgd"):
-            optimizer_cls_and_kwargs = (
-                SGDWithPreconditionedLora,
-                {
-                    "model": model,  # trick to make HF pass model instead of params
-                    "lr": training_args.learning_rate,
-                    "lmbd": training_args.oplora_lmbd,
-                    "momentum": training_args.momentum,
-                    "max_grad_norm": training_args.max_grad_norm,
-                }
-            )
-        else:
-            optimizer_cls_and_kwargs = (
-                AdamWWithPreconditionedLora,
-                {
-                    "model": model,  # trick to make HF pass model instead of params
-                    "lr": training_args.learning_rate,
-                    "lmbd": training_args.oplora_lmbd,
-                    "betas": (training_args.adam_beta1, training_args.adam_beta2),
-                    "weight_decay": training_args.weight_decay,
-                    "max_grad_norm": training_args.max_grad_norm,
-                }
-            )
-
-        # Ignore HF's grad clipping in this case
-        training_args.max_grad_norm = 1e10  # techincally disabled, just for logging
-
-
-    # --- OPLoRA --- #
-    if training_args.use_oplora:
-        assert training_args.optim.startswith("sgd"), "OPLoRA only supports SGD optimizer for now."  # TODO
-        assert training_args.weight_decay == 0.0, "OPLoRA doesn't support weight decay yet."  # TODO
-        from oplora.optimizer import (
-            OPLoraOptimizer,
-            OPLoraOptimizerProj,
-            OPLoraOptimizerFISTA,
-            ScaledOPLoraOptimizer
-        )
-        optimizer_cls = (
-            OPLoraOptimizerProj if training_args.use_oplora_proj
-            else OPLoraOptimizerFISTA if training_args.use_oplora_fista
-            else ScaledOPLoraOptimizer if training_args.use_oplora_scaled
-            else OPLoraOptimizer
-            )
-        optimizer_kwargs = {
-            "model": model,  # trick to make HF pass model instead of params
-            "lr": training_args.learning_rate,
-            "lookahead_iters": training_args.oplora_lookahead_iters,
-            "lmbd": training_args.oplora_lmbd,
-            "momentum": training_args.momentum,
-            "max_grad_norm": training_args.max_grad_norm,
-        }
-        if optimizer_cls == OPLoraOptimizer:
-            optimizer_kwargs.update({
-                "sgd_args_for_other_parameters": {
-                    "lr": training_args.learning_rate_for_non_lora,
-                    "momentum": training_args.momentum,
-                },
-            })
-        # Add Scaled OPLoRA specific params
-        if training_args.use_oplora_scaled:
-            optimizer_kwargs.pop("momentum")  # not used in Scaled OPLoRA
-            optimizer_kwargs.update({
-                "damping": training_args.oplora_damping,
-                "betas": (training_args.oplora_beta1, training_args.oplora_beta2),
-                "metric_type": "diagonal",  # TODO: make "lowrank" work!
-                "kfac_metric": training_args.oplora_kfac_metric,
-                "metric_power": training_args.oplora_metric_power,
-                "loss_reduction": "mean",
-                "adam_args_for_other_parameters": {
-                    "lr": training_args.learning_rate_for_non_lora,
-                    # "betas": (training_args.oplora_beta1, training_args.oplora_beta2),
-                    "weight_decay": training_args.weight_decay,
-                },
-                "quartic_kernel": "none",
-            })
-
-        optimizer_cls_and_kwargs = (optimizer_cls, optimizer_kwargs)
-
-        # Keep training_args.max_grad_norm for logging gradnorm getting naive (lora) clip coeff
-        training_args.max_grad_norm = 1e10
-
-    # --- SVDLoRA --- #
-    callbacks = []
-    if training_args.use_svdlora:
-        if training_args.use_svdlora_fista:
-            logger.info("-----> Using SVDLoRA with FISTA")
-            from svdlora_for_hf import SVDFISTACallback
-            callbacks.append(SVDFISTACallback(momentum=training_args.momentum))
-        else:
-            logger.info("-----> Using SVDLoRA")
-            from svdlora_for_hf import SVDCallback
-            callbacks.append(SVDCallback)
+    optimizer_cls_and_kwargs = build_hf_optimizer_cls_and_kwargs(training_args, model, logger)
+    callbacks = build_hf_callbacks(training_args, logger)
 
 
     # Initialize our Trainer

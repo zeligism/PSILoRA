@@ -3,7 +3,102 @@ from typing import Optional
 from transformers import TrainingArguments, Seq2SeqTrainingArguments
 
 
+ADAPTER_ENABLE_FLAGS = (
+    "use_lora",
+    "use_lora_one",
+    "use_lora_pro",
+    "use_precond_lora",
+    "use_svdlora",
+    "use_svdlora_fista",
+    "use_oplora",
+    "use_oplora_proj",
+    "use_oplora_fista",
+    "use_oplora_scaled",
+)
+LORA_VARIANT_FLAGS = (
+    "use_lora_one",
+    "use_lora_pro",
+    "use_precond_lora",
+)
+OPLORA_VARIANT_FLAGS = (
+    "use_oplora_proj",
+    "use_oplora_fista",
+    "use_oplora_scaled",
+)
+
+
+def _enabled_flags(training_args, flags):
+    return [flag for flag in flags if getattr(training_args, flag, False)]
+
+
+def _get_lora_family_method(training_args):
+    enabled_variants = _enabled_flags(training_args, LORA_VARIANT_FLAGS)
+    if len(enabled_variants) > 1:
+        raise ValueError(
+            "Only one of `--use_lora_one`, `--use_lora_pro`, or `--use_precond_lora` may be enabled."
+        )
+    if training_args.use_lora_one:
+        return "lora_one"
+    if training_args.use_lora_pro:
+        return "lora_pro"
+    if training_args.use_precond_lora:
+        return "precond_lora"
+    if training_args.use_lora and not _get_svdlora_method(training_args) and not _get_oplora_method(training_args):
+        return "lora"
+    return None
+
+
+def _get_svdlora_method(training_args):
+    return "svdlora_fista" if training_args.use_svdlora_fista else "svdlora" if training_args.use_svdlora else None
+
+
+def _get_oplora_method(training_args):
+    if training_args.use_oplora_proj:
+        return "oplora_proj"
+    if training_args.use_oplora_fista:
+        return "oplora_fista"
+    if training_args.use_oplora_scaled:
+        return "oplora_scaled"
+    if training_args.use_oplora:
+        return "oplora"
+    return None
+
+
+def get_adapter_method(training_args):
+    family_methods = [
+        method
+        for method in (
+            _get_lora_family_method(training_args),
+            _get_svdlora_method(training_args),
+            _get_oplora_method(training_args),
+        )
+        if method is not None
+    ]
+    if len(family_methods) > 1:
+        raise ValueError(
+            "Adapter methods are mutually exclusive. Enabled methods: " + ", ".join(family_methods)
+        )
+    return family_methods[0] if family_methods else None
+
+
+def uses_adapter_training(training_args):
+    return any(getattr(training_args, flag, False) for flag in ADAPTER_ENABLE_FLAGS)
+
+
 def validate_adapter_flags(training_args):
+    if training_args.use_svdlora_fista and not training_args.use_svdlora:
+        raise ValueError("`--use_svdlora_fista` requires `--use_svdlora`.")
+
+    enabled_oplora_variants = _enabled_flags(training_args, OPLORA_VARIANT_FLAGS)
+    if len(enabled_oplora_variants) > 1:
+        raise ValueError(
+            "Only one of `--use_oplora_proj`, `--use_oplora_fista`, or `--use_oplora_scaled` may be enabled."
+        )
+    if enabled_oplora_variants and not training_args.use_oplora:
+        raise ValueError(
+            f"`--{enabled_oplora_variants[0]}` requires `--use_oplora`."
+        )
+
     if training_args.use_lora_one:
         if not training_args.use_lora:
             raise ValueError("`--use_lora_one` requires `--use_lora`.")
@@ -55,6 +150,33 @@ def validate_adapter_flags(training_args):
                 "`--use_lora_pro` currently requires `--weight_decay 0.0` "
                 "on the HF adapter-only path."
             )
+
+    if training_args.use_precond_lora and not training_args.use_lora:
+        raise ValueError("`--use_precond_lora` requires `--use_lora`.")
+
+    method = get_adapter_method(training_args)
+    if method is not None:
+        if training_args.target_modules is None or not any(
+            target_module.strip() for target_module in training_args.target_modules.split(",")
+        ):
+            raise ValueError("Adapter methods require `--target_modules`.")
+        if training_args.lora_rank <= 0:
+            raise ValueError("`--lora_rank` must be positive when adapter training is enabled.")
+        if training_args.lora_alpha <= 0:
+            raise ValueError("`--lora_alpha` must be positive when adapter training is enabled.")
+
+    if training_args.use_oplora:
+        if not training_args.optim.startswith("sgd"):
+            raise ValueError("`--use_oplora` currently requires an SGD optimizer.")
+        if training_args.weight_decay != 0.0:
+            raise ValueError("`--use_oplora` currently requires `--weight_decay 0.0`.")
+        if training_args.oplora_lookahead_iters < 0:
+            raise ValueError("`--oplora_lookahead_iters` must be >= 0.")
+        if training_args.learning_rate_for_non_lora <= 0:
+            raise ValueError("`--learning_rate_for_non_lora` must be positive.")
+
+    if training_args.use_oplora_scaled and not (0.0 <= training_args.oplora_metric_power <= 1.0):
+        raise ValueError("`--oplora_metric_power` must be between 0 and 1 for scaled OPLoRA.")
 
 
 @dataclass
