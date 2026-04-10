@@ -14,3 +14,7 @@
 
 - For optimizer or math-path changes, add at least one targeted regression test or numeric sanity check.
 - For benchmarks or experiments, report seed, config path, and exact run command.
+
+## Env
+
+- Use the conda env `oplora` if your command run failed due to missing dependencies.
