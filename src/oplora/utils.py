@@ -13,6 +13,18 @@ def _to_dtype(t: torch.Tensor) -> torch.Tensor:
     return t.to(dtype=LORSUM_DTYPE)
 
 
+def distributed_mean_reduce_(tensor: torch.Tensor) -> torch.Tensor:
+    """In-place distributed mean that works across backends (e.g. Gloo, NCCL)."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return tensor
+    world_size = dist.get_world_size()
+    if world_size <= 1:
+        return tensor
+    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    tensor.div_(float(world_size))
+    return tensor
+
+
 def safe_inv(matrix, eps=1e-8):
     try:
         matrix_inv = torch.linalg.inv(matrix)
@@ -278,8 +290,7 @@ def scaled_low_rank_sum(
                 pfactor_in, _ = pfactors[j]
                 _, factor_out = factors[j]
                 proj_factor = (weight_out_t.T @ factor_out) @ pfactor_in
-                if dist.is_initialized():
-                    dist.all_reduce(proj_factor, op=dist.ReduceOp.AVG)
+                distributed_mean_reduce_(proj_factor)
                 pivot.add_(proj_factor, alpha=coefficients[j])
             # Precondition
             weight_in_out = _solve(
@@ -304,8 +315,7 @@ def scaled_low_rank_sum(
                 _, pfactor_out = pfactors[j]
                 factor_in, _ = factors[j]
                 proj_factor = pfactor_out @ (factor_in @ weight_in_t.T)
-                if dist.is_initialized():
-                    dist.all_reduce(proj_factor, op=dist.ReduceOp.AVG)
+                distributed_mean_reduce_(proj_factor)
                 pivot.add_(proj_factor, alpha=coefficients[j])
             # Precondition
             weight_out_out = _solve(

@@ -15,7 +15,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - [ ] optimizer equivalence (numerical parity checks across compatible formulations)
     - [x] hook correctness (activation/gradient cache lifecycle + fallback detection)
     - [x] gradient accumulation behavior (micro-batch accumulation vs larger batch update)
-    - [ ] distributed behavior (DDP/multi-process cache + reduction paths)
+    - [x] distributed behavior (DDP/multi-process cache + reduction paths)
     - [x] resume/checkpoint behavior (resume-to-next-epoch and no-op resume stability)
 
 - [ ] Add a runtime/memory profiler and a script for testing each method.

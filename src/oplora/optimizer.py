@@ -12,6 +12,7 @@ from .lora_access import get_lora_weights as resolve_lora_weights
 from .lora_access import is_lora_module, resolve_adapter_name
 from .utils import (
     _solve,
+    distributed_mean_reduce_,
     safe_inv,
     low_rank_sum,
     scaled_low_rank_sum,
@@ -1138,8 +1139,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
             metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
             if dist.is_initialized():
-                dist.all_reduce(metric_in, op=dist.ReduceOp.AVG)
-                dist.all_reduce(metric_out, op=dist.ReduceOp.AVG)
+                distributed_mean_reduce_(metric_in)
+                distributed_mean_reduce_(metric_out)
 
             # Adding a damping term to the metrics is important
             eye_in = torch.eye(metric_in.shape[0]).to(metric_in)
@@ -1168,8 +1169,8 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
             metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
             if dist.is_initialized():
-                dist.all_reduce(metric_in, op=dist.ReduceOp.AVG)
-                dist.all_reduce(metric_out, op=dist.ReduceOp.AVG)
+                distributed_mean_reduce_(metric_in)
+                distributed_mean_reduce_(metric_out)
 
             metric_in = metric_in.add(group["damping"])
             metric_out = metric_out.add(group["damping"])
