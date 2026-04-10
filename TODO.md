@@ -19,18 +19,18 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - [x] resume/checkpoint behavior (resume-to-next-epoch and no-op resume stability)
 
 - [ ] Add a runtime/memory profiler and a script for testing each method.
-  - [ ] There is currently only coarse `step_time` tracking in [`src/basic_trainer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/basic_trainer.py). There is no systematic memory accounting, kernel-level profiling, or per-method breakdown.
-  - Add a lightweight profiler utility that can record at least:
+  - There is currently only coarse `step_time` tracking in [`src/basic_trainer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/basic_trainer.py). There is no systematic memory accounting, kernel-level profiling, or per-method breakdown.
+  - [x] Add a lightweight profiler utility that can record at least:
     - wall-clock step time
     - forward/backward/optimizer time split
     - peak CUDA memory allocated/reserved
     - activation-cache size for hook-based optimizers
     - time spent in projection / metric update / low-rank solve code
-  - [ ] Support both the toy Hydra path and the HF path so results are comparable across `src/run.py`, `src/run_glue.py`, `src/run_clm.py`, and `src/run_seq2seq_qa.py`.
-  - Emit machine-readable artifacts, e.g. `profile.json`, `profile.csv`, and optionally a Chrome trace from `torch.profiler`.
-  - [ ] Add one benchmark script that exercises each supported method with a consistent config and saves outputs in a uniform directory layout. The current scripts are task-specific and hand-encode method switches.
-  - [ ] Start with a small, reproducible benchmark matrix: `full`, `lora`, `svdlora`, `precond_lora`, `psilora`, `psilora_proj`, `scaled_psilora`, plus any retained accelerated SVDLoRA variants.
-  - [ ] Include warmup iterations and fixed seeds so runtime comparisons are not dominated by startup noise.
+  - [x] Support both the toy Hydra path and the HF path so results are comparable across `src/run.py`, `src/run_glue.py`, `src/run_clm.py`, and `src/run_seq2seq_qa.py`.
+  - [x] Emit machine-readable artifacts, e.g. `profile.json`, `profile.csv`, and optionally a Chrome trace from `torch.profiler`.
+  - [x] Add one benchmark script that exercises each supported method with a consistent config and saves outputs in a uniform directory layout. The current scripts are task-specific and hand-encode method switches.
+  - [x] Start with a small, reproducible benchmark matrix: `full`, `lora`, `svdlora`, `precond_lora`, `psilora`, `psilora_proj`, `scaled_psilora`, plus any retained accelerated SVDLoRA variants.
+  - [x] Include warmup iterations and fixed seeds so runtime comparisons are not dominated by startup noise.
   - [ ] Make the benchmark script fail loudly when a method silently falls back to plain SGD/Adam because hooks or cached activations were missing.
 
 - [ ] Rename OPLoRA to PSI-LoRA, `oplora` to `psilora`, etc. PSI stands for Proximal Subspace Iteration.
