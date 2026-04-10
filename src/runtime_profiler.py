@@ -43,7 +43,6 @@ class RuntimeProfiler:
 
         self._trace_profiler = None
         self._trace_output_file: Path | None = None
-        self._last_fallback_step_count: int | None = None
 
     @classmethod
     def from_dict(cls, config: dict[str, Any], profile_name: str = "runtime") -> "RuntimeProfiler":
@@ -74,7 +73,6 @@ class RuntimeProfiler:
 
         self._run_started = True
         self._run_start_time = time.perf_counter()
-        self._last_fallback_step_count = None
         self._maybe_start_trace()
 
     def _maybe_start_trace(self) -> None:
@@ -138,7 +136,7 @@ class RuntimeProfiler:
             "start_time": time.perf_counter(),
         }
 
-    def end_step(self, optimizer: Any | None = None) -> None:
+    def end_step(self) -> None:
         if not self.enabled:
             return
         if self._current_step is None:
@@ -152,18 +150,6 @@ class RuntimeProfiler:
 
         step_index = len(self.step_records)
         wall_time_s = time.perf_counter() - self._current_step["start_time"]
-        fallback_step_count_total: int | None = None
-        fallback_step_count_delta: int | None = None
-        if optimizer is not None:
-            raw_fallback_step_count = getattr(optimizer, "fallback_step_count", None)
-            if isinstance(raw_fallback_step_count, (int, float)):
-                fallback_step_count_total = max(0, int(raw_fallback_step_count))
-                previous_total = self._last_fallback_step_count
-                if previous_total is None:
-                    fallback_step_count_delta = fallback_step_count_total
-                else:
-                    fallback_step_count_delta = max(0, fallback_step_count_total - previous_total)
-                self._last_fallback_step_count = fallback_step_count_total
 
         self.step_records.append(
             {
@@ -173,8 +159,6 @@ class RuntimeProfiler:
                 "wall_time_s": float(wall_time_s),
                 "cuda_peak_allocated_bytes": int(cuda_peak_allocated_bytes),
                 "cuda_peak_reserved_bytes": int(cuda_peak_reserved_bytes),
-                "optimizer_fallback_step_count_total": fallback_step_count_total,
-                "optimizer_fallback_step_count_delta": fallback_step_count_delta,
             }
         )
         self._current_step = None
@@ -212,17 +196,6 @@ class RuntimeProfiler:
         measured_steps = [record for record in all_steps if not record["is_warmup"]]
         if not measured_steps:
             measured_steps = all_steps
-        fallback_step_count_deltas = [
-            int(record["optimizer_fallback_step_count_delta"])
-            for record in all_steps
-            if isinstance(record.get("optimizer_fallback_step_count_delta"), (int, float))
-        ]
-        fallback_step_count_totals = [
-            int(record["optimizer_fallback_step_count_total"])
-            for record in all_steps
-            if isinstance(record.get("optimizer_fallback_step_count_total"), (int, float))
-        ]
-        has_structured_fallback_count = bool(fallback_step_count_deltas or fallback_step_count_totals)
 
         total_runtime_s = 0.0
         if self._run_started:
@@ -249,11 +222,6 @@ class RuntimeProfiler:
                     max((record["cuda_peak_reserved_bytes"] for record in all_steps), default=0)
                 ),
             },
-            "optimizer": {
-                "fallback_step_count_available": has_structured_fallback_count,
-                "fallback_step_count": int(sum(fallback_step_count_deltas)),
-                "fallback_step_count_total": int(max(fallback_step_count_totals, default=0)),
-            },
             "trace_file": str(self._trace_output_file) if self._trace_output_file is not None else None,
             "steps": all_steps,
         }
@@ -270,8 +238,6 @@ class RuntimeProfiler:
                 "wall_time_s",
                 "cuda_peak_allocated_bytes",
                 "cuda_peak_reserved_bytes",
-                "optimizer_fallback_step_count_total",
-                "optimizer_fallback_step_count_delta",
             ]
             with self.csv_output_file.open("w", encoding="utf-8", newline="") as f:
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
