@@ -80,6 +80,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         self.grad_compression_ratio = 0.5
         self.grad_compression_method = "none"  # "none", "lorsum", "sample_idx", "sketch", "sketch_centered"
         self._cached_batch_size = None
+        self.fallback_step_count = 0
 
         # Initialize the model and its parameters
         other_parameters_set = set(self.model.parameters())
@@ -122,6 +123,9 @@ class OPLoraOptimizerBase(optim.Optimizer):
             # Shouldn't happen in normal runs!
             key = f"__unknown__:{module.__class__.__name__}:{id(module)}"
         return key
+
+    def _record_fallback_step(self) -> None:
+        self.fallback_step_count += 1
 
     def _save_input(self, module, input):
         """
@@ -505,6 +509,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
             if input is None or grad_output is None:
+                self._record_fallback_step()
                 logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
                 self.sgd_step_(weight_in, lr)
                 self.sgd_step_(weight_out, lr)
@@ -732,6 +737,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
             if input is None or grad_output is None:
+                self._record_fallback_step()
                 logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
                 self.sgd_step_(weight_in, lr)
                 self.sgd_step_(weight_out, lr)
@@ -937,6 +943,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             if input is None or grad_output is None:
                 if weight_in.grad is None or weight_out.grad is None:
                     continue
+                self._record_fallback_step()
                 logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
                 self.sgd_step_(weight_in, lr)
                 self.sgd_step_(weight_out, lr)
@@ -1462,6 +1469,7 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
         for name, module in self.lora_modules.items():
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
             if weight_in.grad is None or weight_out.grad is None:
+                self._record_fallback_step()
                 logger.warning(f"Fallback SGD step on {name} since one of LoRA gradients is missing!")
                 self.sgd_step_(weight_in, lr, momentum=momentum, dampening=dampening, weight_decay=0.0)
                 self.sgd_step_(weight_out, lr, momentum=momentum, dampening=dampening, weight_decay=0.0)
@@ -1791,6 +1799,7 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
 
             if input is None or grad_output is None:
+                self._record_fallback_step()
                 logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
                 self.sgd_step_(weight_in, lr)
                 self.sgd_step_(weight_out, lr)

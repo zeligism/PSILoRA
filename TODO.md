@@ -12,6 +12,11 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [ ] Clean up the "HACK"/"TODO"/"XXX" paths in the trainers. Current examples include `project_back()` being called manually in [`src/basic_trainer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/basic_trainer.py), "model instead of params" tricks for HF optimizers, and special-casing optimizer names by string.
   - [x] Standardize naming for "LoRA module" detection and adapter weight access so we do not depend on `hasattr(module, "lora_A")` plus PEFT internals everywhere. (Implemented via `src/oplora/lora_access.py`, adopted by optimizer/LoRA-One/toy LoRA init.)
   - [ ] Add proper tests around optimizer equivalence, hook correctness, gradient accumulation, distributed behavior, and resume/checkpoint behavior.
+    - [ ] optimizer equivalence (numerical parity checks across compatible formulations)
+    - [x] hook correctness (activation/gradient cache lifecycle + fallback detection)
+    - [x] gradient accumulation behavior (micro-batch accumulation vs larger batch update)
+    - [ ] distributed behavior (DDP/multi-process cache + reduction paths)
+    - [x] resume/checkpoint behavior (resume-to-next-epoch and no-op resume stability)
 
 - [ ] Add a runtime/memory profiler and a script for testing each method.
   - [ ] There is currently only coarse `step_time` tracking in [`src/basic_trainer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/basic_trainer.py). There is no systematic memory accounting, kernel-level profiling, or per-method breakdown.

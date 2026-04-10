@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+import torch
+
+from src.models import LoRALinear
+from src.oplora.optimizer import OPLORA_MODULE_KEY, OPLoraOptimizer
+
+
+def _build_optimizer() -> tuple[LoRALinear, OPLoraOptimizer, str]:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = OPLoraOptimizer(
+        model,
+        lr=0.1,
+        lookahead_iters=0,
+        lmbd=0.0,
+        momentum=0.0,
+    )
+    module_key = getattr(model, OPLORA_MODULE_KEY)
+    return model, optimizer, module_key
+
+
+def test_lora_hook_cache_populated_then_cleared_on_step() -> None:
+    model, optimizer, module_key = _build_optimizer()
+
+    inputs = torch.randn(5, 4)
+    loss = model(inputs).pow(2).mean()
+    loss.backward()
+
+    assert module_key in optimizer.inputs
+    assert module_key in optimizer.grad_outputs
+    assert optimizer.inputs[module_key].shape == (5, 4)
+    assert optimizer.grad_outputs[module_key].shape == (5, 3)
+    assert optimizer.is_stale_grad_outputs[module_key] is False
+
+    optimizer.step()
+
+    assert module_key not in optimizer.inputs
+    assert module_key not in optimizer.grad_outputs
+    assert optimizer.is_stale_grad_outputs[module_key] is True
+    assert optimizer.fallback_step_count == 0
+
+
+def test_fallback_step_counter_increments_when_cache_is_missing() -> None:
+    model, optimizer, module_key = _build_optimizer()
+
+    # First perform one regular step so the hook caches are consumed.
+    loss = model(torch.randn(4, 4)).pow(2).mean()
+    loss.backward()
+    optimizer.step()
+
+    assert module_key not in optimizer.inputs
+    assert module_key not in optimizer.grad_outputs
+
+    # Trigger fallback by providing LoRA grads without corresponding hook caches.
+    model.lora_A.grad = torch.ones_like(model.lora_A)
+    model.lora_B.grad = torch.ones_like(model.lora_B)
+    before = optimizer.fallback_step_count
+    optimizer.step()
+
+    assert optimizer.fallback_step_count == before + 1

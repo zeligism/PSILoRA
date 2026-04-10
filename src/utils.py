@@ -41,26 +41,33 @@ class Metrics:
         # inner val is not list[metric_val], mainly for convenience
         self.metrics = defaultdict(dict)
 
+    @staticmethod
+    def _normalize_index(index: int | float | str) -> int:
+        return int(index)
+
     def update(self, index: float, metrics: dict[str, Any]):
+        index = self._normalize_index(index)
         for metric_name, metric_val in metrics.items():
             self.metrics[metric_name][index] = metric_val
 
-    def get(self, index : float, metric_name: str) -> list[Any]:
+    def get(self, index : float, metric_name: str) -> Any:
+        normalized = self.metrics[metric_name]
         if index == -1:
-            index = max(self.metrics[metric_name].keys())
-        return self.metrics[metric_name][index]
+            index = max(normalized.keys())
+        else:
+            index = self._normalize_index(index)
+        return normalized[index]
 
     def get_last_index(self, metric_name: Optional[str] = None) -> float:
         # TODO: rename to get_last_epoch or something
         if len(self.metrics) == 0:
             return 0
         metric_name = metric_name or next(iter(self.metrics.keys()))
-        return max(map(int, self.metrics[metric_name].keys()))
+        return max(self.metrics[metric_name].keys())
 
     def get_last_metric(self, metric_name: str) -> float:
         assert metric_name in self.metrics
-        last = str(self.get_last_index(metric_name))
-        return self.metrics[metric_name][last]
+        return self.get(-1, metric_name)
 
     def save(self, fname: Path):
         with open(fname, "w") as f:
@@ -68,7 +75,17 @@ class Metrics:
 
     def load(self, fname: Path):
         with open(fname, "r") as f:
-            self.metrics = json.load(f)
+            loaded = json.load(f)
+        self.metrics = defaultdict(
+            dict,
+            {
+                metric_name: {
+                    self._normalize_index(index): metric_val
+                    for index, metric_val in metric_values.items()
+                }
+                for metric_name, metric_values in loaded.items()
+            },
+        )
 
     def to_pandas(self):
         from pandas import DataFrame
