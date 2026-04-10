@@ -51,7 +51,7 @@ def _build_default_optimizer_cls_and_kwargs(training_args):
 
 
 def _build_lora_pro_optimizer(training_args, model):
-    if training_args.optim.startswith("sgd"):
+    if is_sgd_optimizer(training_args.optim):
         return (
             SGDWithLoRAPro,
             {
@@ -79,7 +79,7 @@ def _build_lora_pro_optimizer(training_args, model):
 
 
 def _build_precond_lora_optimizer(training_args, model):
-    if training_args.optim.startswith("sgd"):
+    if is_sgd_optimizer(training_args.optim):
         return (
             SGDWithPreconditionedLora,
             {
