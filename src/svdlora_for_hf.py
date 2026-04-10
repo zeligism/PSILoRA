@@ -4,6 +4,11 @@ import torch.distributed as dist
 from peft.tuners.lora import Linear
 from transformers import TrainerCallback
 
+try:
+    from post_step_hooks import run_post_optimizer_step_hooks
+except ImportError:  # pragma: no cover - package-mode import path
+    from src.post_step_hooks import run_post_optimizer_step_hooks
+
 
 @torch.no_grad()
 def _broadcast_module_params(module, src=0):
@@ -14,16 +19,6 @@ def _broadcast_module_params(module, src=0):
             dist.broadcast(p.data, src=src)
     for b in module.buffers(recurse=False):
         dist.broadcast(b.data, src=src)
-
-
-@torch.no_grad()
-def _run_post_optimizer_step_hooks(model):
-    for module in model.modules():
-        if hasattr(module, "post_optimizer_step"):
-            module.post_optimizer_step()
-        elif hasattr(module, "project_back"):
-            module.project_back()
-
 
 class SVDLoRALinear(Linear, nn.Module):
     """
@@ -139,7 +134,7 @@ class SVDLoRALinear(Linear, nn.Module):
 class SVDCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if model is not None:
-            _run_post_optimizer_step_hooks(model)
+            run_post_optimizer_step_hooks(model)
 
 
 class SVDFISTACallback(TrainerCallback):
@@ -149,7 +144,7 @@ class SVDFISTACallback(TrainerCallback):
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if model is not None:
-            _run_post_optimizer_step_hooks(model)
+            run_post_optimizer_step_hooks(model)
             for module in model.modules():
                 if hasattr(module, "fista"):
                     module.fista(self.momentum, self.reproject_back)

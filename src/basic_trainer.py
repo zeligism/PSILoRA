@@ -9,6 +9,7 @@ from tqdm import tqdm
 
 from .utils import AverageMeters, Metrics, ExcessMSELoss
 from .linear_dataset import LinearSyntheticDataset
+from .post_step_hooks import run_post_optimizer_step_hooks
 from .runtime_profiler import RuntimeProfiler
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,7 @@ class BasicTrainer:
             lr_scheduler = lr_scheduler(self.optimizer)
         self.lr_scheduler = lr_scheduler
 
-        # HACK: for linear synthetic dataset
+        # Use excess-loss objective when a synthetic linear dataset provides the optimal loss.
         if isinstance(self.train_loader.dataset, LinearSyntheticDataset):
             min_loss = self.train_loader.dataset.fopt
             logger.info(f"Using min_loss = {min_loss} from linear dataset")
@@ -70,9 +71,7 @@ class BasicTrainer:
         self.loss_reduction = "mean"
         if hasattr(self.train_criterion, "reduction"):
             self.loss_reduction = self.train_criterion.reduction
-        # HACK: for OPLoRA optimizer
-        if hasattr(self.optimizer, "loss_reduction"):
-            self.optimizer.loss_reduction = self.loss_reduction
+        self._sync_optimizer_loss_reduction()
 
         if self.profile_config.get("enabled", False):
             self.runtime_profiler = RuntimeProfiler.from_dict(
@@ -96,13 +95,13 @@ class BasicTrainer:
         except Exception as err:
             raise TypeError(f"Failed to build optimizer from factory: {optimizer_factory!r}") from err
 
-    @staticmethod
-    def _run_post_optimizer_step_hooks(model: torch.nn.Module) -> None:
-        for module in model.modules():
-            if hasattr(module, "post_optimizer_step"):
-                module.post_optimizer_step()
-            elif hasattr(module, "project_back"):
-                module.project_back()
+    def _sync_optimizer_loss_reduction(self) -> None:
+        set_loss_reduction = getattr(self.optimizer, "set_loss_reduction", None)
+        if callable(set_loss_reduction):
+            set_loss_reduction(self.loss_reduction)
+            return
+        if hasattr(self.optimizer, "loss_reduction"):
+            self.optimizer.loss_reduction = self.loss_reduction
 
     def train(self) -> dict[str, float]:
         self.model.train()
@@ -143,7 +142,7 @@ class BasicTrainer:
                             param.grad /= accum_batch_size
 
                 self.optimizer.step()
-                self._run_post_optimizer_step_hooks(self.model)
+                run_post_optimizer_step_hooks(self.model)
 
                 should_zero_grad = True
                 accum_batch_size = 0
@@ -252,20 +251,25 @@ class TrainerWithClosure(BasicTrainer):
         avg_meters = AverageMeters()
         for inputs, labels in tqdm(self.train_loader, desc="Training", leave=False):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
+            cached_outputs = {}
 
             def closure():
                 self.optimizer.zero_grad()
                 outputs = self.model(inputs)
+                cached_outputs["outputs"] = outputs.detach() if torch.is_tensor(outputs) else outputs
                 loss = self.train_criterion(outputs, labels)
                 loss.backward()
                 return loss
 
             start_time = time.time()
-            # XXX: forwarding twice
-            with torch.no_grad():
-                outputs = self.model(inputs)
+
+            # Some closure-based optimizers only return loss from `step`.
             loss = self.optimizer.step(closure)
-            self._run_post_optimizer_step_hooks(self.model)
+            outputs = cached_outputs.get("outputs")
+            if outputs is None:
+                with torch.no_grad():
+                    outputs = self.model(inputs)
+            run_post_optimizer_step_hooks(self.model)
             step_time = time.time() - start_time
 
             # Metrics
