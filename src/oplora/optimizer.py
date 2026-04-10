@@ -1,5 +1,6 @@
 import logging
 from collections import defaultdict
+from collections.abc import Mapping
 import threading
 
 import torch
@@ -7,6 +8,8 @@ import torch.nn as nn
 import torch.optim as optim
 import torch.distributed as dist
 
+from .lora_access import get_lora_weights as resolve_lora_weights
+from .lora_access import is_lora_module, resolve_adapter_name
 from .utils import (
     _solve,
     safe_inv,
@@ -82,7 +85,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         other_parameters_set = set(self.model.parameters())
         for name, module in self.model.named_modules():
             name = "self" + (f".{name}" if name != "" else "")
-            if OPLoraOptimizer._is_lora_module(module):
+            if is_lora_module(module):
                 logger.debug(f"Found LoRA module: {name}")
                 # Register hooks to save inputs and gradients
                 self.lora_modules[name] = module
@@ -90,7 +93,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 module.register_forward_pre_hook(self._save_input)
                 module.register_full_backward_hook(self._save_grad_output)
                 # Remove from other parameters
-                weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
+                weight_in, weight_out = self.get_lora_weights(module)
                 other_parameters_set -= set([weight_in, weight_out])
                 self._init_buffers(weight_in, weight_out)  # TODO: remove, init at first step
             else:
@@ -106,19 +109,11 @@ class OPLoraOptimizerBase(optim.Optimizer):
 
     @staticmethod
     def _is_lora_module(module):
-        # HACK: This is a hack to identify LoRA modules. Is there a better way?
-        return hasattr(module, 'lora_A') and hasattr(module, 'lora_B')
+        return is_lora_module(module)
 
     @staticmethod
-    def get_lora_weights(module):
-        assert OPLoraOptimizer._is_lora_module(module), "Module is not a LoRA module"
-        weight_in = module.lora_A
-        weight_out = module.lora_B
-        weight_in = getattr(weight_in, "default", weight_in)
-        weight_out = getattr(weight_out, "default", weight_out)
-        weight_in = getattr(weight_in, "weight", weight_in)
-        weight_out = getattr(weight_out, "weight", weight_out)
-        return weight_in, weight_out
+    def get_lora_weights(module, adapter_name: str | None = None):
+        return resolve_lora_weights(module, adapter_name=adapter_name)
 
     @staticmethod
     def _get_module_key(module: nn.Module) -> str:
@@ -1276,17 +1271,17 @@ class LoRAProOptimizerBase(OPLoraOptimizerBase):
     @staticmethod
     def _get_lora_scaling(module) -> float:
         scaling = getattr(module, "scaling", 1.0)
-        if isinstance(scaling, dict):
-            active_adapters = getattr(module, "active_adapters", [])
-            for adapter_name in active_adapters:
-                if adapter_name in scaling:
-                    scaling = scaling[adapter_name]
-                    break
+        if isinstance(scaling, Mapping):
+            adapter_name = resolve_adapter_name(module)
+            if adapter_name is not None and adapter_name in scaling:
+                scaling = scaling[adapter_name]
+            elif "default" in scaling:
+                scaling = scaling["default"]
+            elif scaling:
+                first_key = sorted(scaling.keys())[0]
+                scaling = scaling[first_key]
             else:
-                if "default" in scaling:
-                    scaling = scaling["default"]
-                else:
-                    scaling = next(iter(scaling.values()))
+                scaling = 1.0
         if torch.is_tensor(scaling):
             scaling = scaling.item()
         scaling = float(scaling)

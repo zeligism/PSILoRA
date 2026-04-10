@@ -1,6 +1,7 @@
 import math
 import torch
 import torch.nn as nn
+from src.oplora.lora_access import get_lora_weights, is_lora_module
 from src.utils import init_seed
 
 
@@ -220,9 +221,10 @@ def get_linear_model(in_features, out_features, method, rank, LinearModule=nn.Li
     with torch.no_grad():
         if method != "full":
             U, S, Vt = torch.linalg.svd(full_model.weight)
-            if hasattr(model, "lora_A") and hasattr(model, "lora_B"):
-                model.lora_A.copy_(torch.diag(S[:rank] ** 0.5) @ Vt[:rank, :])
-                model.lora_B.copy_(U[:, :rank] @ torch.diag(S[:rank] ** 0.5))
+            if is_lora_module(model):
+                lora_A, lora_B = get_lora_weights(model)
+                lora_A.copy_(torch.diag(S[:rank] ** 0.5) @ Vt[:rank, :])
+                lora_B.copy_(U[:, :rank] @ torch.diag(S[:rank] ** 0.5))
             if hasattr(model, "lora_W"):
                 model.lora_W.copy_(U[:, :rank] @ torch.diag(S[:rank]) @ Vt[:rank, :])
             # Zero base weights

@@ -5,18 +5,14 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader
 
+from oplora.lora_access import (
+    get_base_weight,
+    get_lora_weights,
+    iter_lora_modules,
+    list_adapter_names,
+)
+
 logger = logging.getLogger(__name__)
-
-
-def _iter_lora_modules(model):
-    for name, module in model.named_modules():
-        if hasattr(module, "lora_A") and hasattr(module, "lora_B") and hasattr(module, "r"):
-            yield name, module
-
-
-def _get_base_weight(module):
-    base_layer = module.get_base_layer() if hasattr(module, "get_base_layer") else module.base_layer
-    return base_layer.weight
 
 
 def _to_device(value, device):
@@ -46,14 +42,14 @@ def _broadcast_lora_params(lora_modules, src=0):
     if not (dist.is_available() and dist.is_initialized()):
         return
     for _, module in lora_modules:
-        adapter_names = sorted(set(module.lora_A.keys()) & set(module.lora_B.keys()))
+        adapter_names = list_adapter_names(module)
         for adapter_name in adapter_names:
             _broadcast_module_params(module.lora_A[adapter_name], src=src)
             _broadcast_module_params(module.lora_B[adapter_name], src=src)
 
 
 def _logical_weight_grad(module):
-    grad = _get_base_weight(module).grad
+    grad = get_base_weight(module).grad
     if grad is None:
         raise RuntimeError("LoRA-One expected a gradient on the wrapped base weight, but none was found.")
     if getattr(module, "fan_in_fan_out", False):
@@ -68,26 +64,25 @@ def _initialize_module_from_gradient(module, logical_grad, gamma):
 
     neg_grad = -logical_grad.to(dtype=torch.float32)
     U, S, Vh = torch.linalg.svd(neg_grad, full_matrices=False)
-    adapter_names = sorted(set(module.lora_A.keys()) & set(module.lora_B.keys()))
+    adapter_names = list_adapter_names(module)
 
     for adapter_name in adapter_names:
         rank = module.r[adapter_name]
         rank = min(rank, U.shape[1], Vh.shape[0])
 
-        lora_a = module.lora_A[adapter_name].weight
-        lora_b = module.lora_B[adapter_name].weight
-        lora_a.zero_()
-        lora_b.zero_()
+        lora_A, lora_B = get_lora_weights(module, adapter_name=adapter_name)
+        lora_A.zero_()
+        lora_B.zero_()
 
         if rank == 0:
             continue
 
         sigma = torch.sqrt(S[:rank].clamp_min(0.0) / gamma)
-        init_b = U[:, :rank] * sigma.unsqueeze(0)
-        init_a = sigma.unsqueeze(1) * Vh[:rank, :]
+        init_B = U[:, :rank] * sigma.unsqueeze(0)
+        init_A = sigma.unsqueeze(1) * Vh[:rank, :]
 
-        lora_b[:, :rank].copy_(init_b.to(device=lora_b.device, dtype=lora_b.dtype))
-        lora_a[:rank, :].copy_(init_a.to(device=lora_a.device, dtype=lora_a.dtype))
+        lora_B[:, :rank].copy_(init_B.to(device=lora_B.device, dtype=lora_B.dtype))
+        lora_A[:rank, :].copy_(init_A.to(device=lora_A.device, dtype=lora_A.dtype))
 
         if getattr(module.lora_B[adapter_name], "bias", None) is not None:
             module.lora_B[adapter_name].bias.zero_()
@@ -101,7 +96,11 @@ def initialize_lora_one(model, train_dataset, data_collator, training_args, log=
     if train_dataset is None:
         raise ValueError("LoRA-One initialization requires a training dataset.")
 
-    lora_modules = list(_iter_lora_modules(model))
+    lora_modules = [
+        (name, module)
+        for name, module in iter_lora_modules(model)
+        if hasattr(module, "r") and list_adapter_names(module)
+    ]
     if not lora_modules:
         raise ValueError("LoRA-One requested but no LoRA modules were found on the model.")
 
@@ -116,11 +115,11 @@ def initialize_lora_one(model, train_dataset, data_collator, training_args, log=
         parameter.requires_grad_(False)
 
     for _, module in lora_modules:
-        _get_base_weight(module).requires_grad_(True)
-        for adapter_name in module.lora_A.keys():
-            module.lora_A[adapter_name].weight.requires_grad_(False)
-        for adapter_name in module.lora_B.keys():
-            module.lora_B[adapter_name].weight.requires_grad_(False)
+        get_base_weight(module).requires_grad_(True)
+        for adapter_name in list_adapter_names(module):
+            lora_A, lora_B = get_lora_weights(module, adapter_name=adapter_name)
+            lora_A.requires_grad_(False)
+            lora_B.requires_grad_(False)
             if getattr(module.lora_B[adapter_name], "bias", None) is not None:
                 module.lora_B[adapter_name].bias.requires_grad_(False)
 
