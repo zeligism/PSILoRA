@@ -13,16 +13,6 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - Standardize naming for "LoRA module" detection and adapter weight access so we do not depend on `hasattr(module, "lora_A")` plus PEFT internals everywhere.
   - Add proper tests around optimizer equivalence, hook correctness, gradient accumulation, distributed behavior, and resume/checkpoint behavior.
 
-- [ ] Redo SVDLoRA's implementation as an optimizer, not a method (no awkward callbacks). This means it should be `method=lora,optimizer=svdlora`, and make the base step (SGD or Adam) a base optimizer choice like the other optimizers.
-  - The local non-HF path already treats SVDLoRA partly like an optimizer (`src/conf/optimizer/svdlora_*.yaml`, `src/_test_optimizer.py`), but the HF path still treats it as a custom PEFT layer plus `TrainerCallback`.
-  - Remove the current callback-based step-end projection flow in [`src/svdlora_for_hf.py`](/home/abdulla.almansoori/projects/OPLoRA/src/svdlora_for_hf.py) and the corresponding callback registration in [`src/run_glue.py`](/home/abdulla.almansoori/projects/OPLoRA/src/run_glue.py), [`src/run_clm.py`](/home/abdulla.almansoori/projects/OPLoRA/src/run_clm.py), and [`src/run_seq2seq_qa.py`](/home/abdulla.almansoori/projects/OPLoRA/src/run_seq2seq_qa.py).
-  - Make `method=lora` own the parameterization (`lora_A`, `lora_B` or an equivalent internal state), and let `optimizer=svdlora` own the projection/prox step.
-  - Support both `sgd` and `adamw` style base steps so SVDLoRA is configured the same way as Precond-LoRA and LoRA-Pro on the HF path.
-  - Preserve distributed correctness without layer-local broadcast callbacks. Right now `project_back()` performs a rank-0 SVD and broadcasts adapter tensors; that synchronization should move into optimizer logic if still needed.
-  - Decide whether FISTA/APGD remain separate optimizers (`svdlora_fista`, `svdlora_apgd`) or become acceleration options on a single `svdlora` optimizer.
-  - Remove the closure-heavy prototypes in [`src/_test_optimizer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/_test_optimizer.py) once the supported optimizer version lands.
-  - After the migration, update comparison scripts so SVDLoRA is selected via `--use_lora` plus optimizer choice rather than a separate `--use_svdlora` method flag.
-
 - [ ] Add a runtime/memory profiler and a script for testing each method.
   - There is currently only coarse `step_time` tracking in [`src/basic_trainer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/basic_trainer.py). There is no systematic memory accounting, kernel-level profiling, or per-method breakdown.
   - Add a lightweight profiler utility that can record at least:
