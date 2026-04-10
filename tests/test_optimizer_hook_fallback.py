@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from src.models import LoRALinear
-from src.oplora.optimizer import OPLORA_MODULE_KEY, OPLoraOptimizer
+from src.oplora.optimizer import AdamWWithLoRAPro, OPLORA_MODULE_KEY, OPLoraOptimizer
 
 
 def _build_optimizer() -> tuple[LoRALinear, OPLoraOptimizer, str]:
@@ -58,3 +59,56 @@ def test_fallback_step_counter_increments_when_cache_is_missing() -> None:
     optimizer.step()
 
     assert optimizer.fallback_step_count == before + 1
+
+
+def test_lora_pro_adamw_fallback_step_counter_increments_on_missing_grads() -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = AdamWWithLoRAPro(model, lr=0.01, weight_decay=0.0)
+
+    assert optimizer.fallback_step_count == 0
+    optimizer.step()
+    assert optimizer.fallback_step_count == 1
+
+
+def test_params_first_constructor_with_lora_model_is_supported() -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = OPLoraOptimizer(
+        model.parameters(),
+        lora_model=model,
+        lr=0.1,
+        lookahead_iters=0,
+        lmbd=0.0,
+        momentum=0.0,
+    )
+
+    loss = model(torch.randn(4, 4)).pow(2).mean()
+    loss.backward()
+    optimizer.step()
+
+    assert isinstance(optimizer, OPLoraOptimizer)
+
+
+def test_model_keyword_alias_is_supported() -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = OPLoraOptimizer(
+        model.parameters(),
+        model=model,
+        lr=0.1,
+        lookahead_iters=0,
+        lmbd=0.0,
+        momentum=0.0,
+    )
+
+    assert isinstance(optimizer, OPLoraOptimizer)
+
+
+def test_missing_model_context_raises_clear_error() -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    with pytest.raises(ValueError, match="requires model context"):
+        OPLoraOptimizer(
+            model.parameters(),
+            lr=0.1,
+            lookahead_iters=0,
+            lmbd=0.0,
+            momentum=0.0,
+        )

@@ -1564,6 +1564,7 @@ class AdamWWithLoRAPro(LoRAProOptimizerBase):
         for name, module in self.lora_modules.items():
             weight_in, weight_out = OPLoraOptimizer.get_lora_weights(module)
             if weight_in.grad is None or weight_out.grad is None:
+                self._record_fallback_step()
                 logger.warning(f"Fallback AdamW step on {name} since one of LoRA gradients is missing!")
                 self.adam_step_(weight_in, lr, betas=betas, eps=eps, weight_decay=0.0)
                 self.adam_step_(weight_out, lr, betas=betas, eps=eps, weight_decay=0.0)

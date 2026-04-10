@@ -31,7 +31,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Add one benchmark script that exercises each supported method with a consistent config and saves outputs in a uniform directory layout. The current scripts are task-specific and hand-encode method switches.
   - [x] Start with a small, reproducible benchmark matrix: `full`, `lora`, `svdlora`, `precond_lora`, `psilora`, `psilora_proj`, `scaled_psilora`, plus any retained accelerated SVDLoRA variants.
   - [x] Include warmup iterations and fixed seeds so runtime comparisons are not dominated by startup noise.
-  - [ ] Make the benchmark script fail loudly when a method silently falls back to plain SGD/Adam because hooks or cached activations were missing.
+  - [x] Make the benchmark script fail loudly when a method silently falls back to plain SGD/Adam because hooks or cached activations were missing.
 
 - [ ] Rename OPLoRA to PSI-LoRA, `oplora` to `psilora`, etc. PSI stands for Proximal Subspace Iteration.
   - [ ] Rename the Python package directory [`src/oplora`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora) and the training-args module [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py).

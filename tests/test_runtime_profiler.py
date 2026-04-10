@@ -49,4 +49,3 @@ def test_runtime_profiler_emits_expected_schema(tmp_path) -> None:
     assert isinstance(memory["max_cuda_peak_reserved_bytes"], int)
 
     assert report["profile_name"] == "unit_check"
-
