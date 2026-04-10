@@ -9,6 +9,7 @@ from tqdm import tqdm
 
 from .utils import AverageMeters, Metrics, ExcessMSELoss
 from .linear_dataset import LinearSyntheticDataset
+from .runtime_profiler import RuntimeProfiler
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,8 @@ class BasicTrainer:
                  device: torch.device = torch.device("cpu"),
                  seed: int = 0,
                  metric_fns: dict[str, MetricFn] = {},
-                 grad_accumulation_steps: int = 1
+                 grad_accumulation_steps: int = 1,
+                 profile: dict | None = None,
                  ) -> None:
 
         self.model = model.to(device)
@@ -44,6 +46,8 @@ class BasicTrainer:
         self.seed = seed
         self.metric_fns = metric_fns
         self.grad_accumulation_steps = grad_accumulation_steps
+        self.profile_config = profile or {}
+        self.runtime_profiler: RuntimeProfiler | None = None
 
         logger.info(f"Using device: {device}")
 
@@ -75,15 +79,25 @@ class BasicTrainer:
         if hasattr(self.optimizer, "loss_reduction"):
             self.optimizer.loss_reduction = self.loss_reduction
 
+        if self.profile_config.get("enabled", False):
+            self.runtime_profiler = RuntimeProfiler.from_dict(
+                self.profile_config,
+                profile_name="toy",
+            )
+
     def train(self) -> dict[str, float]:
         self.model.train()
         avg_meters = AverageMeters()
         should_zero_grad = True
         accum_batch_size = 0
         train_iterator = tqdm(self.train_loader, desc="Training", leave=False)
+        profiler = self.runtime_profiler
 
         for i, (inputs, labels) in enumerate(train_iterator):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
+
+            if profiler is not None:
+                profiler.start_step(global_step=len(profiler.step_records))
 
             start_time = time.time()
             is_last_batch = (i + 1) == len(self.train_loader)
@@ -94,6 +108,7 @@ class BasicTrainer:
             if should_zero_grad:
                 self.optimizer.zero_grad()
                 should_zero_grad = False
+
             outputs = self.model(inputs)
             loss = self.train_criterion(outputs, labels)
             if should_rescale_grad:
@@ -107,16 +122,20 @@ class BasicTrainer:
                     for param in self.model.parameters():
                         if param.grad is not None:
                             param.grad /= accum_batch_size
-                self.optimizer.step()
-                should_zero_grad = True
-                accum_batch_size = 0
 
+                self.optimizer.step()
                 # HACK: hacky way to support SVDLoRA
                 for m in self.model.modules():
                     if hasattr(m, "project_back"):
                         m.project_back()
 
+                should_zero_grad = True
+                accum_batch_size = 0
+
             step_time = time.time() - start_time
+
+            if profiler is not None:
+                profiler.end_step(optimizer=self.optimizer)
 
             # Metrics
             avg_meters.update({"loss": loss.item()})
@@ -184,6 +203,10 @@ class BasicTrainer:
                 metrics = Metrics()
                 epochs_done = 0
 
+        if self.runtime_profiler is not None:
+            self.runtime_profiler.with_output_defaults(output_dir)
+            self.runtime_profiler.start()
+
         # Training loop
         for epoch in range(epochs_done + 1, num_epochs + 1):
             train_metrics = self.train()
@@ -197,6 +220,9 @@ class BasicTrainer:
                         '\t'.join([f"{key}: {val:.4f}" for key, val in test_metrics.items()]))
             if save_model_every_epoch:
                 torch.save(self.model.state_dict(), model_path)
+
+        if self.runtime_profiler is not None:
+            self.runtime_profiler.finalize()
 
         try:
             return metrics.get(-1, target_metric)

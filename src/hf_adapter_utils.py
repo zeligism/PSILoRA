@@ -1,9 +1,16 @@
 import logging
+from pathlib import Path
 
 from peft import LoraConfig, get_peft_model
+from transformers import TrainerCallback
 
 from lora_one_for_hf import initialize_lora_one
 from oplora_training_args import uses_adapter_training
+
+try:
+    from runtime_profiler import RuntimeProfiler
+except ImportError:  # pragma: no cover - package-mode import path
+    from src.runtime_profiler import RuntimeProfiler
 
 
 def _parse_target_modules(target_modules: str) -> list[str]:
@@ -81,6 +88,49 @@ def maybe_initialize_hf_lora_one(model, train_dataset, data_collator, training_a
         training_args=training_args,
         log=log,
     )
+
+
+def build_hf_runtime_profiler(training_args, *, profile_name: str) -> RuntimeProfiler | None:
+    if not training_args.profile_runtime:
+        return None
+
+    profiler = RuntimeProfiler.from_dict(
+        {
+            "enabled": True,
+            "output_file": training_args.profile_output_file,
+            "csv_output_file": training_args.profile_csv_output_file,
+            "warmup_steps": training_args.profile_warmup_steps,
+            "trace_steps": training_args.profile_trace_steps,
+            "trace_dir": training_args.profile_trace_dir,
+        },
+        profile_name=profile_name,
+    )
+    profiler.with_output_defaults(Path(training_args.output_dir))
+    return profiler
+
+
+class HFProfilerCallback(TrainerCallback):
+    def __init__(self, profiler: RuntimeProfiler):
+        self.profiler = profiler
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        self.profiler.start()
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        self.profiler.start_step(global_step=state.global_step)
+
+    def on_step_end(self, args, state, control, **kwargs):
+        self.profiler.end_step()
+
+    def on_train_end(self, args, state, control, **kwargs):
+        self.profiler.finalize()
+
+
+def instrument_hf_trainer_with_runtime_profiler(trainer, profiler: RuntimeProfiler | None) -> None:
+    if profiler is None:
+        return
+
+    trainer.add_callback(HFProfilerCallback(profiler=profiler))
 
 
 def build_hf_callbacks(training_args, log: logging.Logger) -> list:

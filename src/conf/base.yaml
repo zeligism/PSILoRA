@@ -48,6 +48,14 @@ oplora_damping: 0.1
 oplora_betas: [0.9, 0.999]
 oplora_rank_mult: 1
 
+profile:
+  enabled: false
+  output_file: null
+  csv_output_file: null
+  warmup_steps: 0
+  trace_steps: 0
+  trace_dir: null
+
 device:
   _target_: src.utils.init_device
 
@@ -64,6 +72,7 @@ trainer:
   device: ${device}
   metric_fns: ${task.metric_fns}
   grad_accumulation_steps: 1
+  profile: ${profile}
   # lr_scheduler:
   #   _partial_: true
   #   _target_: torch.optim.lr_scheduler.LinearLR

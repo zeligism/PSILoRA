@@ -178,6 +178,11 @@ def validate_adapter_flags(training_args):
     if training_args.use_oplora_scaled and not (0.0 <= training_args.oplora_metric_power <= 1.0):
         raise ValueError("`--oplora_metric_power` must be between 0 and 1 for scaled OPLoRA.")
 
+    if training_args.profile_warmup_steps < 0:
+        raise ValueError("`--profile_warmup_steps` must be >= 0.")
+    if training_args.profile_trace_steps < 0:
+        raise ValueError("`--profile_trace_steps` must be >= 0.")
+
 
 @dataclass
 class OPLoRATrainingArguments(TrainingArguments):
@@ -248,6 +253,30 @@ class OPLoRATrainingArguments(TrainingArguments):
     )
     learning_rate_for_non_lora: float = field(
         default=5e-5, metadata={"help": "Learning rate for non-LoRA parameters (used with scaled OPLoRA)"}
+    )
+    profile_runtime: bool = field(
+        default=False,
+        metadata={"help": "Enable runtime profiling and emit profile artifacts."},
+    )
+    profile_output_file: Optional[str] = field(
+        default=None,
+        metadata={"help": "Path to output JSON profile file. Defaults to <output_dir>/profile.json when enabled."},
+    )
+    profile_csv_output_file: Optional[str] = field(
+        default=None,
+        metadata={"help": "Path to output CSV profile file. Defaults to <output_dir>/profile.csv when enabled."},
+    )
+    profile_warmup_steps: int = field(
+        default=0,
+        metadata={"help": "Number of initial training steps excluded from profile timing summary."},
+    )
+    profile_trace_steps: int = field(
+        default=0,
+        metadata={"help": "Number of active steps for optional Chrome trace emission (0 disables trace)."},
+    )
+    profile_trace_dir: Optional[str] = field(
+        default=None,
+        metadata={"help": "Directory used for optional Chrome trace artifacts."},
     )
     momentum: float = field(
         default=0.9, metadata={"help": "SGD's momentum"}

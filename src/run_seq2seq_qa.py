@@ -42,7 +42,13 @@ from transformers.trainer_utils import EvalLoopOutput, EvalPrediction
 from transformers.utils import check_min_version
 from transformers.utils.versions import require_version
 
-from hf_adapter_utils import build_hf_callbacks, maybe_initialize_hf_lora_one, wrap_hf_model_with_lora
+from hf_adapter_utils import (
+    build_hf_callbacks,
+    build_hf_runtime_profiler,
+    instrument_hf_trainer_with_runtime_profiler,
+    maybe_initialize_hf_lora_one,
+    wrap_hf_model_with_lora,
+)
 from hf_optimizer_utils import build_hf_optimizer_cls_and_kwargs
 from oplora_training_args import OPLoRASeq2SeqTrainingArguments, validate_adapter_flags
 
@@ -679,6 +685,7 @@ def main():
         return EvalPrediction(predictions=formatted_predictions, label_ids=references)
 
     optimizer_cls_and_kwargs = build_hf_optimizer_cls_and_kwargs(training_args, model, logger)
+    runtime_profiler = build_hf_runtime_profiler(training_args, profile_name="hf_seq2seq")
     callbacks = build_hf_callbacks(training_args, logger)
 
 
@@ -697,6 +704,7 @@ def main():
         optimizer_cls_and_kwargs=optimizer_cls_and_kwargs,
         callbacks=callbacks,
     )
+    instrument_hf_trainer_with_runtime_profiler(trainer, runtime_profiler)
     # ==================================================================================================== #
 
     # Training
