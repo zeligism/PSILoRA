@@ -11,8 +11,8 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Promote `_test_optimizer.py` out of its current "scratchpad" role. Removed `svdlora_apgd`/`svdlora_new`, retained `svdlora_fista` in `src/oplora/svdlora_optimizers.py`, and added pytest coverage for optimizer behavior + config wiring.
   - [ ] Clean up the "HACK"/"TODO"/"XXX" paths in the trainers. Current examples include `project_back()` being called manually in [`src/basic_trainer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/basic_trainer.py), "model instead of params" tricks for HF optimizers, and special-casing optimizer names by string.
   - [x] Standardize naming for "LoRA module" detection and adapter weight access so we do not depend on `hasattr(module, "lora_A")` plus PEFT internals everywhere. (Implemented via `src/oplora/lora_access.py`, adopted by optimizer/LoRA-One/toy LoRA init.)
-  - [ ] Add proper tests around optimizer equivalence, hook correctness, gradient accumulation, distributed behavior, and resume/checkpoint behavior.
-    - [ ] optimizer equivalence (numerical parity checks across compatible formulations)
+  - [x] Add proper tests around optimizer equivalence, hook correctness, gradient accumulation, distributed behavior, and resume/checkpoint behavior.
+    - [x] optimizer equivalence (numerical parity checks across compatible formulations)
     - [x] hook correctness (activation/gradient cache lifecycle + fallback detection)
     - [x] gradient accumulation behavior (micro-batch accumulation vs larger batch update)
     - [x] distributed behavior (DDP/multi-process cache + reduction paths)
