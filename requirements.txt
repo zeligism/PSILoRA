@@ -16,3 +16,4 @@ hydra-core
 hydra-optuna-sweeper
 hydra-submitit-launcher
 tbparse
+pytest
