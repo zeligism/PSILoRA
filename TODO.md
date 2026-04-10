@@ -38,6 +38,10 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - Decide whether the repository root name `OPLoRA` should also change. If yes, plan the migration carefully because output directories, plots, and any external paths may assume the old name.
   - Consider a temporary compatibility layer: legacy config aliases and import shims for one transition period, then remove them once experiments/scripts are updated.
 
+- [ ] Add option for more efficient SVD (randomized SVD or Lanczos method) instead of naive SVD in SVDLoRA.
+  - [ ] This should include a baseline against PSI-LoRA. The baseline should be a randomized SVD method that maintains the memory efficiency by never materializing a full dense matrix. The output lora_A and lora_B should be U S^pow and V S^(1-pow), where pow is a hyperparameter. Some reviewers mentioned that such a method makes the motivation for PSI-LoRA worse because randomized SVD already exists and we can do a procedure like the one I described. However, I want to show that PSI-LoRA is different and performs better.
+  - [ ] Try to improve this comparison. Propose a connection, an improvement, a generalization, or an analysis that would be a valuable addition to the paper.
+
 - [ ] Try to identify the biggest bottlenecks and improve the runtime performance and memory of PSI-LoRA / Scaled PSI-LoRA.
   - Likely bottleneck 1: hook-side activation caching in [`src/oplora/optimizer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora/optimizer.py). Every LoRA module stores flattened `input` and `grad_output` tensors via `clone().detach()`, which scales poorly in both memory and copy time.
   - Likely bottleneck 2: repeated cloning inside `low_rank_sum()` and `scaled_low_rank_sum()` in [`src/oplora/utils.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora/utils.py). These routines clone weights repeatedly per iteration and per alternating update.
