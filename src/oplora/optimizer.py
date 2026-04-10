@@ -147,6 +147,9 @@ class OPLoraOptimizerBase(optim.Optimizer):
     def _record_fallback_step(self) -> None:
         self.fallback_step_count += 1
 
+    def set_loss_reduction(self, loss_reduction: str) -> None:
+        self.loss_reduction = loss_reduction
+
     def _save_input(self, module, input):
         """
         Save the input to the module for later use in the optimizer step.

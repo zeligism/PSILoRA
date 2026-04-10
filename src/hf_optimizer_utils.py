@@ -10,7 +10,7 @@ from oplora.optimizer import (
     SGDWithPreconditionedLora,
     ScaledOPLoraOptimizer,
 )
-from oplora_training_args import get_adapter_method
+from oplora_training_args import get_adapter_method, is_sgd_optimizer
 
 
 HF_INTERNAL_GRAD_CLIP_DISABLED = 1e10
@@ -36,7 +36,7 @@ def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger 
 
 
 def _build_default_optimizer_cls_and_kwargs(training_args):
-    if not training_args.optim.startswith("sgd"):
+    if not is_sgd_optimizer(training_args.optim):
         return None
 
     from torch.optim import SGD

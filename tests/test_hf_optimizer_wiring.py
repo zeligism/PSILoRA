@@ -8,6 +8,7 @@ import torch
 pytest.importorskip("transformers")
 
 from hf_optimizer_utils import HF_INTERNAL_GRAD_CLIP_DISABLED, build_hf_optimizer_cls_and_kwargs
+from oplora_training_args import is_sgd_optimizer
 from oplora.optimizer import (
     AdamWWithLoRAPro,
     OPLoraOptimizer,
@@ -49,6 +50,12 @@ def _make_training_args(**overrides):
     return SimpleNamespace(**defaults)
 
 
+def test_is_sgd_optimizer_helper_handles_plain_and_suffixed_names() -> None:
+    assert is_sgd_optimizer("sgd")
+    assert is_sgd_optimizer("sgd_custom")
+    assert not is_sgd_optimizer("adamw_torch")
+
+
 def test_default_sgd_path_keeps_standard_kwargs() -> None:
     args = _make_training_args()
     model = torch.nn.Linear(4, 3)
@@ -59,6 +66,15 @@ def test_default_sgd_path_keeps_standard_kwargs() -> None:
     assert "params" not in optimizer_kwargs
     assert "model_context" not in optimizer_kwargs
     assert "model" not in optimizer_kwargs
+
+
+def test_default_non_sgd_path_uses_transformers_default_optimizer() -> None:
+    args = _make_training_args(optim="adamw_torch")
+    model = torch.nn.Linear(4, 3)
+
+    optimizer_cls_and_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
+
+    assert optimizer_cls_and_kwargs is None
 
 
 def test_oplora_kwargs_use_params_and_model_context() -> None:

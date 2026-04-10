@@ -85,6 +85,15 @@ def uses_adapter_training(training_args):
     return any(getattr(training_args, flag, False) for flag in ADAPTER_ENABLE_FLAGS)
 
 
+def is_sgd_optimizer(optim_name) -> bool:
+    if optim_name is None:
+        return False
+    if hasattr(optim_name, "value"):
+        optim_name = optim_name.value
+    normalized = str(optim_name).strip().lower()
+    return normalized == "sgd" or normalized.startswith("sgd_")
+
+
 def validate_adapter_flags(training_args):
     if training_args.use_svdlora_fista and not training_args.use_svdlora:
         raise ValueError("`--use_svdlora_fista` requires `--use_svdlora`.")
@@ -166,7 +175,7 @@ def validate_adapter_flags(training_args):
             raise ValueError("`--lora_alpha` must be positive when adapter training is enabled.")
 
     if training_args.use_oplora:
-        if not training_args.optim.startswith("sgd"):
+        if not is_sgd_optimizer(training_args.optim):
             raise ValueError("`--use_oplora` currently requires an SGD optimizer.")
         if training_args.weight_decay != 0.0:
             raise ValueError("`--use_oplora` currently requires `--weight_decay 0.0`.")

@@ -115,13 +115,13 @@ def test_post_optimizer_step_hook_runs_once_per_optimizer_step() -> None:
     assert model.post_optimizer_step_calls == len(trainer.train_loader)
 
 
-def test_project_back_fallback_runs_when_post_hook_missing() -> None:
+def test_legacy_project_back_only_module_is_not_called_implicitly() -> None:
     model = LegacyProjectLinear()
     trainer = _build_trainer(model=model, optimizer=partial(torch.optim.SGD, lr=0.1))
 
     trainer.train()
 
-    assert model.project_back_calls == len(trainer.train_loader)
+    assert model.project_back_calls == 0
 
 
 def test_post_optimizer_step_takes_precedence_over_project_back() -> None:
