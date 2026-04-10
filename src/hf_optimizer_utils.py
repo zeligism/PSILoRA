@@ -10,7 +10,7 @@ from oplora.optimizer import (
     SGDWithPreconditionedLora,
     ScaledOPLoraOptimizer,
 )
-from oplora_training_args import get_adapter_method, is_sgd_optimizer
+from oplora_training_args import is_sgd_optimizer, resolve_adapter_config
 
 
 HF_INTERNAL_GRAD_CLIP_DISABLED = 1e10
@@ -18,18 +18,18 @@ HF_INTERNAL_GRAD_CLIP_DISABLED = 1e10
 
 def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger | None = None):
     optimizer_cls_and_kwargs = _build_default_optimizer_cls_and_kwargs(training_args)
-    method = get_adapter_method(training_args)
+    adapter_config = resolve_adapter_config(training_args)
 
-    if method == "lora_pro":
+    if adapter_config.optimizer_mode == "lora_pro":
         if log is not None:
             log.info("-----> Using LoRA-Pro")
         optimizer_cls_and_kwargs = _build_lora_pro_optimizer(training_args, model)
         training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLED
-    elif method == "precond_lora":
+    elif adapter_config.optimizer_mode == "precond_lora":
         optimizer_cls_and_kwargs = _build_precond_lora_optimizer(training_args, model)
         training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLED
-    elif method in {"oplora", "oplora_proj", "oplora_fista", "oplora_scaled"}:
-        optimizer_cls_and_kwargs = _build_oplora_optimizer(training_args, model, method)
+    elif adapter_config.optimizer_mode == "oplora":
+        optimizer_cls_and_kwargs = _build_oplora_optimizer(training_args, model, adapter_config.method)
         training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLED
 
     return optimizer_cls_and_kwargs
@@ -106,7 +106,10 @@ def _build_precond_lora_optimizer(training_args, model):
     )
 
 
-def _build_oplora_optimizer(training_args, model, method: str):
+def _build_oplora_optimizer(training_args, model, method: str | None):
+    if method is None:
+        raise ValueError("OPLoRA optimizer path requires a resolved adapter method.")
+
     optimizer_cls = {
         "oplora": OPLoraOptimizer,
         "oplora_proj": OPLoraOptimizerProj,

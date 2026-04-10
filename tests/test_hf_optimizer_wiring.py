@@ -8,7 +8,7 @@ import torch
 pytest.importorskip("transformers")
 
 from hf_optimizer_utils import HF_INTERNAL_GRAD_CLIP_DISABLED, build_hf_optimizer_cls_and_kwargs
-from oplora_training_args import is_sgd_optimizer
+from oplora_training_args import is_sgd_optimizer, resolve_adapter_config
 from oplora.optimizer import (
     AdamWWithLoRAPro,
     OPLoraOptimizer,
@@ -54,6 +54,26 @@ def test_is_sgd_optimizer_helper_handles_plain_and_suffixed_names() -> None:
     assert is_sgd_optimizer("sgd")
     assert is_sgd_optimizer("sgd_custom")
     assert not is_sgd_optimizer("adamw_torch")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_method", "expected_optimizer_mode"),
+    [
+        ({"use_lora": True}, "lora", "default"),
+        ({"use_lora": True, "use_lora_pro": True}, "lora_pro", "lora_pro"),
+        ({"use_lora": True, "use_precond_lora": True}, "precond_lora", "precond_lora"),
+        ({"use_oplora": True, "use_oplora_scaled": True}, "oplora_scaled", "oplora"),
+    ],
+)
+def test_resolve_adapter_config_exposes_method_and_optimizer_mode(
+    overrides: dict, expected_method: str, expected_optimizer_mode: str
+) -> None:
+    args = _make_training_args(**overrides)
+
+    adapter_config = resolve_adapter_config(args)
+
+    assert adapter_config.method == expected_method
+    assert adapter_config.optimizer_mode == expected_optimizer_mode
 
 
 def test_default_sgd_path_keeps_standard_kwargs() -> None:

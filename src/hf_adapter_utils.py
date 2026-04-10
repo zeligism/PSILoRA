@@ -5,7 +5,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import TrainerCallback
 
 from lora_one_for_hf import initialize_lora_one
-from oplora_training_args import uses_adapter_training
+from oplora_training_args import resolve_adapter_config
 
 try:
     from runtime_profiler import RuntimeProfiler
@@ -45,7 +45,8 @@ def wrap_hf_model_with_lora(
     fan_in_fan_out: bool = False,
     modules_to_save: list[str] | None = None,
 ):
-    if not uses_adapter_training(training_args):
+    adapter_config = resolve_adapter_config(training_args)
+    if not adapter_config.enabled:
         return model
 
     log.info("-----> Using LoRA")
@@ -68,7 +69,7 @@ def wrap_hf_model_with_lora(
             gradient_checkpointing_kwargs={"use_reentrant": False}
         )
 
-    if training_args.use_svdlora:
+    if adapter_config.uses_svdlora_custom_modules:
         _register_svdlora_modules(peft_config)
 
     model = get_peft_model(model, peft_config)
@@ -77,7 +78,8 @@ def wrap_hf_model_with_lora(
 
 
 def maybe_initialize_hf_lora_one(model, train_dataset, data_collator, training_args, log: logging.Logger) -> None:
-    if not training_args.use_lora_one:
+    adapter_config = resolve_adapter_config(training_args)
+    if not adapter_config.uses_lora_one_init:
         return
 
     log.info("-----> Using LoRA-One")
@@ -134,10 +136,11 @@ def instrument_hf_trainer_with_runtime_profiler(trainer, profiler: RuntimeProfil
 
 
 def build_hf_callbacks(training_args, log: logging.Logger) -> list:
-    if not training_args.use_svdlora:
+    adapter_config = resolve_adapter_config(training_args)
+    if not adapter_config.uses_svdlora_custom_modules:
         return []
 
-    if training_args.use_svdlora_fista:
+    if adapter_config.uses_svdlora_fista_callback:
         log.info("-----> Using SVDLoRA with FISTA")
         from svdlora_for_hf import SVDFISTACallback
 

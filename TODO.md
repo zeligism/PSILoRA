@@ -5,7 +5,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
 - [ ] Refactor the code, improve structure, etc.
   - [ ] Unify the two integration styles. The small Hydra trainer path already separates `method` and `optimizer`, while the HF paths in `src/run_glue.py`, `src/run_clm.py`, and `src/run_seq2seq_qa.py` still branch on many `use_*` booleans.
   - [ ] Reduce duplicated optimizer wiring across the three HF entry points. The OPLoRA / scaled OPLoRA / SVDLoRA setup blocks are nearly copy-pasted.
-  - [ ] Replace the current flag matrix in [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py) with a clearer method/optimizer configuration model and a single validation layer.
+  - [x] Replace the current flag matrix in [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py) with a clearer method/optimizer configuration model and a single validation layer. (Implemented via `ResolvedAdapterConfig` + `resolve_adapter_config()`, with HF adapter/optimizer utilities consuming resolved config while retaining legacy flags.)
   - [ ] Move method-specific HF adapter wrapping into its own module instead of doing PEFT replacement inline inside each runner.
   - [ ] Split the very large [`src/oplora/optimizer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora/optimizer.py) file into smaller modules: shared hook/cache base, PSI/OPLoRA family, scaled variant, LoRA-Pro, Precond-LoRA, and experiments.
   - [x] Promote `_test_optimizer.py` out of its current "scratchpad" role. Removed `svdlora_apgd`/`svdlora_new`, retained `svdlora_fista` in `src/oplora/svdlora_optimizers.py`, and added pytest coverage for optimizer behavior + config wiring.

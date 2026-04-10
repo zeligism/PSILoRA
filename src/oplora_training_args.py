@@ -25,6 +25,50 @@ OPLORA_VARIANT_FLAGS = (
     "use_oplora_fista",
     "use_oplora_scaled",
 )
+ADAPTER_METHOD_TO_FAMILY = {
+    "lora": "lora",
+    "lora_one": "lora",
+    "lora_pro": "lora",
+    "precond_lora": "lora",
+    "svdlora": "svdlora",
+    "svdlora_fista": "svdlora",
+    "oplora": "oplora",
+    "oplora_proj": "oplora",
+    "oplora_fista": "oplora",
+    "oplora_scaled": "oplora",
+}
+
+
+@dataclass(frozen=True)
+class ResolvedAdapterConfig:
+    method: str | None
+    family: str | None
+
+    @property
+    def enabled(self) -> bool:
+        return self.method is not None
+
+    @property
+    def uses_lora_one_init(self) -> bool:
+        return self.method == "lora_one"
+
+    @property
+    def uses_svdlora_custom_modules(self) -> bool:
+        return self.family == "svdlora"
+
+    @property
+    def uses_svdlora_fista_callback(self) -> bool:
+        return self.method == "svdlora_fista"
+
+    @property
+    def optimizer_mode(self) -> str:
+        if self.method == "lora_pro":
+            return "lora_pro"
+        if self.method == "precond_lora":
+            return "precond_lora"
+        if self.family == "oplora":
+            return "oplora"
+        return "default"
 
 
 def _enabled_flags(training_args, flags):
@@ -53,6 +97,11 @@ def _get_svdlora_method(training_args):
 
 
 def _get_oplora_method(training_args):
+    enabled_variants = _enabled_flags(training_args, OPLORA_VARIANT_FLAGS)
+    if len(enabled_variants) > 1:
+        raise ValueError(
+            "Only one of `--use_oplora_proj`, `--use_oplora_fista`, or `--use_oplora_scaled` may be enabled."
+        )
     if training_args.use_oplora_proj:
         return "oplora_proj"
     if training_args.use_oplora_fista:
@@ -64,7 +113,7 @@ def _get_oplora_method(training_args):
     return None
 
 
-def get_adapter_method(training_args):
+def resolve_adapter_config(training_args) -> ResolvedAdapterConfig:
     family_methods = [
         method
         for method in (
@@ -78,11 +127,18 @@ def get_adapter_method(training_args):
         raise ValueError(
             "Adapter methods are mutually exclusive. Enabled methods: " + ", ".join(family_methods)
         )
-    return family_methods[0] if family_methods else None
+
+    method = family_methods[0] if family_methods else None
+    family = ADAPTER_METHOD_TO_FAMILY.get(method) if method is not None else None
+    return ResolvedAdapterConfig(method=method, family=family)
+
+
+def get_adapter_method(training_args):
+    return resolve_adapter_config(training_args).method
 
 
 def uses_adapter_training(training_args):
-    return any(getattr(training_args, flag, False) for flag in ADAPTER_ENABLE_FLAGS)
+    return resolve_adapter_config(training_args).enabled
 
 
 def is_sgd_optimizer(optim_name) -> bool:
@@ -95,14 +151,12 @@ def is_sgd_optimizer(optim_name) -> bool:
 
 
 def validate_adapter_flags(training_args):
+    adapter_config = resolve_adapter_config(training_args)
+
     if training_args.use_svdlora_fista and not training_args.use_svdlora:
         raise ValueError("`--use_svdlora_fista` requires `--use_svdlora`.")
 
     enabled_oplora_variants = _enabled_flags(training_args, OPLORA_VARIANT_FLAGS)
-    if len(enabled_oplora_variants) > 1:
-        raise ValueError(
-            "Only one of `--use_oplora_proj`, `--use_oplora_fista`, or `--use_oplora_scaled` may be enabled."
-        )
     if enabled_oplora_variants and not training_args.use_oplora:
         raise ValueError(
             f"`--{enabled_oplora_variants[0]}` requires `--use_oplora`."
@@ -163,8 +217,7 @@ def validate_adapter_flags(training_args):
     if training_args.use_precond_lora and not training_args.use_lora:
         raise ValueError("`--use_precond_lora` requires `--use_lora`.")
 
-    method = get_adapter_method(training_args)
-    if method is not None:
+    if adapter_config.enabled:
         if training_args.target_modules is None or not any(
             target_module.strip() for target_module in training_args.target_modules.split(",")
         ):
@@ -174,7 +227,7 @@ def validate_adapter_flags(training_args):
         if training_args.lora_alpha <= 0:
             raise ValueError("`--lora_alpha` must be positive when adapter training is enabled.")
 
-    if training_args.use_oplora:
+    if adapter_config.family == "oplora":
         if not is_sgd_optimizer(training_args.optim):
             raise ValueError("`--use_oplora` currently requires an SGD optimizer.")
         if training_args.weight_decay != 0.0:
@@ -184,7 +237,7 @@ def validate_adapter_flags(training_args):
         if training_args.learning_rate_for_non_lora <= 0:
             raise ValueError("`--learning_rate_for_non_lora` must be positive.")
 
-    if training_args.use_oplora_scaled and not (0.0 <= training_args.oplora_metric_power <= 1.0):
+    if adapter_config.method == "oplora_scaled" and not (0.0 <= training_args.oplora_metric_power <= 1.0):
         raise ValueError("`--oplora_metric_power` must be between 0 and 1 for scaled OPLoRA.")
 
     if training_args.profile_warmup_steps < 0:
