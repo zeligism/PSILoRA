@@ -55,7 +55,8 @@ def _build_lora_pro_optimizer(training_args, model):
         return (
             SGDWithLoRAPro,
             {
-                "model": model,
+                "params": model.parameters(),
+                "model_context": model,
                 "lr": training_args.learning_rate,
                 "momentum": training_args.momentum,
                 "weight_decay": training_args.weight_decay,
@@ -66,7 +67,8 @@ def _build_lora_pro_optimizer(training_args, model):
     return (
         AdamWWithLoRAPro,
         {
-            "model": model,
+            "params": model.parameters(),
+            "model_context": model,
             "lr": training_args.learning_rate,
             "betas": (training_args.adam_beta1, training_args.adam_beta2),
             "eps": training_args.adam_epsilon,
@@ -81,7 +83,8 @@ def _build_precond_lora_optimizer(training_args, model):
         return (
             SGDWithPreconditionedLora,
             {
-                "model": model,
+                "params": model.parameters(),
+                "model_context": model,
                 "lr": training_args.learning_rate,
                 "lmbd": training_args.oplora_lmbd,
                 "momentum": training_args.momentum,
@@ -92,7 +95,8 @@ def _build_precond_lora_optimizer(training_args, model):
     return (
         AdamWWithPreconditionedLora,
         {
-            "model": model,
+            "params": model.parameters(),
+            "model_context": model,
             "lr": training_args.learning_rate,
             "lmbd": training_args.oplora_lmbd,
             "betas": (training_args.adam_beta1, training_args.adam_beta2),
@@ -111,7 +115,8 @@ def _build_oplora_optimizer(training_args, model, method: str):
     }[method]
 
     optimizer_kwargs = {
-        "model": model,
+        "params": model.parameters(),
+        "model_context": model,
         "lr": training_args.learning_rate,
         "lookahead_iters": training_args.oplora_lookahead_iters,
         "lmbd": training_args.oplora_lmbd,

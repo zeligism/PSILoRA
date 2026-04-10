@@ -52,12 +52,7 @@ class BasicTrainer:
         logger.info(f"Using device: {device}")
 
         if callable(optimizer):
-            # HACK: temp check, need to come up with a better check.
-            if "Lora" in optimizer.func.__name__:
-                optimizer = optimizer(self.model)
-                logger.info(f"Using LoRA optimizer: {optimizer.__class__.__name__}")
-            else:
-                optimizer = optimizer(self.model.parameters())
+            optimizer = self._build_optimizer_from_factory(optimizer)
         self.optimizer = optimizer
 
         if lr_scheduler is not None:
@@ -84,6 +79,30 @@ class BasicTrainer:
                 self.profile_config,
                 profile_name="toy",
             )
+
+    def _build_optimizer_from_factory(self, optimizer_factory):
+        # Preferred constructor style for hook-aware optimizers.
+        try:
+            return optimizer_factory(self.model.parameters(), model_context=self.model)
+        except TypeError:
+            pass
+        except ValueError as err:
+            if "model_context" not in str(err) and "requires `params`" not in str(err):
+                raise
+
+        # Standard torch optimizer constructor style.
+        try:
+            return optimizer_factory(self.model.parameters())
+        except Exception as err:
+            raise TypeError(f"Failed to build optimizer from factory: {optimizer_factory!r}") from err
+
+    @staticmethod
+    def _run_post_optimizer_step_hooks(model: torch.nn.Module) -> None:
+        for module in model.modules():
+            if hasattr(module, "post_optimizer_step"):
+                module.post_optimizer_step()
+            elif hasattr(module, "project_back"):
+                module.project_back()
 
     def train(self) -> dict[str, float]:
         self.model.train()
@@ -124,10 +143,7 @@ class BasicTrainer:
                             param.grad /= accum_batch_size
 
                 self.optimizer.step()
-                # HACK: hacky way to support SVDLoRA
-                for m in self.model.modules():
-                    if hasattr(m, "project_back"):
-                        m.project_back()
+                self._run_post_optimizer_step_hooks(self.model)
 
                 should_zero_grad = True
                 accum_batch_size = 0
@@ -135,7 +151,7 @@ class BasicTrainer:
             step_time = time.time() - start_time
 
             if profiler is not None:
-                profiler.end_step(optimizer=self.optimizer)
+                profiler.end_step()
 
             # Metrics
             avg_meters.update({"loss": loss.item()})
@@ -237,11 +253,6 @@ class TrainerWithClosure(BasicTrainer):
         for inputs, labels in tqdm(self.train_loader, desc="Training", leave=False):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
 
-            def project_back(*args, **kwargs):
-                for m in self.model.modules():
-                    if hasattr(m, "project_back"):
-                        m.project_back(*args, **kwargs)
-
             def closure():
                 self.optimizer.zero_grad()
                 outputs = self.model(inputs)
@@ -254,6 +265,7 @@ class TrainerWithClosure(BasicTrainer):
             with torch.no_grad():
                 outputs = self.model(inputs)
             loss = self.optimizer.step(closure)
+            self._run_post_optimizer_step_hooks(self.model)
             step_time = time.time() - start_time
 
             # Metrics

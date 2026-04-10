@@ -208,6 +208,10 @@ class SVDLoRALinear(nn.Linear):
     def project_back(self, threshold=None):
         self.project(self.lora_W, threshold=threshold)
 
+    @torch.no_grad()
+    def post_optimizer_step(self):
+        self.project_back()
+
     @property
     def merged_weight(self):
         return self.weight + self.lora_W

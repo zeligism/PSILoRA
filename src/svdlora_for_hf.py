@@ -16,6 +16,15 @@ def _broadcast_module_params(module, src=0):
         dist.broadcast(b.data, src=src)
 
 
+@torch.no_grad()
+def _run_post_optimizer_step_hooks(model):
+    for module in model.modules():
+        if hasattr(module, "post_optimizer_step"):
+            module.post_optimizer_step()
+        elif hasattr(module, "project_back"):
+            module.project_back()
+
+
 class SVDLoRALinear(Linear, nn.Module):
     """
     LoRA layer implemented using SVD decomposition for huggingface.
@@ -108,6 +117,10 @@ class SVDLoRALinear(Linear, nn.Module):
                 _broadcast_module_params(self.lora_W[adapter_name], src=0)
 
     @torch.no_grad()
+    def post_optimizer_step(self):
+        self.project_back()
+
+    @torch.no_grad()
     def fista(self, momentum, reproject_back=False):
         # XXX: work in progress
         for key in self.lora_W.keys():
@@ -126,9 +139,7 @@ class SVDLoRALinear(Linear, nn.Module):
 class SVDCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if model is not None:
-            for module in model.modules():
-                if hasattr(module, "project_back"):
-                    module.project_back()
+            _run_post_optimizer_step_hooks(model)
 
 
 class SVDFISTACallback(TrainerCallback):
@@ -138,8 +149,7 @@ class SVDFISTACallback(TrainerCallback):
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if model is not None:
+            _run_post_optimizer_step_hooks(model)
             for module in model.modules():
-                if hasattr(module, "project_back"):
-                    module.project_back()
                 if hasattr(module, "fista"):
                     module.fista(self.momentum, self.reproject_back)

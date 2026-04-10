@@ -47,17 +47,24 @@ def _apply_matrix_metric_power(metric: torch.Tensor, power: float) -> torch.Tens
 
 
 class OPLoraOptimizerBase(optim.Optimizer):
-    def __init__(self, model, defaults):
+    def __init__(
+        self,
+        params,
+        defaults,
+        *,
+        model_context: nn.Module,
+    ):
+        params, resolved_model = self._resolve_params_and_model(params, model_context=model_context)
 
-        if isinstance(model, nn.DataParallel):
+        if isinstance(resolved_model, nn.DataParallel):
             logger.warning(
                 "Detected torch.nn.DataParallel wrapping. This is slower and can be fragile with hooks. "
                 "Prefer DDP via `torchrun` (recommended) or `accelerate launch` to avoid DataParallel. "
                 "This optimizer keeps best-effort DataParallel support for robustness."
             )
 
-        self.model = model
-        super().__init__(self.model.parameters(), defaults)
+        self.model = resolved_model
+        super().__init__(params, defaults)
 
         self.lora_modules: dict[str, nn.Module] = {}
         self.other_parameters: dict[str, nn.Parameter] = {}
@@ -104,6 +111,18 @@ class OPLoraOptimizerBase(optim.Optimizer):
         for name, param in self.model.named_parameters():
             if param in other_parameters_set and param.requires_grad:
                 self.other_parameters[name] = param
+
+    @classmethod
+    def _resolve_params_and_model(cls, params, *, model_context: nn.Module):
+        if params is None:
+            raise ValueError(
+                f"{cls.__name__} requires `params`. Use `{cls.__name__}.from_model(model, ...)` for convenience."
+            )
+        return params, model_context
+
+    @classmethod
+    def from_model(cls, model: nn.Module, **kwargs):
+        return cls(model.parameters(), model_context=model, **kwargs)
 
     def _init_buffers(self, weight_in, weight_out):
         pass
@@ -423,8 +442,9 @@ def copy_update_and_maybe_shrink_(
 class OPLoraOptimizer(OPLoraOptimizerBase):
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
         lmbd: float = 1e-2,
@@ -457,7 +477,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             max_grad_norm=max_grad_norm,
             quartic_kernel=quartic_kernel,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
         sgd_args_for_other_parameters.setdefault("lr", lr)
         sgd_args_for_other_parameters.setdefault("momentum", momentum)
         sgd_args_for_other_parameters.setdefault("dampening", dampening)
@@ -674,8 +694,9 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
 class OPLoraOptimizerProj(OPLoraOptimizerBase):
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
         lmbd: float = 1e-2,
@@ -700,7 +721,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
         sgd_args_for_other_parameters.setdefault("lr", lr)
         sgd_args_for_other_parameters.setdefault("momentum", momentum)
         sgd_args_for_other_parameters.setdefault("dampening", dampening)
@@ -816,8 +837,9 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
         lmbd: float = 0.01,
@@ -860,7 +882,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
             quartic_kernel_kwargs=quartic_kernel_kwargs,
             beta2_warmup=beta2_warmup,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
         # adam's scale is different, don't rely on the same lr for kfac scale
         adam_args_for_other_parameters.setdefault("lr", 1e-3)
         adam_args_for_other_parameters.setdefault("betas", (0.9, 0.999))
@@ -1428,8 +1450,9 @@ class LoRAProOptimizerBase(OPLoraOptimizerBase):
 class SGDWithLoRAPro(LoRAProOptimizerBase):
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         momentum: float = 0.0,
         dampening: float = 0.0,
@@ -1444,7 +1467,7 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
             weight_decay=weight_decay,
             max_grad_norm=max_grad_norm,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -1523,8 +1546,9 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
 class AdamWWithLoRAPro(LoRAProOptimizerBase):
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
@@ -1539,7 +1563,7 @@ class AdamWWithLoRAPro(LoRAProOptimizerBase):
             weight_decay=weight_decay,
             max_grad_norm=max_grad_norm,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -1623,8 +1647,9 @@ class AdamWWithLoRAPro(LoRAProOptimizerBase):
 class SGDWithPreconditionedLora(OPLoraOptimizerBase):
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         lmbd: float = 1e-2,
         momentum: float = 0.0,
@@ -1641,7 +1666,7 @@ class SGDWithPreconditionedLora(OPLoraOptimizerBase):
             weight_decay=weight_decay,
             max_grad_norm=max_grad_norm,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -1686,8 +1711,9 @@ class SGDWithPreconditionedLora(OPLoraOptimizerBase):
 class AdamWWithPreconditionedLora(OPLoraOptimizerBase):
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         lmbd: float = 1e-2,
         betas: tuple[float, float] = (0.9, 0.999),
@@ -1700,7 +1726,7 @@ class AdamWWithPreconditionedLora(OPLoraOptimizerBase):
             betas=betas,
             weight_decay=weight_decay,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -1735,8 +1761,9 @@ class AdamWWithPreconditionedLora(OPLoraOptimizerBase):
 class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
         lmbd: float = 1e-2,
@@ -1764,7 +1791,7 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
             max_grad_norm=max_grad_norm,
             quartic_kernel=quartic_kernel,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
         sgd_args_for_other_parameters.setdefault("lr", lr)
         sgd_args_for_other_parameters.setdefault("momentum", momentum)
         sgd_args_for_other_parameters.setdefault("dampening", dampening)
@@ -1863,8 +1890,9 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
 class OPLoraOptimizerVR(OPLoraOptimizerBase):
     def __init__(
         self,
-        model: nn.Module,
+        params,
         *,
+        model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
         lmbd: float = 1e-2,
@@ -1895,7 +1923,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
             which_vr=which_vr,
             correction_strength=correction_strength,
         )
-        super().__init__(model, defaults)
+        super().__init__(params, defaults, model_context=model_context)
         sgd_args_for_other_parameters.setdefault("lr", lr)
         sgd_args_for_other_parameters.setdefault("momentum", momentum)
         sgd_args_for_other_parameters.setdefault("dampening", dampening)
