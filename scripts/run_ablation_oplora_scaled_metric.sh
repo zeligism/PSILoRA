@@ -68,11 +68,10 @@ for seed in "${SEEDS[@]}"; do
             --learning_rate "${lr}"
             --weight_decay 0.0
             --max_grad_norm 1.0
-            --use_lora
+            --adapter_method "lora"
+            --adapter_optimizer "oplora_scaled"
             --lora_rank 8
             --lora_alpha 8
-            --use_oplora
-            --use_oplora_scaled
             --oplora_lookahead_iters "${OPLORA_ITERS}"
             --oplora_lmbd "${OPLORA_LMBD}"
             --oplora_damping "${OPLORA_DAMPING}"

@@ -29,7 +29,7 @@ def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger 
         optimizer_cls_and_kwargs = _build_precond_lora_optimizer(training_args, model)
         training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLED
     elif adapter_config.optimizer_mode == "oplora":
-        optimizer_cls_and_kwargs = _build_oplora_optimizer(training_args, model, adapter_config.method)
+        optimizer_cls_and_kwargs = _build_oplora_optimizer(training_args, model, adapter_config.oplora_variant)
         training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLED
 
     return optimizer_cls_and_kwargs
@@ -106,16 +106,16 @@ def _build_precond_lora_optimizer(training_args, model):
     )
 
 
-def _build_oplora_optimizer(training_args, model, method: str | None):
-    if method is None:
-        raise ValueError("OPLoRA optimizer path requires a resolved adapter method.")
+def _build_oplora_optimizer(training_args, model, oplora_variant: str | None):
+    if oplora_variant is None:
+        raise ValueError("OPLoRA optimizer path requires a resolved OPLoRA adapter optimizer variant.")
 
     optimizer_cls = {
         "oplora": OPLoraOptimizer,
         "oplora_proj": OPLoraOptimizerProj,
         "oplora_fista": OPLoraOptimizerFISTA,
         "oplora_scaled": ScaledOPLoraOptimizer,
-    }[method]
+    }[oplora_variant]
 
     optimizer_kwargs = {
         "params": model.parameters(),
@@ -133,7 +133,7 @@ def _build_oplora_optimizer(training_args, model, method: str | None):
             "momentum": training_args.momentum,
         }
 
-    if method == "oplora_scaled":
+    if oplora_variant == "oplora_scaled":
         optimizer_kwargs.pop("momentum")
         optimizer_kwargs.update(
             {

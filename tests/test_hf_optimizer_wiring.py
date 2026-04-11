@@ -27,16 +27,8 @@ def _make_training_args(**overrides):
         adam_beta1=0.9,
         adam_beta2=0.999,
         adam_epsilon=1e-8,
-        use_lora=False,
-        use_lora_one=False,
-        use_lora_pro=False,
-        use_precond_lora=False,
-        use_svdlora=False,
-        use_svdlora_fista=False,
-        use_oplora=False,
-        use_oplora_proj=False,
-        use_oplora_fista=False,
-        use_oplora_scaled=False,
+        adapter_method="full",
+        adapter_optimizer="default",
         oplora_lmbd=1e-2,
         oplora_lookahead_iters=1,
         oplora_damping=1e-1,
@@ -59,10 +51,10 @@ def test_is_sgd_optimizer_helper_handles_plain_and_suffixed_names() -> None:
 @pytest.mark.parametrize(
     ("overrides", "expected_method", "expected_optimizer_mode"),
     [
-        ({"use_lora": True}, "lora", "default"),
-        ({"use_lora": True, "use_lora_pro": True}, "lora_pro", "lora_pro"),
-        ({"use_lora": True, "use_precond_lora": True}, "precond_lora", "precond_lora"),
-        ({"use_oplora": True, "use_oplora_scaled": True}, "oplora_scaled", "oplora"),
+        ({"adapter_method": "lora"}, "lora", "default"),
+        ({"adapter_method": "lora", "adapter_optimizer": "lora_pro"}, "lora", "lora_pro"),
+        ({"adapter_method": "lora", "adapter_optimizer": "precond_lora"}, "lora", "precond_lora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "oplora_scaled"}, "lora", "oplora"),
     ],
 )
 def test_resolve_adapter_config_exposes_method_and_optimizer_mode(
@@ -98,7 +90,7 @@ def test_default_non_sgd_path_uses_transformers_default_optimizer() -> None:
 
 
 def test_oplora_kwargs_use_params_and_model_context() -> None:
-    args = _make_training_args(use_lora=True, use_oplora=True, optim="sgd")
+    args = _make_training_args(adapter_method="lora", adapter_optimizer="oplora", optim="sgd")
     model = torch.nn.Linear(4, 3)
 
     optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
@@ -114,9 +106,8 @@ def test_oplora_kwargs_use_params_and_model_context() -> None:
 
 def test_scaled_oplora_kwargs_use_params_and_model_context() -> None:
     args = _make_training_args(
-        use_lora=True,
-        use_oplora=True,
-        use_oplora_scaled=True,
+        adapter_method="lora",
+        adapter_optimizer="oplora_scaled",
         optim="sgd",
     )
     model = torch.nn.Linear(4, 3)
@@ -134,8 +125,8 @@ def test_scaled_oplora_kwargs_use_params_and_model_context() -> None:
 
 def test_lora_pro_kwargs_use_params_and_model_context() -> None:
     args = _make_training_args(
-        use_lora=True,
-        use_lora_pro=True,
+        adapter_method="lora",
+        adapter_optimizer="lora_pro",
         optim="adamw_torch",
     )
     model = torch.nn.Linear(4, 3)
@@ -153,8 +144,8 @@ def test_lora_pro_kwargs_use_params_and_model_context() -> None:
 
 def test_precond_lora_kwargs_use_params_and_model_context() -> None:
     args = _make_training_args(
-        use_lora=True,
-        use_precond_lora=True,
+        adapter_method="lora",
+        adapter_optimizer="precond_lora",
         optim="sgd",
     )
     model = torch.nn.Linear(4, 3)

@@ -99,14 +99,26 @@ def _hf_method_args(method: str) -> list[str]:
         "1.0",
     ]
     if method == "full":
-        return base_adamw
+        return [*base_adamw, "--adapter_method", "full", "--adapter_optimizer", "default"]
     if method == "lora":
-        return [*base_adamw, "--use_lora", "--lora_rank", "4", "--lora_alpha", "4"]
+        return [
+            *base_adamw,
+            "--adapter_method",
+            "lora",
+            "--adapter_optimizer",
+            "default",
+            "--lora_rank",
+            "4",
+            "--lora_alpha",
+            "4",
+        ]
     if method == "svdlora":
         return [
             *base_adamw,
-            "--use_lora",
-            "--use_svdlora",
+            "--adapter_method",
+            "svdlora",
+            "--adapter_optimizer",
+            "default",
             "--lora_rank",
             "4",
             "--lora_alpha",
@@ -124,9 +136,10 @@ def _hf_method_args(method: str) -> list[str]:
             "0.0",
             "--max_grad_norm",
             "1.0",
-            "--use_lora",
-            "--use_oplora",
-            "--use_oplora_scaled",
+            "--adapter_method",
+            "lora",
+            "--adapter_optimizer",
+            "oplora_scaled",
             "--lora_rank",
             "4",
             "--lora_alpha",

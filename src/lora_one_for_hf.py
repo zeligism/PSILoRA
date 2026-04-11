@@ -11,6 +11,7 @@ from oplora.lora_access import (
     iter_lora_modules,
     list_adapter_names,
 )
+from oplora_training_args import resolve_adapter_config
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +90,8 @@ def _initialize_module_from_gradient(module, logical_grad, gamma):
 
 
 def initialize_lora_one(model, train_dataset, data_collator, training_args, log=None):
-    if not training_args.use_lora_one:
+    adapter_config = resolve_adapter_config(training_args)
+    if not adapter_config.uses_lora_one_init:
         return
 
     log = log or logger

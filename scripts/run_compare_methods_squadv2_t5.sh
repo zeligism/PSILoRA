@@ -72,7 +72,8 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
         "lora")
           lrs=(2e-4 5e-4 1e-3)
           method_args=(
-            --use_lora \
+            --adapter_method lora \
+            --adapter_optimizer default \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             "${adam_args[@]}"
@@ -81,14 +82,16 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
         "full")
           lrs=(2e-5 5e-5 1e-4)
           method_args=(
+            --adapter_method full \
+            --adapter_optimizer default \
             "${adam_args[@]}"
           )
           ;;
         "lora_one")
           lrs=(2e-4 5e-4 1e-3)
           method_args=(
-            --use_lora \
-            --use_lora_one \
+            --adapter_method lora \
+            --adapter_optimizer lora_one \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --lora_one_init_batch_size 1 \
@@ -100,8 +103,8 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
         "lora_pro")
           lrs=(2e-4 5e-4 1e-3)
           method_args=(
-            --use_lora \
-            --use_lora_pro \
+            --adapter_method lora \
+            --adapter_optimizer lora_pro \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             "${adam_args[@]}"
@@ -110,10 +113,10 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
         "svdlora")
           lrs=(1e-4)
           method_args=(
-            --use_lora \
+            --adapter_method svdlora \
+            --adapter_optimizer default \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --use_svdlora \
             "${adam_args[@]}"
           )
           ;;
@@ -121,10 +124,10 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
           lrs=(2e-3)
           method_args=(
             "${sgd_args[@]}"
-            --use_lora \
+            --adapter_method lora \
+            --adapter_optimizer precond_lora \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --use_precond_lora \
             --oplora_lmbd 1e-2
           )
           ;;
@@ -132,10 +135,10 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
           lrs=()  # XXX
           method_args=(
             "${sgd_args[@]}"
-            --use_lora \
+            --adapter_method lora \
+            --adapter_optimizer oplora \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --use_oplora \
             --oplora_lookahead_iters "0" \
             --oplora_lmbd "1e-2" \
             --learning_rate_for_non_lora "5e-3"
@@ -145,11 +148,10 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
           lrs=(5e-3)
           method_args=(
             "${sgd_args[@]}"
-            --use_lora \
+            --adapter_method lora \
+            --adapter_optimizer oplora_proj \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --use_oplora \
-            --use_oplora_proj \
             --oplora_lookahead_iters "0" \
             --oplora_lmbd "1e-2"
           )
@@ -158,11 +160,10 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
           lrs=(0.2 0.5 1.0)
           method_args=(
             "${sgd_args[@]}"
-            --use_lora \
+            --adapter_method lora \
+            --adapter_optimizer oplora_scaled \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --use_oplora \
-            --use_oplora_scaled \
             --oplora_lookahead_iters "0" \
             --oplora_lmbd "1e-2" \
             --oplora_beta1 "0.9" \

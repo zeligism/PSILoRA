@@ -106,7 +106,8 @@ fi
 # ================ LORA ================
 if [[ $lora == "lora" ]]; then
   cmd+=(
-    --use_lora \
+    --adapter_method lora \
+    --adapter_optimizer default \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank
   )
@@ -114,8 +115,8 @@ if [[ $lora == "lora" ]]; then
 
 elif [[ $lora == "lora_one" ]]; then
   cmd+=(
-    --use_lora \
-    --use_lora_one \
+    --adapter_method lora \
+    --adapter_optimizer lora_one \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
     --lora_one_init_batch_size $lora_one_init_batch_size \
@@ -126,8 +127,8 @@ elif [[ $lora == "lora_one" ]]; then
 
 elif [[ $lora == "lora_pro" ]]; then
   cmd+=(
-    --use_lora \
-    --use_lora_pro \
+    --adapter_method lora \
+    --adapter_optimizer lora_pro \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank
   )
@@ -135,29 +136,28 @@ elif [[ $lora == "lora_pro" ]]; then
 
 elif [[ $lora == "svdlora" ]]; then
   cmd+=(
-    --use_lora \
+    --adapter_method svdlora \
+    --adapter_optimizer default \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --use_svdlora
   )
   lora_id="svdlora(rank=${lora_rank})"
 
 elif [[ $lora == "svdlora_fista" ]]; then
   cmd+=(
-    --use_lora \
+    --adapter_method svdlora \
+    --adapter_optimizer svdlora_fista \
     --lora_rank $lora_rank \
-    --lora_alpha $lora_rank \
-    --use_svdlora \
-    --use_svdlora_fista
+    --lora_alpha $lora_rank
   )
   lora_id="svdlora_fista(rank=${lora_rank})"
 
 elif [[ $lora == "oplora" ]]; then
   cmd+=(
-    --use_lora \
+    --adapter_method lora \
+    --adapter_optimizer oplora \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --use_oplora \
     --oplora_lookahead_iters $oplora_iters \
     --oplora_lmbd $oplora_lmbd
   )
@@ -165,11 +165,10 @@ elif [[ $lora == "oplora" ]]; then
 
 elif [[ $lora == "oplora_proj" ]]; then
   cmd+=(
-    --use_lora \
+    --adapter_method lora \
+    --adapter_optimizer oplora_proj \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --use_oplora \
-    --use_oplora_proj \
     --oplora_lookahead_iters $oplora_iters \
     --oplora_lmbd $oplora_lmbd
   )
@@ -177,11 +176,10 @@ elif [[ $lora == "oplora_proj" ]]; then
 
 elif [[ $lora == "oplora_fista" ]]; then
   cmd+=(
-    --use_lora \
+    --adapter_method lora \
+    --adapter_optimizer oplora_fista \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --use_oplora \
-    --use_oplora_fista \
     --oplora_lookahead_iters $oplora_iters \
     --oplora_lmbd $oplora_lmbd
   )
@@ -189,11 +187,10 @@ elif [[ $lora == "oplora_fista" ]]; then
 
 elif [[ $lora == "oplora_scaled" ]]; then
   cmd+=(
-    --use_lora \
+    --adapter_method lora \
+    --adapter_optimizer oplora_scaled \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --use_oplora \
-    --use_oplora_scaled \
     --oplora_lookahead_iters $oplora_iters \
     --oplora_lmbd $oplora_lmbd \
     --oplora_damping $oplora_damping \
@@ -209,15 +206,19 @@ elif [[ $lora == "oplora_scaled" ]]; then
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(
-    --use_lora \
+    --adapter_method lora \
+    --adapter_optimizer precond_lora \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --use_precond_lora \
     --oplora_lmbd $oplora_lmbd
   )
   lora_id="precond_lora(rank=${lora_rank}_lmbd=${oplora_lmbd})"
 
 elif [[ $lora == "full" ]]; then
+  cmd+=(
+    --adapter_method full \
+    --adapter_optimizer default
+  )
   lora_id=full
 
 else
