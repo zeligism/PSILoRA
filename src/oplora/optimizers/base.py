@@ -1,0 +1,374 @@
+from collections import defaultdict
+import threading
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+from ..lora_access import get_lora_weights as resolve_lora_weights
+from ..lora_access import is_lora_module
+from ..utils import low_rank_sum
+from .common import INV_FREE, OPLORA_MODULE_KEY, logger
+
+
+class OPLoraOptimizerBase(optim.Optimizer):
+    def __init__(
+        self,
+        params,
+        defaults,
+        *,
+        model_context: nn.Module,
+    ):
+        params, resolved_model = self._resolve_params_and_model(params, model_context=model_context)
+
+        if isinstance(resolved_model, nn.DataParallel):
+            logger.warning(
+                "Detected torch.nn.DataParallel wrapping. This is slower and can be fragile with hooks. "
+                "Prefer DDP via `torchrun` (recommended) or `accelerate launch` to avoid DataParallel. "
+                "This optimizer keeps best-effort DataParallel support for robustness."
+            )
+
+        self.model = resolved_model
+        super().__init__(params, defaults)
+
+        self.lora_modules: dict[str, nn.Module] = {}
+        self.other_parameters: dict[str, nn.Parameter] = {}
+        # NOTE: when running with `torch.nn.DataParallel`, the model is replicated per device.
+        # Hooks execute on replica module objects, which won't match the original module object id.
+        # To avoid mismatches at `step()`, we save inputs/grad_outputs by a stable key stored on the module.
+        self.inputs: dict[str, torch.Tensor] = {}
+        self.grad_outputs: dict[str, torch.Tensor] = {}
+        self.is_stale_grad_outputs: defaultdict[str, bool] = defaultdict(lambda: True)
+        self._hook_lock = threading.Lock()
+
+        # Handle gradient accumulation internally
+        # NOTE: gradient accumulation and compression are experimental and have not yet
+        # shown improvements (though lorsum seems to be the least bad compression, yay).
+        # The beautiful technique "sketch_centered" is only better than "sketch", unfortunately.
+        # I'm keeping the implementation intact for the interested reader.
+        self.num_grad_accumulated = 0
+        self.accumulated_vectors_limit = 2 ** 14  # to limit memory usage
+        self.loss_reduction = "mean"
+        self.grad_compression_ratio = 0.5
+        self.grad_compression_method = "none"  # "none", "lorsum", "sample_idx", "sketch", "sketch_centered"
+        self._cached_batch_size = None
+        self.fallback_step_count = 0
+
+        # Initialize the model and its parameters
+        other_parameters_set = set(self.model.parameters())
+        for name, module in self.model.named_modules():
+            name = "self" + (f".{name}" if name != "" else "")
+            if is_lora_module(module):
+                logger.debug(f"Found LoRA module: {name}")
+                # Register hooks to save inputs and gradients
+                self.lora_modules[name] = module
+                setattr(module, OPLORA_MODULE_KEY, name)  # set global name/path to module
+                module.register_forward_pre_hook(self._save_input)
+                module.register_full_backward_hook(self._save_grad_output)
+                # Remove from other parameters
+                weight_in, weight_out = self.get_lora_weights(module)
+                other_parameters_set -= set([weight_in, weight_out])
+                self._init_buffers(weight_in, weight_out)  # TODO: remove, init at first step
+            else:
+                # logger.debug(f"Skipping non-LoRA module: {name}")
+                pass
+
+        for name, param in self.model.named_parameters():
+            if param in other_parameters_set and param.requires_grad:
+                self.other_parameters[name] = param
+
+    @classmethod
+    def _resolve_params_and_model(cls, params, *, model_context: nn.Module):
+        if params is None:
+            raise ValueError(
+                f"{cls.__name__} requires `params`. Use `{cls.__name__}.from_model(model, ...)` for convenience."
+            )
+        return params, model_context
+
+    @classmethod
+    def from_model(cls, model: nn.Module, **kwargs):
+        return cls(model.parameters(), model_context=model, **kwargs)
+
+    def _init_buffers(self, weight_in, weight_out):
+        pass
+
+    @staticmethod
+    def _is_lora_module(module):
+        return is_lora_module(module)
+
+    @staticmethod
+    def get_lora_weights(module, adapter_name: str | None = None):
+        return resolve_lora_weights(module, adapter_name=adapter_name)
+
+    @staticmethod
+    def _get_module_key(module: nn.Module) -> str:
+        key = getattr(module, OPLORA_MODULE_KEY, None)
+        if key is None:
+            # Shouldn't happen in normal runs!
+            key = f"__unknown__:{module.__class__.__name__}:{id(module)}"
+        return key
+
+    def _record_fallback_step(self) -> None:
+        self.fallback_step_count += 1
+
+    def set_loss_reduction(self, loss_reduction: str) -> None:
+        self.loss_reduction = loss_reduction
+
+    def _save_input(self, module, input):
+        """
+        Save the input to the module for later use in the optimizer step.
+        During training we save inputs and mark the grad output as stale.
+
+        Note: the forward pass can actually run under `torch.no_grad()` in some cases,
+        (e.g. activation/gradient checkpointing). For our purposes we only need the values
+        of the activations, not their gradients, so we check for `training`, not `grad_enabled`.
+        """
+        if module.training:
+            key = self._get_module_key(module)
+            if len(input) > 1:
+                logger.warning(f"Module {module} received multiple inputs, using the first one.")
+            input = input[0]
+            input = input.contiguous().view(-1, input.shape[-1]).clone().detach()
+            with self._hook_lock:
+                if key in self.inputs:
+                    # Accumulate inputs if multiple forward passes occur before stepping
+                    prev_input = self.inputs[key]
+                    input = self._accumulate_vectors(prev_input, input, self.accumulated_vectors_limit)
+                self.inputs[key] = input
+                self.is_stale_grad_outputs[key] = True  # should save grad_output
+        else:
+            # Evaluation mode, do nothing
+            pass
+
+    def _save_grad_output(self, module, grad_input, grad_output):
+        """
+        Save the gradient output to the module for later use in the optimizer step.
+        grad_output becomes stale when a new input is saved.
+        """
+        key = self._get_module_key(module)
+        with self._hook_lock:
+            is_stale = self.is_stale_grad_outputs[key]
+        if is_stale:
+            if len(grad_output) > 1:
+                logger.warning(f"Module {module} received multiple grad outputs, using the first one.")
+            grad_output = grad_output[0]
+            grad_output = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
+
+            # Cache batch size once
+            if self._cached_batch_size is None:
+                self._cached_batch_size = grad_output.shape[0]
+
+            with self._hook_lock:
+                if key in self.grad_outputs:
+                    # Accumulate grad outputs if multiple backward passes occur before stepping
+                    prev_grad_output = self.grad_outputs[key]
+                    if self.loss_reduction == "mean":
+                        prev_grad_output *= prev_grad_output.shape[0]
+                    grad_output = self._accumulate_vectors(prev_grad_output, grad_output, self.accumulated_vectors_limit)
+                    if self.loss_reduction == "mean":
+                        grad_output *= 1.0 / grad_output.shape[0]
+                    # Adjust grad_output to account for accumulation
+                    self.num_grad_accumulated += 1
+                else:
+                    self.num_grad_accumulated = 1
+                self.grad_outputs[key] = grad_output
+                self.is_stale_grad_outputs[key] = False  # saved grad_output
+
+            # Compress vectors after accumulation
+            if self.num_grad_accumulated > 1:
+                with self._hook_lock:
+                    self.inputs[key], self.grad_outputs[key] = (
+                        self._compress_grad_factors(
+                            self.inputs[key],
+                            self.grad_outputs[key],
+                            # Assuming a budget of batch_size TODO: What should we use here?
+                            ratio=self._cached_batch_size,
+                            # ratio=self.grad_compression_ratio,
+                            lorsum_args={
+                                "num_iters": self.defaults["lookahead_iters"],
+                                "lmbd": self.defaults["lr"] * self.defaults["lmbd"],
+                            },
+                            method=self.grad_compression_method,
+                        )
+                    )
+
+
+    @staticmethod
+    def _accumulate_vectors(prev_vectors, new_vectors, limit=10**10):
+        vector = torch.cat([prev_vectors, new_vectors], dim=0)
+        if vector.shape[0] > limit:
+            logger.warning("Accumulated vectors exceeded max limit, truncating oldest samples.")
+            vector = vector[-limit:, :]
+        return vector
+
+    @staticmethod
+    def _compress_grad_factors(input, grad_output, ratio=0.5, lorsum_args={}, method="none"):
+        assert method in [
+            "lorsum", "sample_idx", "sketch", "sketch_centered", "none"
+        ], f"Unknown compression method: {method}"
+        compressed_len = round(ratio) if ratio > 1.0 else max(1, round(ratio * input.shape[0]))
+        if method == "lorsum":
+            input, grad_output_T = low_rank_sum(
+                factors=(
+                    (input[:compressed_len, :], grad_output[:compressed_len, :].T),
+                    (input[compressed_len:, :], grad_output[compressed_len:, :].T),
+                ),
+                coefficients=(1.0, 1.0),
+                inv_free=INV_FREE,
+                **lorsum_args
+            )
+            return input, grad_output_T.T
+
+        elif method == "sample_idx":
+            weights = input.square().sum(dim=1).sqrt() * grad_output.square().sum(dim=1).sqrt()
+            sampled_idx = torch.multinomial(weights, num_samples=compressed_len, replacement=False)
+            # grad_output = grad_output * (input.shape[0] / compressed_len)  # rescale
+            return input[sampled_idx, :], grad_output[sampled_idx, :]
+
+        elif method == "sketch":
+            full_len = input.shape[0]
+            rademacher = torch.randint(0, 2, (compressed_len, full_len)).to(input) * 2 - 1
+            sketch_matrix = rademacher / (compressed_len ** 0.5)  # E[R^T R] = I
+            input = sketch_matrix @ input
+            grad_output = sketch_matrix @ grad_output
+            return input, grad_output
+
+        elif method == "sketch_centered":
+            # Get batch means and centered vectors
+            full_len = input.shape[0]
+            input_mean = input.mean(dim=0, keepdim=True)
+            grad_output_mean = grad_output.mean(dim=0, keepdim=True)
+            input_centered = input - input_mean
+            grad_output_centered = grad_output - grad_output_mean
+            # Compute sketch of centered vectors (because less variance)
+            rademacher = torch.randint(0, 2, (compressed_len, full_len)).to(input) * 2 - 1
+            sketch_matrix = rademacher / (compressed_len ** 0.5)  # E[R^T R] = I
+            # Augment centered vectors with means
+            # (we can do this because: S_aug^T X_aug ≈ S_c^T X_c + B mu_s mu_x^T = S^T X)
+            input_augmented = [
+                sketch_matrix @ input_centered,
+                input_mean * (full_len ** 0.5)
+            ]
+            grad_output_augmented = [
+                sketch_matrix @ grad_output_centered,
+                grad_output_mean * (full_len ** 0.5)
+            ]
+            return torch.cat(input_augmented), torch.cat(grad_output_augmented)
+
+        elif method == "none":
+            return input, grad_output
+
+        else:
+            raise ValueError(f"Unknown compression method: {method}")
+
+    @torch.no_grad()
+    def clip_grads_(self, max_grad_norm, use_lora_norm=False, dont_clip=False, use_metric=False):
+        # XXX: `dont_clip` is an experimental argument to get the clip scale without applying it.
+        total_norm_square = 0.0
+        lora_total_norm_square = 0.0
+
+        # Use ||S^T X||_F^2 = Tr((S^T X)^T S^T X) = Tr(XX^T SS^T) = <XX^T, SS^T>_F --> O(B^2 max{m,n})
+        # Use ||S^T X||_KFAC^2 = Tr(( E[SS^T]^-p S^T X E[XX^T]^-p )^T E[SS^T]^-p S^T X E[XX^T]^-p)
+        #   = Tr(X E[XX^T]^-2p X^T S E[SS^T]^-2p S^T)
+        for name, module in self.lora_modules.items():
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            input = self.inputs.get(key, None)
+            grad_output = self.grad_outputs.get(key, None)
+            if input is None or grad_output is None:
+                continue
+            group = self.param_groups[0]
+            weight_in, weight_out = self.get_lora_weights(module)
+            if use_metric:
+                # XXX: experimental
+                assert group["metric_type"] == "diagonal"
+                metric_in = self.state[weight_in]["metric"]
+                metric_out = self.state[weight_out]["metric"]
+                metric_power = group["metric_power"]
+                metric_in = metric_in.pow(metric_power)
+                metric_out = metric_out.pow(metric_power)
+                metric_in = metric_in.add(group["damping"])
+                metric_out = metric_out.add(group["damping"])
+                input_cov = torch.sum(input.square() * metric_in.pow(-1).view(1, -1), dim=1)
+                grad_output_cov = torch.sum(grad_output.square() * metric_out.pow(-1).view(1, -1), dim=1)
+            else:
+                input_cov = input @ input.T
+                grad_output_cov = grad_output @ grad_output.T
+            total_norm_square += torch.sum(input_cov * grad_output_cov).item()
+            lora_total_norm_square += weight_in.grad.square().sum().item() + weight_out.grad.square().sum().item()
+            # if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
+            #     logger.info(f"[Clipping] step={group['step']:d} module={name}, input_cov={input_cov.mean():.3e}, grad_output_cov={grad_output_cov.mean():.3e}, norm={torch.sum(input_cov * grad_output_cov).sqrt().item():.3e}, total_norm={total_norm_square ** 0.5:.3e}")
+        # Compute norm of other parameters as normal
+        for name, param in self.other_parameters.items():
+            if param.grad is not None:
+                total_norm_square += param.grad.square().sum().item()
+                lora_total_norm_square += param.grad.square().sum().item()
+
+        # Calculate clip scale
+        total_norm = total_norm_square ** 0.5
+        clip_coef = max_grad_norm / (total_norm + 1e-6)
+        clip_coef = min(clip_coef, 1.0)  # PyTorch does something similar, says it's GPU-friendly
+
+        lora_total_norm = lora_total_norm_square ** 0.5
+        lora_clip_coef = max_grad_norm / (lora_total_norm + 1e-6)
+        lora_clip_coef = min(lora_clip_coef, 1.0)
+
+        # if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
+        #     logger.info(f"[Clipping] step={group['step']:d}, clip_coef={clip_coef:.3e}, lora_clip_coef={lora_clip_coef:.3e} (total_norm={total_norm:.3e}, lora_total_norm={lora_total_norm:.3e}), max_grad_norm={max_grad_norm:.3e}")
+
+        if use_lora_norm:
+            clip_coef = lora_clip_coef
+
+        if dont_clip:
+            return clip_coef
+
+        # Implicitly clip FULL grads, not lora grads
+        # XXX: Will not work correctly with gradient accumulation across steps
+        for name, module in self.lora_modules.items():
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            if key in self.inputs and key in self.grad_outputs:
+                # TODO: Distribute clipping scale evenly?
+                self.inputs[key].mul_(clip_coef)
+                # self.grad_outputs[key].mul_(clip_coef ** 0.5)
+        # Then clip other grads normally
+        for name, param in self.other_parameters.items():
+            if param.grad is not None:
+                param.grad.mul_(clip_coef)
+
+        return clip_coef
+
+    @torch.no_grad()
+    def sgd_step_(self, param, lr, momentum=0.0, dampening=0.0, weight_decay=0.0):
+        if param.grad is None:
+            return
+        g = param.grad
+        if momentum > 0.0:
+            pstate = self.state[param]
+            if "momentum_buffer" not in pstate:
+                pstate["momentum_buffer"] = param.grad.clone().detach()
+            else:
+                pstate["momentum_buffer"].mul_(momentum).add_(param.grad, alpha=1.0 - dampening)
+            g = pstate["momentum_buffer"]
+        if weight_decay > 0.0:
+            param.sub_(param, alpha=lr * weight_decay)
+        param.sub_(g, alpha=lr)
+
+    @torch.no_grad()
+    def adam_step_(self, param, lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0):
+        if param.grad is None:
+            return
+        pstate = self.state[param]
+        if "exp_avg" not in pstate:
+            pstate["exp_avg"] = torch.zeros_like(param)
+        if "exp_avg_sq" not in pstate:
+            pstate["exp_avg_sq"] = torch.zeros_like(param)
+        exp_avg, exp_avg_sq = pstate["exp_avg"], pstate["exp_avg_sq"]
+        exp_avg.mul_(betas[0]).add_(param.grad, alpha=1 - betas[0])
+        exp_avg_sq.mul_(betas[1]).addcmul_(param.grad, param.grad, value=1 - betas[1])
+        denom = exp_avg_sq.sqrt().add_(eps)
+        pstate["step"] = pstate.get("step", 0) + 1
+        bias_correction1 = 1 - betas[0] ** pstate["step"]
+        bias_correction2 = 1 - betas[1] ** pstate["step"]
+        step_size = lr * (bias_correction2 ** 0.5) / bias_correction1
+        if weight_decay > 0.0:
+            param.sub_(param, alpha=lr * weight_decay)
+        param.addcdiv_(exp_avg, denom, value=-step_size)

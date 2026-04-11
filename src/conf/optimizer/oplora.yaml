@@ -1,7 +1,7 @@
 name: oplora
 
 optimizer:
-  _target_: src.oplora.optimizer.OPLoraOptimizer
+  _target_: src.oplora.optimizers.oplora_family.OPLoraOptimizer
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}

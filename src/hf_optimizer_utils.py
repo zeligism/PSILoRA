@@ -1,6 +1,6 @@
 import logging
 
-from oplora.optimizer import (
+from oplora.optimizers import (
     AdamWWithLoRAPro,
     AdamWWithPreconditionedLora,
     OPLoraOptimizer,

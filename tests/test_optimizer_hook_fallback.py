@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from src.models import LoRALinear
-from src.oplora.optimizer import AdamWWithLoRAPro, OPLORA_MODULE_KEY, OPLoraOptimizer
+from src.oplora.optimizers import AdamWWithLoRAPro, OPLORA_MODULE_KEY, OPLoraOptimizer
 
 
 def _build_optimizer() -> tuple[LoRALinear, OPLoraOptimizer, str]:

@@ -1,0 +1,122 @@
+import torch
+import torch.nn as nn
+
+from ..utils import precond_lora_grad_
+from .base import OPLoraOptimizerBase
+from .common import INV_FREE, OPLORA_MODULE_KEY
+
+
+# ================================================================
+# ================ Preconditioned LoRA Optimizers ================
+# ================================================================
+
+
+class SGDWithPreconditionedLora(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        params,
+        *,
+        model_context: nn.Module,
+        lr: float = 0.001,
+        lmbd: float = 1e-2,
+        momentum: float = 0.0,
+        dampening: float = 0.0,
+        weight_decay: float = 0.0,
+        max_grad_norm: float = 0.0,
+    ) -> None:
+
+        defaults = dict(
+            lr=lr,
+            lmbd=lmbd,
+            momentum=momentum,
+            dampening=dampening,
+            weight_decay=weight_decay,
+            max_grad_norm=max_grad_norm,
+        )
+        super().__init__(params, defaults, model_context=model_context)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        group = self.param_groups[0]
+        lr = group["lr"]
+        momentum = group["momentum"]
+        dampening = group["dampening"]
+        weight_decay = group["weight_decay"]
+        max_grad_norm = group["max_grad_norm"]
+
+        # XXX: experimental (gradnorm based on full model or lora model?)
+        # # Gradient clipping
+        # if max_grad_norm > 0.0:
+        #     self.clip_grads_(max_grad_norm)
+
+        # OPLoRA + momentum step
+        for name, module in self.lora_modules.items():
+            # Clear gradients
+            key = getattr(module, OPLORA_MODULE_KEY, name)
+            self.inputs.pop(key, None)
+            self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
+
+            # Precondition then step
+            weight_in, weight_out = self.get_lora_weights(module)
+            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"], inv_free=INV_FREE)
+            self.sgd_step_(weight_in, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
+            self.sgd_step_(weight_out, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
+
+        # SGD + momentum step for other parameters
+        for name, param in self.other_parameters.items():
+            self.sgd_step_(param, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
+
+        return loss
+
+
+class AdamWWithPreconditionedLora(OPLoraOptimizerBase):
+    def __init__(
+        self,
+        params,
+        *,
+        model_context: nn.Module,
+        lr: float = 0.001,
+        lmbd: float = 1e-2,
+        betas: tuple[float, float] = (0.9, 0.999),
+        weight_decay: float = 1e-4,
+    ) -> None:
+
+        defaults = dict(
+            lr=lr,
+            lmbd=lmbd,
+            betas=betas,
+            weight_decay=weight_decay,
+        )
+        super().__init__(params, defaults, model_context=model_context)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        group = self.param_groups[0]
+        lr = group["lr"]
+        betas = group["betas"]
+        weight_decay = group["weight_decay"]
+
+        # OPLoRA + momentum step
+        for name, module in self.lora_modules.items():
+            weight_in, weight_out = self.get_lora_weights(module)
+            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"], inv_free=INV_FREE)
+            self.adam_step_(weight_in, lr, betas=betas, weight_decay=weight_decay)
+            self.adam_step_(weight_out, lr, betas=betas, weight_decay=weight_decay)
+
+        # SGD + momentum step for other parameters
+        for name, param in self.other_parameters.items():
+            self.adam_step_(param, lr, betas=betas, weight_decay=weight_decay)
+
+        return loss
+

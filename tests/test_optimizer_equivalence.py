@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 
 from src.models import LoRALinear
-from src.oplora.optimizer import OPLORA_MODULE_KEY, OPLoraOptimizer, OPLoraOptimizerProj
+from src.oplora.optimizers import OPLORA_MODULE_KEY, OPLoraOptimizer, OPLoraOptimizerProj
 from src.oplora.utils import low_rank_sum
 
 

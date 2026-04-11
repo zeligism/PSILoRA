@@ -1,7 +1,7 @@
 # python -m src.run task=linear method=lora optimizer=scaled_oplora num_epochs=300 lr=0.5 oplora_iters=16 oplora_betas="[0.75, 0.9]" oplora_damping=1
 name: scaledoplora
 optimizer:
-  _target_: src.oplora.optimizer.ScaledOPLoraOptimizer
+  _target_: src.oplora.optimizers.scaled.ScaledOPLoraOptimizer
   _partial_: True
   lr: ${lr}
   lmbd: ${oplora_lmbd}

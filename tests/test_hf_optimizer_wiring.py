@@ -9,7 +9,7 @@ pytest.importorskip("transformers")
 
 from hf_optimizer_utils import HF_INTERNAL_GRAD_CLIP_DISABLED, build_hf_optimizer_cls_and_kwargs
 from oplora_training_args import is_sgd_optimizer, resolve_adapter_config
-from oplora.optimizer import (
+from oplora.optimizers import (
     AdamWWithLoRAPro,
     OPLoraOptimizer,
     SGDWithPreconditionedLora,

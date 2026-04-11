@@ -2,7 +2,7 @@
 name: oplora_vr
 
 optimizer:
-  _target_: src.oplora.optimizer.OPLoraOptimizerVR
+  _target_: src.oplora.optimizers.experimental.OPLoraOptimizerVR
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}

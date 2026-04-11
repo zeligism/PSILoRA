@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from src.models import LoRALinear
-from src.oplora.optimizer import OPLORA_MODULE_KEY, OPLoraOptimizer, ScaledOPLoraOptimizer
+from src.oplora.optimizers import OPLORA_MODULE_KEY, OPLoraOptimizer, ScaledOPLoraOptimizer
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

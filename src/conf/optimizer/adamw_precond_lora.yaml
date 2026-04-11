@@ -1,6 +1,6 @@
 name: adamw_precond_lora
 optimizer:
-  _target_: src.oplora.optimizer.AdamWWithPreconditionedLora
+  _target_: src.oplora.optimizers.preconditioned.AdamWWithPreconditionedLora
   _partial_: True
   lmbd: ${oplora_lmbd}
   lr: ${lr}
