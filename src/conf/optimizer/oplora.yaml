@@ -1,10 +1,10 @@
 name: oplora
 
 optimizer:
-  _target_: src.oplora.optimizers.oplora_family.OPLoraOptimizer
+  _target_: src.oplora.optimizers.oplora_family.PSILoraOptimizer
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}
-  lmbd: ${oplora_lmbd}
-  lookahead_iters: ${oplora_iters}
-  rank_multiplier: ${oplora_rank_mult}
+  lmbd: ${psilora_lmbd}
+  lookahead_iters: ${psilora_iters}
+  rank_multiplier: ${psilora_rank_mult}

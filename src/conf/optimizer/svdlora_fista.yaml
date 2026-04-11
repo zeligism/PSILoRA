@@ -5,5 +5,5 @@ optimizer:
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}
-  lmbd: ${oplora_lmbd}
-  lookahead_iters: ${oplora_iters}
+  lmbd: ${psilora_lmbd}
+  lookahead_iters: ${psilora_iters}

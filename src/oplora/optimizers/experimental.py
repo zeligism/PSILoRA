@@ -2,11 +2,11 @@ import torch
 import torch.nn as nn
 
 from ..utils import low_rank_sum
-from .base import OPLoraOptimizerBase
+from .base import PSILoraOptimizerBase
 from .common import (
     INV_FREE,
     LR_LMBD,
-    OPLORA_MODULE_KEY,
+    PSILORA_MODULE_KEY,
     RANK_MULTIPLIER,
     USE_MOMENTUM_RESIDUAL,
     logger,
@@ -18,7 +18,7 @@ from .common import (
 # ============================================================================
 
 
-class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
+class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
     def __init__(
         self,
         params,
@@ -79,7 +79,7 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.pop(key, None)
             grad_output = self.grad_outputs.pop(key, None)
             self.is_stale_grad_outputs[key] = True
@@ -105,7 +105,6 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
             self.sgd_step_(param, **self.sgd_args_for_other_parameters)
 
         return loss
-
     def subspace_iteration_step(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
@@ -147,7 +146,7 @@ class OPLoraOptimizerFISTA(OPLoraOptimizerBase):
         weight_out.copy_(weight_out_heavyball)
 
 
-class OPLoraOptimizerVR(OPLoraOptimizerBase):
+class PSILoraOptimizerVR(PSILoraOptimizerBase):
     def __init__(
         self,
         params,
@@ -171,7 +170,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert lmbd >= 0.0
-        assert rank_multiplier == 1.0, "OPLoraOptimizerVR only supports rank_multiplier=1.0 for now."
+        assert rank_multiplier == 1.0, "PSILoraOptimizerVR only supports rank_multiplier=1.0 for now."
 
         defaults = dict(
             lr=lr,
@@ -195,7 +194,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
 
     @torch.no_grad()
     def step(self, closure=None):
-        assert closure is not None, "OPLoraOptimizerVR requires a closure."
+        assert closure is not None, "PSILoraOptimizerVR requires a closure."
         closure = torch.enable_grad()(closure)
 
         group = self.param_groups[0]
@@ -229,7 +228,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
 
         # For LoRA modules
         for name, module in self.lora_modules.items():
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.pop(key, None)
             grad_output = self.grad_outputs.pop(key, None)
             self.is_stale_grad_outputs[key] = True
@@ -275,7 +274,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
                 raise ValueError(f"Unknown variance reduction type: {group['which_vr']}")
 
         for name, module in self.lora_modules.items():
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             prev_input = self.inputs.pop(key, None)
             prev_grad_output = self.grad_outputs.pop(key, None)
             self.is_stale_grad_outputs[key] = True
@@ -359,3 +358,7 @@ class OPLoraOptimizerVR(OPLoraOptimizerBase):
                 raise ValueError(f"Unknown variance reduction type: {group['which_vr']}")
 
         return loss
+
+
+OPLoraOptimizerFISTA = PSILoraOptimizerFISTA
+OPLoraOptimizerVR = PSILoraOptimizerVR

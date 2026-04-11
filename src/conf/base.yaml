@@ -48,6 +48,13 @@ oplora_damping: 0.1
 oplora_betas: [0.9, 0.999]
 oplora_rank_mult: 1
 
+# Canonical PSI-LoRA config aliases.
+psilora_iters: ${oplora_iters}
+psilora_lmbd: ${oplora_lmbd}
+psilora_damping: ${oplora_damping}
+psilora_betas: ${oplora_betas}
+psilora_rank_mult: ${oplora_rank_mult}
+
 profile:
   enabled: false
   output_file: null

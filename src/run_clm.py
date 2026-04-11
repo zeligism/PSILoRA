@@ -74,7 +74,7 @@ from hf_adapter_utils import (
 )
 from hf_optimizer_utils import build_hf_optimizer_cls_and_kwargs
 from oplora_training_args import (
-    OPLoRATrainingArguments,
+    PSILoRATrainingArguments,
     reject_legacy_adapter_cli_flags,
     validate_adapter_flags,
 )
@@ -298,7 +298,7 @@ def main():
 
     reject_legacy_adapter_cli_flags(sys.argv[1:])
 
-    parser = HfArgumentParser((ModelArguments, DataTrainingArguments, OPLoRATrainingArguments))
+    parser = HfArgumentParser((ModelArguments, DataTrainingArguments, PSILoRATrainingArguments))
     if len(sys.argv) == 2 and sys.argv[1].endswith(".json"):
         # If we pass only one argument to the script and it's the path to a json file,
         # let's parse it to get our arguments.

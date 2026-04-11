@@ -1,22 +1,52 @@
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
+import warnings
 
 from transformers import Seq2SeqTrainingArguments, TrainingArguments
 
 
 ADAPTER_METHOD_CHOICES = ("full", "lora", "svdlora")
-ADAPTER_OPTIMIZER_CHOICES = (
+CANONICAL_ADAPTER_OPTIMIZER_CHOICES = (
     "default",
     "lora_one",
     "lora_pro",
     "precond_lora",
-    "oplora",
-    "oplora_proj",
-    "oplora_fista",
-    "oplora_scaled",
+    "psilora",
+    "psilora_proj",
+    "psilora_fista",
+    "scaled_psilora",
     "svdlora_fista",
 )
-OPLORA_OPTIMIZER_CHOICES = ("oplora", "oplora_proj", "oplora_fista", "oplora_scaled")
+LEGACY_ADAPTER_OPTIMIZER_ALIASES = {
+    "oplora": "psilora",
+    "oplora_proj": "psilora_proj",
+    "oplora_fista": "psilora_fista",
+    "oplora_scaled": "scaled_psilora",
+}
+ADAPTER_OPTIMIZER_CHOICES = (
+    *CANONICAL_ADAPTER_OPTIMIZER_CHOICES,
+    *tuple(LEGACY_ADAPTER_OPTIMIZER_ALIASES.keys()),
+)
+PSILORA_OPTIMIZER_CHOICES = ("psilora", "psilora_proj", "psilora_fista", "scaled_psilora")
+OPLORA_OPTIMIZER_CHOICES = tuple(LEGACY_ADAPTER_OPTIMIZER_ALIASES.keys())
+PSILORA_HPARAM_ALIASES = {
+    "oplora_lmbd": "psilora_lmbd",
+    "oplora_lookahead_iters": "psilora_lookahead_iters",
+    "oplora_damping": "psilora_damping",
+    "oplora_beta1": "psilora_beta1",
+    "oplora_beta2": "psilora_beta2",
+    "oplora_kfac_metric": "psilora_kfac_metric",
+    "oplora_metric_power": "psilora_metric_power",
+}
+PSILORA_HPARAM_DEFAULTS = {
+    "psilora_lmbd": 1e-2,
+    "psilora_lookahead_iters": 1,
+    "psilora_damping": 0.1,
+    "psilora_beta1": 0.9,
+    "psilora_beta2": 0.999,
+    "psilora_kfac_metric": False,
+    "psilora_metric_power": 0.5,
+}
 LEGACY_ADAPTER_FLAG_REPLACEMENTS = {
     "use_lora": "--adapter_method lora --adapter_optimizer default",
     "use_lora_one": "--adapter_method lora --adapter_optimizer lora_one",
@@ -24,11 +54,13 @@ LEGACY_ADAPTER_FLAG_REPLACEMENTS = {
     "use_precond_lora": "--adapter_method lora --adapter_optimizer precond_lora",
     "use_svdlora": "--adapter_method svdlora --adapter_optimizer default",
     "use_svdlora_fista": "--adapter_method svdlora --adapter_optimizer svdlora_fista",
-    "use_oplora": "--adapter_method lora --adapter_optimizer oplora",
-    "use_oplora_proj": "--adapter_method lora --adapter_optimizer oplora_proj",
-    "use_oplora_fista": "--adapter_method lora --adapter_optimizer oplora_fista",
-    "use_oplora_scaled": "--adapter_method lora --adapter_optimizer oplora_scaled",
+    "use_oplora": "--adapter_method lora --adapter_optimizer psilora",
+    "use_oplora_proj": "--adapter_method lora --adapter_optimizer psilora_proj",
+    "use_oplora_fista": "--adapter_method lora --adapter_optimizer psilora_fista",
+    "use_oplora_scaled": "--adapter_method lora --adapter_optimizer scaled_psilora",
 }
+_WARNED_LEGACY_ADAPTER_OPTIMIZERS: set[str] = set()
+_WARNED_LEGACY_PSILORA_FIELDS: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -44,8 +76,8 @@ class ResolvedAdapterConfig:
     def family(self) -> str | None:
         if self.method == "svdlora":
             return "svdlora"
-        if self.method == "lora" and self.optimizer in OPLORA_OPTIMIZER_CHOICES:
-            return "oplora"
+        if self.method == "lora" and self.optimizer in PSILORA_OPTIMIZER_CHOICES:
+            return "psilora"
         if self.method == "lora":
             return "lora"
         return None
@@ -68,15 +100,30 @@ class ResolvedAdapterConfig:
             return "lora_pro"
         if self.optimizer == "precond_lora":
             return "precond_lora"
-        if self.optimizer in OPLORA_OPTIMIZER_CHOICES:
-            return "oplora"
+        if self.optimizer in PSILORA_OPTIMIZER_CHOICES:
+            return "psilora"
         return "default"
 
     @property
-    def oplora_variant(self) -> str | None:
-        if self.optimizer in OPLORA_OPTIMIZER_CHOICES:
+    def psilora_variant(self) -> str | None:
+        if self.optimizer in PSILORA_OPTIMIZER_CHOICES:
             return self.optimizer
         return None
+
+    @property
+    def oplora_variant(self) -> str | None:
+        return self.psilora_variant
+
+
+@dataclass(frozen=True)
+class ResolvedPSILoRAHyperparams:
+    lmbd: float
+    lookahead_iters: int
+    damping: float
+    beta1: float
+    beta2: float
+    kfac_metric: bool
+    metric_power: float
 
 
 def _normalize_choice(raw_value, *, field_name: str, choices: tuple[str, ...]) -> str:
@@ -87,6 +134,124 @@ def _normalize_choice(raw_value, *, field_name: str, choices: tuple[str, ...]) -
             f"`--{field_name}` must be one of {', '.join(choices)}. Received: {raw_value!r}"
         )
     return normalized
+
+
+def _warn_once(seen: set[str], key: str, message: str) -> None:
+    if key in seen:
+        return
+    seen.add(key)
+    warnings.warn(message, UserWarning, stacklevel=3)
+
+
+def normalize_adapter_optimizer_name(raw_optimizer: str, *, warn_legacy: bool = True) -> str:
+    normalized = _normalize_choice(
+        raw_optimizer,
+        field_name="adapter_optimizer",
+        choices=ADAPTER_OPTIMIZER_CHOICES,
+    )
+    canonical = LEGACY_ADAPTER_OPTIMIZER_ALIASES.get(normalized, normalized)
+    if warn_legacy and canonical != normalized:
+        _warn_once(
+            _WARNED_LEGACY_ADAPTER_OPTIMIZERS,
+            normalized,
+            f"`--adapter_optimizer {normalized}` is deprecated; use `{canonical}`.",
+        )
+    return canonical
+
+
+def _resolve_legacy_psilora_scalar(
+    training_args,
+    *,
+    canonical_name: str,
+    legacy_name: str,
+):
+    default = PSILORA_HPARAM_DEFAULTS[canonical_name]
+    canonical_value = getattr(training_args, canonical_name, default)
+    legacy_value = getattr(training_args, legacy_name, None)
+    if legacy_value is None:
+        return canonical_value
+    if canonical_value != default and canonical_value != legacy_value:
+        raise ValueError(
+            f"Conflicting values for `--{canonical_name}` ({canonical_value}) and "
+            f"`--{legacy_name}` ({legacy_value}). Use only one flag."
+        )
+    _warn_once(
+        _WARNED_LEGACY_PSILORA_FIELDS,
+        legacy_name,
+        f"`--{legacy_name}` is deprecated; use `--{canonical_name}`.",
+    )
+    return legacy_value
+
+
+def _resolve_legacy_psilora_kfac_metric(training_args) -> bool:
+    canonical_name = "psilora_kfac_metric"
+    legacy_name = "oplora_kfac_metric"
+    default = PSILORA_HPARAM_DEFAULTS[canonical_name]
+    canonical_value = bool(getattr(training_args, canonical_name, default))
+    legacy_value = bool(getattr(training_args, legacy_name, False))
+    if not legacy_value:
+        return canonical_value
+    if canonical_value is False:
+        _warn_once(
+            _WARNED_LEGACY_PSILORA_FIELDS,
+            legacy_name,
+            f"`--{legacy_name}` is deprecated; use `--{canonical_name}`.",
+        )
+        return True
+    _warn_once(
+        _WARNED_LEGACY_PSILORA_FIELDS,
+        legacy_name,
+        f"`--{legacy_name}` is deprecated; use `--{canonical_name}`.",
+    )
+    return canonical_value
+
+
+def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
+    return ResolvedPSILoRAHyperparams(
+        lmbd=float(
+            _resolve_legacy_psilora_scalar(
+                training_args,
+                canonical_name="psilora_lmbd",
+                legacy_name="oplora_lmbd",
+            )
+        ),
+        lookahead_iters=int(
+            _resolve_legacy_psilora_scalar(
+                training_args,
+                canonical_name="psilora_lookahead_iters",
+                legacy_name="oplora_lookahead_iters",
+            )
+        ),
+        damping=float(
+            _resolve_legacy_psilora_scalar(
+                training_args,
+                canonical_name="psilora_damping",
+                legacy_name="oplora_damping",
+            )
+        ),
+        beta1=float(
+            _resolve_legacy_psilora_scalar(
+                training_args,
+                canonical_name="psilora_beta1",
+                legacy_name="oplora_beta1",
+            )
+        ),
+        beta2=float(
+            _resolve_legacy_psilora_scalar(
+                training_args,
+                canonical_name="psilora_beta2",
+                legacy_name="oplora_beta2",
+            )
+        ),
+        kfac_metric=_resolve_legacy_psilora_kfac_metric(training_args),
+        metric_power=float(
+            _resolve_legacy_psilora_scalar(
+                training_args,
+                canonical_name="psilora_metric_power",
+                legacy_name="oplora_metric_power",
+            )
+        ),
+    )
 
 
 def reject_legacy_adapter_cli_flags(argv: Iterable[str]) -> None:
@@ -126,10 +291,10 @@ def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
         "lora_one",
         "lora_pro",
         "precond_lora",
-        "oplora",
-        "oplora_proj",
-        "oplora_fista",
-        "oplora_scaled",
+        "psilora",
+        "psilora_proj",
+        "psilora_fista",
+        "scaled_psilora",
     }:
         raise ValueError(
             f"`--adapter_optimizer {optimizer}` requires `--adapter_method lora`."
@@ -143,10 +308,10 @@ def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
         "lora_one",
         "lora_pro",
         "precond_lora",
-        "oplora",
-        "oplora_proj",
-        "oplora_fista",
-        "oplora_scaled",
+        "psilora",
+        "psilora_proj",
+        "psilora_fista",
+        "scaled_psilora",
     }:
         raise ValueError(
             f"`--adapter_optimizer {optimizer}` is incompatible with `--adapter_method lora`."
@@ -159,10 +324,8 @@ def resolve_adapter_config(training_args) -> ResolvedAdapterConfig:
         field_name="adapter_method",
         choices=ADAPTER_METHOD_CHOICES,
     )
-    optimizer = _normalize_choice(
-        getattr(training_args, "adapter_optimizer", "default"),
-        field_name="adapter_optimizer",
-        choices=ADAPTER_OPTIMIZER_CHOICES,
+    optimizer = normalize_adapter_optimizer_name(
+        getattr(training_args, "adapter_optimizer", "default")
     )
     _validate_method_optimizer_pair(method, optimizer)
     return ResolvedAdapterConfig(method=method, optimizer=optimizer)
@@ -188,6 +351,7 @@ def is_sgd_optimizer(optim_name) -> bool:
 
 def validate_adapter_flags(training_args):
     adapter_config = resolve_adapter_config(training_args)
+    psilora_hparams = resolve_psilora_hyperparams(training_args)
 
     if adapter_config.enabled:
         if training_args.target_modules is None or not any(
@@ -218,18 +382,18 @@ def validate_adapter_flags(training_args):
                 "on the HF adapter-only path."
             )
 
-    if adapter_config.optimizer in OPLORA_OPTIMIZER_CHOICES:
+    if adapter_config.optimizer in PSILORA_OPTIMIZER_CHOICES:
         if not is_sgd_optimizer(training_args.optim):
-            raise ValueError("OPLoRA adapter optimizers currently require an SGD optimizer.")
+            raise ValueError("PSI-LoRA adapter optimizers currently require an SGD optimizer.")
         if training_args.weight_decay != 0.0:
-            raise ValueError("OPLoRA adapter optimizers currently require `--weight_decay 0.0`.")
-        if training_args.oplora_lookahead_iters < 0:
-            raise ValueError("`--oplora_lookahead_iters` must be >= 0.")
+            raise ValueError("PSI-LoRA adapter optimizers currently require `--weight_decay 0.0`.")
+        if psilora_hparams.lookahead_iters < 0:
+            raise ValueError("`--psilora_lookahead_iters` must be >= 0.")
         if training_args.learning_rate_for_non_lora <= 0:
             raise ValueError("`--learning_rate_for_non_lora` must be positive.")
 
-    if adapter_config.optimizer == "oplora_scaled" and not (0.0 <= training_args.oplora_metric_power <= 1.0):
-        raise ValueError("`--oplora_metric_power` must be between 0 and 1 for scaled OPLoRA.")
+    if adapter_config.optimizer == "scaled_psilora" and not (0.0 <= psilora_hparams.metric_power <= 1.0):
+        raise ValueError("`--psilora_metric_power` must be between 0 and 1 for scaled PSI-LoRA.")
 
     if training_args.profile_warmup_steps < 0:
         raise ValueError("`--profile_warmup_steps` must be >= 0.")
@@ -238,7 +402,7 @@ def validate_adapter_flags(training_args):
 
 
 @dataclass
-class OPLoRATrainingArguments(TrainingArguments):
+class PSILoRATrainingArguments(TrainingArguments):
     lora_rank: int = field(
         default=8,
         metadata={"help": "LoRA rank r"}
@@ -265,34 +429,56 @@ class OPLoRATrainingArguments(TrainingArguments):
         metadata={
             "help": (
                 "Adapter optimizer variant: `default`, `lora_one`, `lora_pro`, `precond_lora`, "
-                "`oplora`, `oplora_proj`, `oplora_fista`, `oplora_scaled`, or `svdlora_fista`."
+                "`psilora`, `psilora_proj`, `psilora_fista`, `scaled_psilora`, or `svdlora_fista`. "
+                "Legacy aliases (`oplora*`) are accepted with a deprecation warning."
             ),
             "choices": ADAPTER_OPTIMIZER_CHOICES,
         },
     )
-    oplora_lmbd: float = field(
-        default=1e-2, metadata={"help": "OPLoRA's lmbd"}
+    psilora_lmbd: float = field(
+        default=1e-2, metadata={"help": "PSI-LoRA lmbd"}
     )
-    oplora_lookahead_iters: int = field(
-        default=1, metadata={"help": "OPLoRA's lookahead_iters (>= 0)"}
+    psilora_lookahead_iters: int = field(
+        default=1, metadata={"help": "PSI-LoRA lookahead_iters (>= 0)"}
     )
-    oplora_damping: float = field(
-        default=0.1, metadata={"help": "OPLoRA's damping factor for scaled OPLoRA"}
+    psilora_damping: float = field(
+        default=0.1, metadata={"help": "PSI-LoRA damping factor for scaled PSI-LoRA"}
     )
-    oplora_beta1: float = field(
-        default=0.9, metadata={"help": "OPLoRA's beta1 for scaled OPLoRA"}
+    psilora_beta1: float = field(
+        default=0.9, metadata={"help": "PSI-LoRA beta1 for scaled PSI-LoRA"}
     )
-    oplora_beta2: float = field(
-        default=0.999, metadata={"help": "OPLoRA's beta2 for scaled OPLoRA"}
+    psilora_beta2: float = field(
+        default=0.999, metadata={"help": "PSI-LoRA beta2 for scaled PSI-LoRA"}
+    )
+    psilora_kfac_metric: bool = field(
+        default=False, metadata={"help": "Whether to use KFAC metric for scaled PSI-LoRA"}
+    )
+    psilora_metric_power: float = field(
+        default=0.5, metadata={"help": "Fractional power for scaled PSI-LoRA metric (0 to 1)"}
+    )
+    oplora_lmbd: Optional[float] = field(
+        default=None, metadata={"help": "Deprecated alias for `--psilora_lmbd`."}
+    )
+    oplora_lookahead_iters: Optional[int] = field(
+        default=None, metadata={"help": "Deprecated alias for `--psilora_lookahead_iters`."}
+    )
+    oplora_damping: Optional[float] = field(
+        default=None, metadata={"help": "Deprecated alias for `--psilora_damping`."}
+    )
+    oplora_beta1: Optional[float] = field(
+        default=None, metadata={"help": "Deprecated alias for `--psilora_beta1`."}
+    )
+    oplora_beta2: Optional[float] = field(
+        default=None, metadata={"help": "Deprecated alias for `--psilora_beta2`."}
     )
     oplora_kfac_metric: bool = field(
-        default=False, metadata={"help": "Whether to use KFAC metric for scaled OPLoRA"}
+        default=False, metadata={"help": "Deprecated alias for `--psilora_kfac_metric`."}
     )
-    oplora_metric_power: float = field(
-        default=0.5, metadata={"help": "Fractional power for scaled OPLoRA metric (0 to 1)"}
+    oplora_metric_power: Optional[float] = field(
+        default=None, metadata={"help": "Deprecated alias for `--psilora_metric_power`."}
     )
     learning_rate_for_non_lora: float = field(
-        default=5e-5, metadata={"help": "Learning rate for non-LoRA parameters (used with scaled OPLoRA)"}
+        default=5e-5, metadata={"help": "Learning rate for non-LoRA parameters (used with scaled PSI-LoRA)"}
     )
     profile_runtime: bool = field(
         default=False,
@@ -333,5 +519,9 @@ class OPLoRATrainingArguments(TrainingArguments):
 
 
 @dataclass
-class OPLoRASeq2SeqTrainingArguments(Seq2SeqTrainingArguments, OPLoRATrainingArguments):
+class PSILoRASeq2SeqTrainingArguments(Seq2SeqTrainingArguments, PSILoRATrainingArguments):
     pass
+
+
+OPLoRATrainingArguments = PSILoRATrainingArguments
+OPLoRASeq2SeqTrainingArguments = PSILoRASeq2SeqTrainingArguments

@@ -2,7 +2,7 @@ name: sgd_precond_lora
 optimizer:
   _target_: src.oplora.optimizers.preconditioned.SGDWithPreconditionedLora
   _partial_: True
-  lmbd: ${oplora_lmbd}
+  lmbd: ${psilora_lmbd}
   lr: ${lr}
   momentum: ${momentum}
   weight_decay: ${weight_decay}

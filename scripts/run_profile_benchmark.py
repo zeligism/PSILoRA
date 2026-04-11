@@ -23,7 +23,7 @@ for candidate in (REPO_ROOT, SRC_ROOT, SCRIPT_ROOT):
 from check_hf_refactor_parity import build_glue_command, prepare_assets
 
 
-METHODS = ("full", "lora", "svdlora", "oplora_scaled")
+METHODS = ("full", "lora", "svdlora", "scaled_psilora")
 FALLBACK_STEP_PATTERN = re.compile(r"Fallback .* step", flags=re.IGNORECASE)
 
 
@@ -76,8 +76,8 @@ def _toy_method_args(method: str) -> list[str]:
         return ["method=lora", "optimizer=sgd", "lr=0.01"]
     if method == "svdlora":
         return ["method=svdlora", "optimizer=sgd", "lr=0.1"]
-    if method == "oplora_scaled":
-        return ["method=lora", "optimizer=scaled_oplora", "lr=0.05", "oplora_iters=1"]
+    if method == "scaled_psilora":
+        return ["method=lora", "optimizer=scaled_psilora", "lr=0.05", "psilora_iters=1"]
     raise ValueError(f"Unsupported toy method '{method}'.")
 
 
@@ -124,7 +124,7 @@ def _hf_method_args(method: str) -> list[str]:
             "--lora_alpha",
             "4",
         ]
-    if method == "oplora_scaled":
+    if method == "scaled_psilora":
         return [
             "--optim",
             "sgd",
@@ -139,14 +139,14 @@ def _hf_method_args(method: str) -> list[str]:
             "--adapter_method",
             "lora",
             "--adapter_optimizer",
-            "oplora_scaled",
+            "scaled_psilora",
             "--lora_rank",
             "4",
             "--lora_alpha",
             "4",
-            "--oplora_lookahead_iters",
+            "--psilora_lookahead_iters",
             "0",
-            "--oplora_lmbd",
+            "--psilora_lmbd",
             "1e-2",
             "--learning_rate_for_non_lora",
             "1e-3",

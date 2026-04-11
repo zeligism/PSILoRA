@@ -2,12 +2,12 @@
 name: oplora_vr
 
 optimizer:
-  _target_: src.oplora.optimizers.experimental.OPLoraOptimizerVR
+  _target_: src.oplora.optimizers.experimental.PSILoraOptimizerVR
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}
-  lmbd: ${oplora_lmbd}
-  lookahead_iters: ${oplora_iters}
-  rank_multiplier: ${oplora_rank_mult}
+  lmbd: ${psilora_lmbd}
+  lookahead_iters: ${psilora_iters}
+  rank_multiplier: ${psilora_rank_mult}
   which_vr: storm
   correction_strength: 0.5

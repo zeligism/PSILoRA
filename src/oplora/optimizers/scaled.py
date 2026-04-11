@@ -3,11 +3,11 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from ..utils import distributed_mean_reduce_, low_rank_sum, safe_inv, scaled_low_rank_sum
-from .base import OPLoraOptimizerBase
+from .base import PSILoraOptimizerBase
 from .common import (
     INV_FREE,
     LR_LMBD,
-    OPLORA_MODULE_KEY,
+    PSILORA_MODULE_KEY,
     RANK_MULTIPLIER,
     SCALED_OPLORA_LOG_FREQ,
     SCALED_OPLORA_MOMENTUM_MODE,
@@ -22,7 +22,7 @@ from .common import (
 # ================================================================
 
 
-class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
+class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
     METRIC_TYPES = ("dense", "diagonal", "lowrank")
 
     def __init__(
@@ -145,7 +145,7 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
 
         # OPLoRA
         for name, module in self.lora_modules.items():
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.pop(key, None)
             grad_output = self.grad_outputs.pop(key, None)
             self.is_stale_grad_outputs[key] = True
@@ -470,3 +470,6 @@ class ScaledOPLoraOptimizer(OPLoraOptimizerBase):
         )
         buf_factor_in.copy_(buf_factor_in_next)
         buf_factor_out.copy_(buf_factor_out_next)
+
+
+ScaledOPLoraOptimizer = ScaledPSILoraOptimizer

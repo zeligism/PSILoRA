@@ -54,11 +54,11 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
         "[toy:full]",
         "[toy:lora]",
         "[toy:svdlora]",
-        "[toy:oplora_scaled]",
+        "[toy:scaled_psilora]",
         "[hf_glue:full]",
         "[hf_glue:lora]",
         "[hf_glue:svdlora]",
-        "[hf_glue:oplora_scaled]",
+        "[hf_glue:scaled_psilora]",
     }
 
     found_labels = {line.split(" ", 1)[0] for line in lines}
@@ -79,7 +79,7 @@ def test_run_case_falls_back_to_regex_when_profile_has_no_structured_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     benchmark = _load_profile_benchmark_module()
-    case_dir = tmp_path / "toy" / "oplora_scaled"
+    case_dir = tmp_path / "toy" / "scaled_psilora"
     case_dir.mkdir(parents=True, exist_ok=True)
 
     (case_dir / "profile.json").write_text(json.dumps({"timings": {}, "memory": {}, "steps": []}), encoding="utf-8")
@@ -97,7 +97,7 @@ def test_run_case_falls_back_to_regex_when_profile_has_no_structured_fallback(
 
     case = benchmark.BenchmarkCase(
         suite="toy",
-        method="oplora_scaled",
+        method="scaled_psilora",
         command=["python", "-m", "src.run"],
         case_dir=case_dir,
     )

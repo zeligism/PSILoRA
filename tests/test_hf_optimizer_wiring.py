@@ -11,9 +11,9 @@ from hf_optimizer_utils import HF_INTERNAL_GRAD_CLIP_DISABLED, build_hf_optimize
 from oplora_training_args import is_sgd_optimizer, resolve_adapter_config
 from oplora.optimizers import (
     AdamWWithLoRAPro,
-    OPLoraOptimizer,
+    PSILoraOptimizer,
     SGDWithPreconditionedLora,
-    ScaledOPLoraOptimizer,
+    ScaledPSILoraOptimizer,
 )
 
 
@@ -29,13 +29,13 @@ def _make_training_args(**overrides):
         adam_epsilon=1e-8,
         adapter_method="full",
         adapter_optimizer="default",
-        oplora_lmbd=1e-2,
-        oplora_lookahead_iters=1,
-        oplora_damping=1e-1,
-        oplora_beta1=0.9,
-        oplora_beta2=0.999,
-        oplora_kfac_metric=False,
-        oplora_metric_power=0.5,
+        psilora_lmbd=1e-2,
+        psilora_lookahead_iters=1,
+        psilora_damping=1e-1,
+        psilora_beta1=0.9,
+        psilora_beta2=0.999,
+        psilora_kfac_metric=False,
+        psilora_metric_power=0.5,
         learning_rate_for_non_lora=5e-5,
     )
     defaults.update(overrides)
@@ -54,7 +54,7 @@ def test_is_sgd_optimizer_helper_handles_plain_and_suffixed_names() -> None:
         ({"adapter_method": "lora"}, "lora", "default"),
         ({"adapter_method": "lora", "adapter_optimizer": "lora_pro"}, "lora", "lora_pro"),
         ({"adapter_method": "lora", "adapter_optimizer": "precond_lora"}, "lora", "precond_lora"),
-        ({"adapter_method": "lora", "adapter_optimizer": "oplora_scaled"}, "lora", "oplora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora"}, "lora", "psilora"),
     ],
 )
 def test_resolve_adapter_config_exposes_method_and_optimizer_mode(
@@ -90,12 +90,12 @@ def test_default_non_sgd_path_uses_transformers_default_optimizer() -> None:
 
 
 def test_oplora_kwargs_use_params_and_model_context() -> None:
-    args = _make_training_args(adapter_method="lora", adapter_optimizer="oplora", optim="sgd")
+    args = _make_training_args(adapter_method="lora", adapter_optimizer="psilora", optim="sgd")
     model = torch.nn.Linear(4, 3)
 
     optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
 
-    assert optimizer_cls is OPLoraOptimizer
+    assert optimizer_cls is PSILoraOptimizer
     assert "params" in optimizer_kwargs
     assert "model_context" in optimizer_kwargs
     assert "model" not in optimizer_kwargs
@@ -107,20 +107,31 @@ def test_oplora_kwargs_use_params_and_model_context() -> None:
 def test_scaled_oplora_kwargs_use_params_and_model_context() -> None:
     args = _make_training_args(
         adapter_method="lora",
-        adapter_optimizer="oplora_scaled",
+        adapter_optimizer="scaled_psilora",
         optim="sgd",
     )
     model = torch.nn.Linear(4, 3)
 
     optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
 
-    assert optimizer_cls is ScaledOPLoraOptimizer
+    assert optimizer_cls is ScaledPSILoraOptimizer
     assert "params" in optimizer_kwargs
     assert "model_context" in optimizer_kwargs
     assert "model" not in optimizer_kwargs
     assert tuple(optimizer_kwargs["params"]) == tuple(model.parameters())
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == HF_INTERNAL_GRAD_CLIP_DISABLED
+
+
+def test_legacy_scaled_oplora_alias_still_maps_to_scaled_psilora() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="oplora_scaled",
+        optim="sgd",
+    )
+    model = torch.nn.Linear(4, 3)
+    optimizer_cls, _ = build_hf_optimizer_cls_and_kwargs(args, model)
+    assert optimizer_cls is ScaledPSILoraOptimizer
 
 
 def test_lora_pro_kwargs_use_params_and_model_context() -> None:

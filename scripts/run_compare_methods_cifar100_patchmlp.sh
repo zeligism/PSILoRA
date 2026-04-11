@@ -17,12 +17,12 @@ LORA_SGD_ARGS="method=lora optimizer=sgd lr=0.01"
 LORA_ADAM_ARGS="method=lora optimizer=adamw lr=0.001"
 PRECOND_LORA_SGD_ARGS="method=lora optimizer=sgd_precond_lora lr=0.005"
 PRECOND_LORA_ADAM_ARGS="method=lora optimizer=adamw_precond_lora lr=0.0005"
-OPLORA_1_ARGS="method=lora optimizer=oplora oplora_iters=1 lr=0.01"
-OPLORA_2_ARGS="method=lora optimizer=oplora oplora_iters=2 lr=0.01"
-OPLORA_8_ARGS="method=lora optimizer=oplora oplora_iters=8 lr=0.01"
-OPLORA_PROJ_1_ARGS="method=lora optimizer=oplora_proj oplora_iters=1 lr=0.01"
-OPLORA_PROJ_2_ARGS="method=lora optimizer=oplora_proj oplora_iters=2 lr=0.01"
-OPLORA_PROJ_8_ARGS="method=lora optimizer=oplora_proj oplora_iters=8 lr=0.01"
+OPLORA_1_ARGS="method=lora optimizer=psilora psilora_iters=1 lr=0.01"
+OPLORA_2_ARGS="method=lora optimizer=psilora psilora_iters=2 lr=0.01"
+OPLORA_8_ARGS="method=lora optimizer=psilora psilora_iters=8 lr=0.01"
+OPLORA_PROJ_1_ARGS="method=lora optimizer=psilora_proj psilora_iters=1 lr=0.01"
+OPLORA_PROJ_2_ARGS="method=lora optimizer=psilora_proj psilora_iters=2 lr=0.01"
+OPLORA_PROJ_8_ARGS="method=lora optimizer=psilora_proj psilora_iters=8 lr=0.01"
 
 # Loops
 SEEDS=(0 1 2)

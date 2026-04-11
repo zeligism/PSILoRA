@@ -9,6 +9,7 @@ pytest.importorskip("transformers")
 from oplora_training_args import (
     reject_legacy_adapter_cli_flags,
     resolve_adapter_config,
+    resolve_psilora_hyperparams,
     validate_adapter_flags,
 )
 
@@ -23,9 +24,9 @@ def _make_training_args(**overrides):
         target_modules="q_proj,v_proj",
         lora_rank=8,
         lora_alpha=16.0,
-        oplora_lookahead_iters=1,
+        psilora_lookahead_iters=1,
         learning_rate_for_non_lora=1e-4,
-        oplora_metric_power=0.5,
+        psilora_metric_power=0.5,
         profile_warmup_steps=0,
         profile_trace_steps=0,
         lora_one_init_batch_size=1,
@@ -43,8 +44,8 @@ def _make_training_args(**overrides):
         ({"adapter_method": "lora", "adapter_optimizer": "lora_one"}, "lora", "lora"),
         ({"adapter_method": "svdlora"}, "svdlora", "svdlora"),
         ({"adapter_method": "svdlora", "adapter_optimizer": "svdlora_fista"}, "svdlora", "svdlora"),
-        ({"adapter_method": "lora", "adapter_optimizer": "oplora"}, "lora", "oplora"),
-        ({"adapter_method": "lora", "adapter_optimizer": "oplora_scaled"}, "lora", "oplora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "psilora"}, "lora", "psilora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora"}, "lora", "psilora"),
     ],
 )
 def test_resolve_adapter_config_maps_method_and_family(
@@ -60,7 +61,7 @@ def test_resolve_adapter_config_maps_method_and_family(
 
 
 def test_resolve_adapter_config_rejects_full_with_non_default_optimizer() -> None:
-    args = _make_training_args(adapter_method="full", adapter_optimizer="oplora")
+    args = _make_training_args(adapter_method="full", adapter_optimizer="psilora")
 
     with pytest.raises(
         ValueError,
@@ -77,7 +78,7 @@ def test_resolve_adapter_config_rejects_incompatible_method_optimizer_pair() -> 
 
 
 def test_validate_adapter_flags_rejects_lora_only_optimizer_for_svdlora_method() -> None:
-    args = _make_training_args(adapter_method="svdlora", adapter_optimizer="oplora_proj")
+    args = _make_training_args(adapter_method="svdlora", adapter_optimizer="psilora_proj")
 
     with pytest.raises(ValueError, match="requires `--adapter_method lora`"):
         validate_adapter_flags(args)
@@ -105,12 +106,12 @@ def test_reject_legacy_adapter_cli_flags_reports_replacements() -> None:
     assert "--use_lora" in message
     assert "--use_oplora_scaled" in message
     assert "--adapter_method lora --adapter_optimizer default" in message
-    assert "--adapter_method lora --adapter_optimizer oplora_scaled" in message
+    assert "--adapter_method lora --adapter_optimizer scaled_psilora" in message
 
 
 def test_reject_legacy_adapter_cli_flags_allows_new_interface() -> None:
     reject_legacy_adapter_cli_flags(
-        ["--adapter_method", "lora", "--adapter_optimizer", "oplora_scaled"]
+        ["--adapter_method", "lora", "--adapter_optimizer", "scaled_psilora"]
     )
 
 
@@ -123,3 +124,24 @@ def test_run_clm_rejects_legacy_flags_before_parse(monkeypatch: pytest.MonkeyPat
 
     with pytest.raises(ValueError, match="Legacy adapter CLI flags are no longer supported"):
         run_clm.main()
+
+
+def test_resolve_adapter_config_accepts_legacy_optimizer_alias() -> None:
+    args = _make_training_args(adapter_method="lora", adapter_optimizer="oplora_scaled")
+    adapter_config = resolve_adapter_config(args)
+    assert adapter_config.optimizer == "scaled_psilora"
+    assert adapter_config.optimizer_mode == "psilora"
+
+
+def test_resolve_psilora_hyperparams_accepts_legacy_aliases() -> None:
+    args = _make_training_args(oplora_lmbd=3e-2, oplora_lookahead_iters=4, oplora_metric_power=0.25)
+    resolved = resolve_psilora_hyperparams(args)
+    assert resolved.lmbd == pytest.approx(3e-2)
+    assert resolved.lookahead_iters == 4
+    assert resolved.metric_power == pytest.approx(0.25)
+
+
+def test_resolve_psilora_hyperparams_rejects_conflicting_old_and_new_values() -> None:
+    args = _make_training_args(psilora_lmbd=3e-2, oplora_lmbd=2e-2)
+    with pytest.raises(ValueError, match="Conflicting values"):
+        resolve_psilora_hyperparams(args)

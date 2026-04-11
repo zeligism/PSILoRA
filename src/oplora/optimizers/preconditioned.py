@@ -2,8 +2,8 @@ import torch
 import torch.nn as nn
 
 from ..utils import precond_lora_grad_
-from .base import OPLoraOptimizerBase
-from .common import INV_FREE, OPLORA_MODULE_KEY
+from .base import PSILoraOptimizerBase
+from .common import INV_FREE, PSILORA_MODULE_KEY
 
 
 # ================================================================
@@ -11,7 +11,7 @@ from .common import INV_FREE, OPLORA_MODULE_KEY
 # ================================================================
 
 
-class SGDWithPreconditionedLora(OPLoraOptimizerBase):
+class SGDWithPreconditionedLora(PSILoraOptimizerBase):
     def __init__(
         self,
         params,
@@ -57,7 +57,7 @@ class SGDWithPreconditionedLora(OPLoraOptimizerBase):
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
             # Clear gradients
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             self.inputs.pop(key, None)
             self.grad_outputs.pop(key, None)
             self.is_stale_grad_outputs[key] = True
@@ -75,7 +75,7 @@ class SGDWithPreconditionedLora(OPLoraOptimizerBase):
         return loss
 
 
-class AdamWWithPreconditionedLora(OPLoraOptimizerBase):
+class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
     def __init__(
         self,
         params,

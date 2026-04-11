@@ -1,4 +1,4 @@
-# Example: python -m src.run task=linear method=lora optimizer=oplora num_epochs=100 lr=0.1 momentum=0.7
+# Example: python -m src.run task=linear method=lora optimizer=psilora num_epochs=100 lr=0.1 momentum=0.7
 
 import logging
 import os
@@ -22,9 +22,19 @@ def run(cfg: DictConfig, output_dir: Path) -> float:
     # Save config
     OmegaConf.save(cfg, output_dir / "config.yaml", resolve=True)
 
-    assert not (cfg.optimizer.name == "oplora" and cfg.method.name != "lora"), (
-        "Optimizer 'oplora' requires method 'lora'."
-    )
+    psi_optimizer_names = {
+        "psilora",
+        "psilora_proj",
+        "psilora_fista",
+        "scaled_psilora",
+        "oplora",
+        "oplora_proj",
+        "oplora_fista",
+        "oplora_scaled",
+        "scaled_oplora",
+    }
+    if cfg.optimizer.name in psi_optimizer_names and cfg.method.name != "lora":
+        raise AssertionError(f"Optimizer '{cfg.optimizer.name}' requires method 'lora'.")
 
     if cfg.continue_training:
         metrics_path = output_dir / METRICS_FILENAME

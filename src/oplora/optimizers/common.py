@@ -19,7 +19,8 @@ INV_FREE = True
 LR_LMBD = True
 SCALED_OPLORA_LOG_FREQ = 250
 SCALED_OPLORA_MOMENTUM_MODE = "normal"  # "normal", "fista", "naive"
-OPLORA_MODULE_KEY = "_oplora_key"
+PSILORA_MODULE_KEY = "_oplora_key"
+OPLORA_MODULE_KEY = PSILORA_MODULE_KEY
 LORA_PRO_EPS = 1e-8
 
 

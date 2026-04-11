@@ -2,12 +2,12 @@ import torch
 import torch.nn as nn
 
 from ..utils import _solve, low_rank_sum, safe_inv
-from .base import OPLoraOptimizerBase
+from .base import PSILoraOptimizerBase
 from .common import (
     COMBINED_SUBSPACE_ITERATION,
     INV_FREE,
     LR_LMBD,
-    OPLORA_MODULE_KEY,
+    PSILORA_MODULE_KEY,
     RANK_MULTIPLIER,
     USE_MOMENTUM_RESIDUAL,
     copy_update_and_maybe_shrink_,
@@ -20,7 +20,7 @@ from .common import (
 # ================================================================
 
 
-class OPLoraOptimizer(OPLoraOptimizerBase):
+class PSILoraOptimizer(PSILoraOptimizerBase):
     def __init__(
         self,
         params,
@@ -102,7 +102,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
             # Get (and clear out) input and grad_output
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.pop(key, None)
             grad_output = self.grad_outputs.pop(key, None)
             self.is_stale_grad_outputs[key] = True
@@ -272,7 +272,7 @@ class OPLoraOptimizer(OPLoraOptimizerBase):
             res_factor_out.copy_(res_factor_out_next)
 
 
-class OPLoraOptimizerProj(OPLoraOptimizerBase):
+class PSILoraOptimizerProj(PSILoraOptimizerBase):
     def __init__(
         self,
         params,
@@ -331,7 +331,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.pop(key, None)
             grad_output = self.grad_outputs.pop(key, None)
             self.is_stale_grad_outputs[key] = True
@@ -407,3 +407,7 @@ class OPLoraOptimizerProj(OPLoraOptimizerBase):
         # Apply
         weight_in.sub_(proj_buf_in, alpha=lr * momentum)
         weight_out.sub_(proj_buf_out, alpha=lr * momentum)
+
+
+OPLoraOptimizer = PSILoraOptimizer
+OPLoraOptimizerProj = PSILoraOptimizerProj

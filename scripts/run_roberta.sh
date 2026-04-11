@@ -10,7 +10,7 @@ export TOKENIZERS_PARALLELISM=false
 model=roberta
 task=cola    # mnli, mrpc, cola, rte, sts-b, etc.
 optim=sgd  # sgd or adamw
-lora=oplora_scaled  # lora, lora_one, lora_pro, oplora, oplora_proj, oplora_fista, oplora_scaled, precond_lora, svdlora, svdlora_fista, or full
+lora=scaled_psilora  # lora, lora_one, lora_pro, psilora, psilora_proj, psilora_fista, scaled_psilora, precond_lora, svdlora, svdlora_fista, or full
 num_train_epochs=3
 
 # Optim
@@ -27,16 +27,16 @@ lora_rank=8
 lora_one_init_batch_size=1
 lora_one_init_iters=8
 lora_one_gamma=128
-# OPLoRA params
-oplora_iters=0
-oplora_lmbd=1e-2
-# Scaled OPLoRA params
+# PSI-LoRA params
+psilora_iters=0
+psilora_lmbd=1e-2
+# Scaled PSI-LoRA params
 lr=0.5
-oplora_damping=1e-5
-oplora_beta1=0.9
-oplora_beta2=0.99
-oplora_kfac_metric=true
-oplora_metric_power=0.5
+psilora_damping=1e-5
+psilora_beta1=0.9
+psilora_beta2=0.99
+psilora_kfac_metric=true
+psilora_metric_power=0.5
 lr_for_non_lora=1e-4
 
 # SVDLoRA + AdamW
@@ -147,57 +147,57 @@ elif [[ $lora == "svdlora_fista" ]]; then
   )
   lora_id="svdlora_fista(rank=${lora_rank})"
 
-elif [[ $lora == "oplora" ]]; then
+elif [[ $lora == "psilora" ]]; then
   cmd+=(
     --adapter_method lora \
-    --adapter_optimizer oplora \
+    --adapter_optimizer psilora \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --oplora_lookahead_iters $oplora_iters \
-    --oplora_lmbd $oplora_lmbd
+    --psilora_lookahead_iters $psilora_iters \
+    --psilora_lmbd $psilora_lmbd
   )
-  lora_id="oplora(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+  lora_id="psilora(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_lmbd})"
 
-elif [[ $lora == "oplora_proj" ]]; then
+elif [[ $lora == "psilora_proj" ]]; then
   cmd+=(
     --adapter_method lora \
-    --adapter_optimizer oplora_proj \
+    --adapter_optimizer psilora_proj \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --oplora_lookahead_iters $oplora_iters \
-    --oplora_lmbd $oplora_lmbd
+    --psilora_lookahead_iters $psilora_iters \
+    --psilora_lmbd $psilora_lmbd
   )
-  lora_id="oplora_proj(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+  lora_id="psilora_proj(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_lmbd})"
 
-elif [[ $lora == "oplora_fista" ]]; then
+elif [[ $lora == "psilora_fista" ]]; then
   cmd+=(
     --adapter_method lora \
-    --adapter_optimizer oplora_fista \
+    --adapter_optimizer psilora_fista \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --oplora_lookahead_iters $oplora_iters \
-    --oplora_lmbd $oplora_lmbd
+    --psilora_lookahead_iters $psilora_iters \
+    --psilora_lmbd $psilora_lmbd
   )
-  lora_id="oplora_fista(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd})"
+  lora_id="psilora_fista(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_lmbd})"
 
-elif [[ $lora == "oplora_scaled" ]]; then
+elif [[ $lora == "scaled_psilora" ]]; then
   cmd+=(
     --adapter_method lora \
-    --adapter_optimizer oplora_scaled \
+    --adapter_optimizer scaled_psilora \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --oplora_lookahead_iters $oplora_iters \
-    --oplora_lmbd $oplora_lmbd \
-    --oplora_damping $oplora_damping \
-    --oplora_beta1 $oplora_beta1 \
-    --oplora_beta2 $oplora_beta2 \
-    --oplora_metric_power $oplora_metric_power \
+    --psilora_lookahead_iters $psilora_iters \
+    --psilora_lmbd $psilora_lmbd \
+    --psilora_damping $psilora_damping \
+    --psilora_beta1 $psilora_beta1 \
+    --psilora_beta2 $psilora_beta2 \
+    --psilora_metric_power $psilora_metric_power \
     --learning_rate_for_non_lora $lr_for_non_lora
   )
-  if [[ $oplora_kfac_metric == "true" ]]; then
-    cmd+=(--oplora_kfac_metric)
+  if [[ $psilora_kfac_metric == "true" ]]; then
+    cmd+=(--psilora_kfac_metric)
   fi
-  lora_id="oplora_scaled(rank=${lora_rank}_iters=${oplora_iters}_lmbd=${oplora_lmbd}_damping=${oplora_damping}_beta1=${oplora_beta1}_beta2=${oplora_beta2}_metricpow=${oplora_metric_power}_kfac=${oplora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
+  lora_id="scaled_psilora(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_lmbd}_damping=${psilora_damping}_beta1=${psilora_beta1}_beta2=${psilora_beta2}_metricpow=${psilora_metric_power}_kfac=${psilora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(
@@ -205,9 +205,9 @@ elif [[ $lora == "precond_lora" ]]; then
     --adapter_optimizer precond_lora \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --oplora_lmbd $oplora_lmbd
+    --psilora_lmbd $psilora_lmbd
   )
-  lora_id="precond_lora(rank=${lora_rank}_lmbd=${oplora_lmbd})"
+  lora_id="precond_lora(rank=${lora_rank}_lmbd=${psilora_lmbd})"
 
 elif [[ $lora == "full" ]]; then
   cmd+=(

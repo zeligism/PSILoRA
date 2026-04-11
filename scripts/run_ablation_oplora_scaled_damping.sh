@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Ablation: Scaled OPLoRA metric-specific parameters
+# Ablation: Scaled PSI-LoRA metric-specific parameters
 
 set -euo pipefail
 
 # Experiment configuration
-EXPERIMENT="ablation_oplora_scaled_damping"
+EXPERIMENT="ablation_scaled_psilora_damping"
 RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
-# Default scaled OPLoRA params
+# Default scaled PSI-LoRA params
 OPLORA_ITERS=0
 OPLORA_LMBD=1e-2
 OPLORA_BETA1=0.9
@@ -66,15 +66,15 @@ for seed in "${SEEDS[@]}"; do
             --weight_decay 0.0
             --max_grad_norm 1.0
             --adapter_method "lora"
-            --adapter_optimizer "oplora_scaled"
+            --adapter_optimizer "scaled_psilora"
             --lora_rank 8
             --lora_alpha 8
-            --oplora_lookahead_iters "${OPLORA_ITERS}"
-            --oplora_lmbd "${OPLORA_LMBD}"
-            --oplora_damping "${OPLORA_DAMPING}"
-            --oplora_beta1 "${OPLORA_BETA1}"
-            --oplora_beta2 "${OPLORA_BETA2}"
-            --oplora_metric_power "${METRIC_POWER}"
+            --psilora_lookahead_iters "${OPLORA_ITERS}"
+            --psilora_lmbd "${OPLORA_LMBD}"
+            --psilora_damping "${OPLORA_DAMPING}"
+            --psilora_beta1 "${OPLORA_BETA1}"
+            --psilora_beta2 "${OPLORA_BETA2}"
+            --psilora_metric_power "${METRIC_POWER}"
             --learning_rate_for_non_lora "${LR_FOR_NON_LORA}"
             --seed "${seed}"
             --output_dir "${output_dir}"
@@ -82,7 +82,7 @@ for seed in "${SEEDS[@]}"; do
           )
 
           if [[ "${kfac}" == "true" ]]; then
-            cmd+=(--oplora_kfac_metric)
+            cmd+=(--psilora_kfac_metric)
           fi
           if [[ -n "${EXTRA_ARGS}" ]]; then
             cmd+=(${EXTRA_ARGS})

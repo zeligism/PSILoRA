@@ -1,17 +1,17 @@
-# python -m src.run task=linear method=lora optimizer=scaled_oplora num_epochs=300 lr=0.5 oplora_iters=16 oplora_betas="[0.75, 0.9]" oplora_damping=1
+# python -m src.run task=linear method=lora optimizer=scaled_oplora num_epochs=300 lr=0.5 psilora_iters=16 psilora_betas="[0.75, 0.9]" psilora_damping=1
 name: scaledoplora
 optimizer:
-  _target_: src.oplora.optimizers.scaled.ScaledOPLoraOptimizer
+  _target_: src.oplora.optimizers.scaled.ScaledPSILoraOptimizer
   _partial_: True
   lr: ${lr}
-  lmbd: ${oplora_lmbd}
-  lookahead_iters: ${oplora_iters}
+  lmbd: ${psilora_lmbd}
+  lookahead_iters: ${psilora_iters}
 
-  damping: ${oplora_damping}
-  betas: ${oplora_betas}
+  damping: ${psilora_damping}
+  betas: ${psilora_betas}
   kfac_metric: true
   sqrt_metric: true
   metric_type: diagonal  # dense, diagonal, or lowrank
   loss_reduction: ${oc.select:task.loss_fn.reduction,mean}
-  rank_multiplier: ${oplora_rank_mult}
+  rank_multiplier: ${psilora_rank_mult}
   start_precondition_step: 0

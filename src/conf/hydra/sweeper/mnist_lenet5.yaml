@@ -30,6 +30,6 @@ params:
   dataset: choice(mnist, cifar10)
   optimizer: choice(sgd)
   lr: choice(1e-2)
-  method: choice(full, lora, svdlora, oplora, oplora_8)
+  method: choice(full, lora, svdlora, psilora, psilora_8)
   target_metric: test_loss
   continue_training: true

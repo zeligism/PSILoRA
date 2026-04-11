@@ -33,9 +33,9 @@ def test_parse_case_selection_defaults_and_csv() -> None:
     assert parity.parse_case_selection(None) == list(parity.CASE_SPECS.keys())
 
     selected = parity.parse_case_selection(
-        ["glue_lora_adamw,clm_lora_pro_adamw", "seq2seq_oplora_sgd"]
+        ["glue_lora_adamw,clm_lora_pro_adamw", "seq2seq_psilora_sgd"]
     )
-    assert selected == ["glue_lora_adamw", "clm_lora_pro_adamw", "seq2seq_oplora_sgd"]
+    assert selected == ["glue_lora_adamw", "clm_lora_pro_adamw", "seq2seq_psilora_sgd"]
 
 
 def test_parse_case_selection_rejects_unknown_case() -> None:

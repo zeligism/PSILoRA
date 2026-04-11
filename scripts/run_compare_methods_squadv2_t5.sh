@@ -9,8 +9,8 @@ RUN_CMD="python src/run_seq2seq_qa.py"
 EXTRA_ARGS="$*"
 
 SEEDS=(0 1)
-# METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "oplora" "oplora_proj" "oplora_scaled" "precond_lora")
-METHODS=("lora" "lora_one" "lora_pro" "full" "oplora_scaled")
+# METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "psilora" "psilora_proj" "scaled_psilora" "precond_lora")
+METHODS=("lora" "lora_one" "lora_pro" "full" "scaled_psilora")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -128,49 +128,49 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             --adapter_optimizer precond_lora \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --oplora_lmbd 1e-2
+            --psilora_lmbd 1e-2
           )
           ;;
-        "oplora")
+        "psilora")
           lrs=()  # XXX
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
-            --adapter_optimizer oplora \
+            --adapter_optimizer psilora \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --oplora_lookahead_iters "0" \
-            --oplora_lmbd "1e-2" \
+            --psilora_lookahead_iters "0" \
+            --psilora_lmbd "1e-2" \
             --learning_rate_for_non_lora "5e-3"
           )
           ;;
-        "oplora_proj")
+        "psilora_proj")
           lrs=(5e-3)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
-            --adapter_optimizer oplora_proj \
+            --adapter_optimizer psilora_proj \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --oplora_lookahead_iters "0" \
-            --oplora_lmbd "1e-2"
+            --psilora_lookahead_iters "0" \
+            --psilora_lmbd "1e-2"
           )
           ;;
-        "oplora_scaled")
+        "scaled_psilora")
           lrs=(0.2 0.5 1.0)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
-            --adapter_optimizer oplora_scaled \
+            --adapter_optimizer scaled_psilora \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --oplora_lookahead_iters "0" \
-            --oplora_lmbd "1e-2" \
-            --oplora_beta1 "0.9" \
-            --oplora_beta2 "0.99" \
-            --oplora_damping "1e-5" \
-            --oplora_kfac_metric "true" \
-            --oplora_metric_power "0.5" \
+            --psilora_lookahead_iters "0" \
+            --psilora_lmbd "1e-2" \
+            --psilora_beta1 "0.9" \
+            --psilora_beta2 "0.99" \
+            --psilora_damping "1e-5" \
+            --psilora_kfac_metric "true" \
+            --psilora_metric_power "0.5" \
             --learning_rate_for_non_lora "1e-4"
           )
           ;;

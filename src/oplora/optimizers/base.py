@@ -8,10 +8,10 @@ import torch.optim as optim
 from ..lora_access import get_lora_weights as resolve_lora_weights
 from ..lora_access import is_lora_module
 from ..utils import low_rank_sum
-from .common import INV_FREE, OPLORA_MODULE_KEY, logger
+from .common import INV_FREE, PSILORA_MODULE_KEY, logger
 
 
-class OPLoraOptimizerBase(optim.Optimizer):
+class PSILoraOptimizerBase(optim.Optimizer):
     def __init__(
         self,
         params,
@@ -62,7 +62,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
                 logger.debug(f"Found LoRA module: {name}")
                 # Register hooks to save inputs and gradients
                 self.lora_modules[name] = module
-                setattr(module, OPLORA_MODULE_KEY, name)  # set global name/path to module
+                setattr(module, PSILORA_MODULE_KEY, name)  # set global name/path to module
                 module.register_forward_pre_hook(self._save_input)
                 module.register_full_backward_hook(self._save_grad_output)
                 # Remove from other parameters
@@ -102,7 +102,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
 
     @staticmethod
     def _get_module_key(module: nn.Module) -> str:
-        key = getattr(module, OPLORA_MODULE_KEY, None)
+        key = getattr(module, PSILORA_MODULE_KEY, None)
         if key is None:
             # Shouldn't happen in normal runs!
             key = f"__unknown__:{module.__class__.__name__}:{id(module)}"
@@ -271,7 +271,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         # Use ||S^T X||_KFAC^2 = Tr(( E[SS^T]^-p S^T X E[XX^T]^-p )^T E[SS^T]^-p S^T X E[XX^T]^-p)
         #   = Tr(X E[XX^T]^-2p X^T S E[SS^T]^-2p S^T)
         for name, module in self.lora_modules.items():
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.get(key, None)
             grad_output = self.grad_outputs.get(key, None)
             if input is None or grad_output is None:
@@ -324,7 +324,7 @@ class OPLoraOptimizerBase(optim.Optimizer):
         # Implicitly clip FULL grads, not lora grads
         # XXX: Will not work correctly with gradient accumulation across steps
         for name, module in self.lora_modules.items():
-            key = getattr(module, OPLORA_MODULE_KEY, name)
+            key = getattr(module, PSILORA_MODULE_KEY, name)
             if key in self.inputs and key in self.grad_outputs:
                 # TODO: Distribute clipping scale evenly?
                 self.inputs[key].mul_(clip_coef)
@@ -372,3 +372,6 @@ class OPLoraOptimizerBase(optim.Optimizer):
         if weight_decay > 0.0:
             param.sub_(param, alpha=lr * weight_decay)
         param.addcdiv_(exp_avg, denom, value=-step_size)
+
+
+OPLoraOptimizerBase = PSILoraOptimizerBase

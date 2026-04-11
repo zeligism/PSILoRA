@@ -5,7 +5,7 @@ import torch.nn as nn
 
 from ..lora_access import resolve_adapter_name
 from ..utils import safe_inv
-from .base import OPLoraOptimizerBase
+from .base import PSILoraOptimizerBase
 from .common import LORA_PRO_EPS, logger
 
 
@@ -14,7 +14,7 @@ from .common import LORA_PRO_EPS, logger
 # ================================================================
 
 
-class LoRAProOptimizerBase(OPLoraOptimizerBase):
+class LoRAProOptimizerBase(PSILoraOptimizerBase):
     def _save_input(self, module, input):
         # LoRA-Pro does not use activation hooks.
         return

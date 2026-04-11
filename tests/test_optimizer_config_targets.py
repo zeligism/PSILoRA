@@ -20,11 +20,15 @@ def test_legacy_svdlora_configs_removed():
 
 def test_optimizer_config_targets_use_split_optimizer_modules():
     expected_targets = {
-        "oplora.yaml": "_target_: src.oplora.optimizers.oplora_family.OPLoraOptimizer",
-        "oplora_proj.yaml": "_target_: src.oplora.optimizers.oplora_family.OPLoraOptimizerProj",
-        "scaled_oplora.yaml": "_target_: src.oplora.optimizers.scaled.ScaledOPLoraOptimizer",
-        "oplora_fista.yaml": "_target_: src.oplora.optimizers.experimental.OPLoraOptimizerFISTA",
-        "oplora_vr.yaml": "_target_: src.oplora.optimizers.experimental.OPLoraOptimizerVR",
+        "psilora.yaml": "_target_: src.oplora.optimizers.oplora_family.PSILoraOptimizer",
+        "psilora_proj.yaml": "_target_: src.oplora.optimizers.oplora_family.PSILoraOptimizerProj",
+        "scaled_psilora.yaml": "_target_: src.oplora.optimizers.scaled.ScaledPSILoraOptimizer",
+        "psilora_fista.yaml": "_target_: src.oplora.optimizers.experimental.PSILoraOptimizerFISTA",
+        "oplora.yaml": "_target_: src.oplora.optimizers.oplora_family.PSILoraOptimizer",
+        "oplora_proj.yaml": "_target_: src.oplora.optimizers.oplora_family.PSILoraOptimizerProj",
+        "scaled_oplora.yaml": "_target_: src.oplora.optimizers.scaled.ScaledPSILoraOptimizer",
+        "oplora_fista.yaml": "_target_: src.oplora.optimizers.experimental.PSILoraOptimizerFISTA",
+        "oplora_vr.yaml": "_target_: src.oplora.optimizers.experimental.PSILoraOptimizerVR",
         "sgd_precond_lora.yaml": "_target_: src.oplora.optimizers.preconditioned.SGDWithPreconditionedLora",
         "adamw_precond_lora.yaml": "_target_: src.oplora.optimizers.preconditioned.AdamWWithPreconditionedLora",
     }
@@ -37,6 +41,8 @@ def test_optimizer_config_targets_use_split_optimizer_modules():
 
 def test_optimizer_module_hard_break_and_new_paths():
     split_pkg = importlib.import_module("src.oplora.optimizers")
+    assert hasattr(split_pkg, "PSILoraOptimizer")
+    assert hasattr(split_pkg, "ScaledPSILoraOptimizer")
     assert hasattr(split_pkg, "OPLoraOptimizer")
     assert hasattr(split_pkg, "ScaledOPLoraOptimizer")
 
