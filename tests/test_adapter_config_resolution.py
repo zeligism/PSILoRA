@@ -6,7 +6,11 @@ import pytest
 
 pytest.importorskip("transformers")
 
-from oplora_training_args import resolve_adapter_config, validate_adapter_flags
+from oplora_training_args import (
+    reject_legacy_adapter_cli_flags,
+    resolve_adapter_config,
+    validate_adapter_flags,
+)
 
 
 def _make_training_args(**overrides):
@@ -91,3 +95,31 @@ def test_validate_adapter_flags_requires_target_modules_for_adapter() -> None:
 
     with pytest.raises(ValueError, match="Adapter methods require `--target_modules`"):
         validate_adapter_flags(args)
+
+
+def test_reject_legacy_adapter_cli_flags_reports_replacements() -> None:
+    with pytest.raises(ValueError) as err:
+        reject_legacy_adapter_cli_flags(["--use_lora", "--use_oplora_scaled=true"])
+
+    message = str(err.value)
+    assert "--use_lora" in message
+    assert "--use_oplora_scaled" in message
+    assert "--adapter_method lora --adapter_optimizer default" in message
+    assert "--adapter_method lora --adapter_optimizer oplora_scaled" in message
+
+
+def test_reject_legacy_adapter_cli_flags_allows_new_interface() -> None:
+    reject_legacy_adapter_cli_flags(
+        ["--adapter_method", "lora", "--adapter_optimizer", "oplora_scaled"]
+    )
+
+
+def test_run_clm_rejects_legacy_flags_before_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("datasets")
+    pytest.importorskip("evaluate")
+    run_clm = pytest.importorskip("run_clm", exc_type=ImportError)
+
+    monkeypatch.setattr(run_clm.sys, "argv", ["run_clm.py", "--use_lora"])
+
+    with pytest.raises(ValueError, match="Legacy adapter CLI flags are no longer supported"):
+        run_clm.main()

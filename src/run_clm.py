@@ -73,7 +73,11 @@ from hf_adapter_utils import (
     wrap_hf_model_with_lora,
 )
 from hf_optimizer_utils import build_hf_optimizer_cls_and_kwargs
-from oplora_training_args import OPLoRATrainingArguments, validate_adapter_flags
+from oplora_training_args import (
+    OPLoRATrainingArguments,
+    reject_legacy_adapter_cli_flags,
+    validate_adapter_flags,
+)
 
 
 # Will error if the minimal version of Transformers is not installed. Remove at your own risks.
@@ -291,6 +295,8 @@ def main():
     # See all possible arguments in src/transformers/training_args.py
     # or by passing the --help flag to this script.
     # We now keep distinct sets of args, for a cleaner separation of concerns.
+
+    reject_legacy_adapter_cli_flags(sys.argv[1:])
 
     parser = HfArgumentParser((ModelArguments, DataTrainingArguments, OPLoRATrainingArguments))
     if len(sys.argv) == 2 and sys.argv[1].endswith(".json"):

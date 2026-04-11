@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Iterable, Optional
 
 from transformers import Seq2SeqTrainingArguments, TrainingArguments
 
@@ -17,6 +17,18 @@ ADAPTER_OPTIMIZER_CHOICES = (
     "svdlora_fista",
 )
 OPLORA_OPTIMIZER_CHOICES = ("oplora", "oplora_proj", "oplora_fista", "oplora_scaled")
+LEGACY_ADAPTER_FLAG_REPLACEMENTS = {
+    "use_lora": "--adapter_method lora --adapter_optimizer default",
+    "use_lora_one": "--adapter_method lora --adapter_optimizer lora_one",
+    "use_lora_pro": "--adapter_method lora --adapter_optimizer lora_pro",
+    "use_precond_lora": "--adapter_method lora --adapter_optimizer precond_lora",
+    "use_svdlora": "--adapter_method svdlora --adapter_optimizer default",
+    "use_svdlora_fista": "--adapter_method svdlora --adapter_optimizer svdlora_fista",
+    "use_oplora": "--adapter_method lora --adapter_optimizer oplora",
+    "use_oplora_proj": "--adapter_method lora --adapter_optimizer oplora_proj",
+    "use_oplora_fista": "--adapter_method lora --adapter_optimizer oplora_fista",
+    "use_oplora_scaled": "--adapter_method lora --adapter_optimizer oplora_scaled",
+}
 
 
 @dataclass(frozen=True)
@@ -75,6 +87,34 @@ def _normalize_choice(raw_value, *, field_name: str, choices: tuple[str, ...]) -
             f"`--{field_name}` must be one of {', '.join(choices)}. Received: {raw_value!r}"
         )
     return normalized
+
+
+def reject_legacy_adapter_cli_flags(argv: Iterable[str]) -> None:
+    seen: set[str] = set()
+    found_flags: list[str] = []
+
+    for token in argv:
+        if not token.startswith("--"):
+            continue
+        raw_name = token[2:].split("=", 1)[0]
+        if raw_name in LEGACY_ADAPTER_FLAG_REPLACEMENTS and raw_name not in seen:
+            found_flags.append(raw_name)
+            seen.add(raw_name)
+
+    if not found_flags:
+        return
+
+    replacements = "\n".join(
+        f"  --{legacy_flag} -> {LEGACY_ADAPTER_FLAG_REPLACEMENTS[legacy_flag]}"
+        for legacy_flag in found_flags
+    )
+    raise ValueError(
+        "Legacy adapter CLI flags are no longer supported.\n"
+        "Use `--adapter_method` + `--adapter_optimizer` instead.\n"
+        f"Detected: {', '.join(f'--{flag}' for flag in found_flags)}\n"
+        "Migration:\n"
+        f"{replacements}"
+    )
 
 
 def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:

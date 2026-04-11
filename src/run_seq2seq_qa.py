@@ -50,7 +50,11 @@ from hf_adapter_utils import (
     wrap_hf_model_with_lora,
 )
 from hf_optimizer_utils import build_hf_optimizer_cls_and_kwargs
-from oplora_training_args import OPLoRASeq2SeqTrainingArguments, validate_adapter_flags
+from oplora_training_args import (
+    OPLoRASeq2SeqTrainingArguments,
+    reject_legacy_adapter_cli_flags,
+    validate_adapter_flags,
+)
 
 RETURN_OVERFLOWING_TOKENS = True
 NO_ANSWER = ""
@@ -285,6 +289,8 @@ def main():
     # See all possible arguments in src/transformers/training_args.py
     # or by passing the --help flag to this script.
     # We now keep distinct sets of args, for a cleaner separation of concerns.
+
+    reject_legacy_adapter_cli_flags(sys.argv[1:])
 
     parser = HfArgumentParser((ModelArguments, DataTrainingArguments, OPLoRASeq2SeqTrainingArguments))
     if len(sys.argv) == 2 and sys.argv[1].endswith(".json"):
