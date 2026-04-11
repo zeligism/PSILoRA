@@ -1,10 +1,15 @@
 {
+    "python.defaultInterpreterPath": "${env:HOME}/miniconda3/envs/oplora/bin/python",
     "python-envs.defaultEnvManager": "ms-python.python:conda",
     "python-envs.defaultPackageManager": "ms-python.python:conda",
     "python-envs.pythonProjects": [],
+    "python.testing.cwd": "${workspaceFolder}",
     "python.testing.pytestArgs": [
-        "."
+        "tests",
+        "-q"
     ],
+    "python.testing.pytestPath": "${env:HOME}/miniconda3/envs/oplora/bin/pytest",
     "python.testing.unittestEnabled": false,
-    "python.testing.pytestEnabled": true
+    "python.testing.pytestEnabled": true,
+    "python.terminal.activateEnvironment": true
 }
