@@ -8,7 +8,7 @@ export TOKENIZERS_PARALLELISM=false
 
 # Experiment configuration
 model=roberta
-task=cola    # mnli, mrpc, cola, rte, sts-b, etc.
+task=mnli    # mnli, mrpc, cola, rte, sts-b, etc.
 optim=sgd  # sgd or adamw
 lora=scaled_psilora  # lora, lora_one, lora_pro, psilora, psilora_proj, psilora_fista, scaled_psilora, precond_lora, svdlora, svdlora_fista, or full
 num_train_epochs=3

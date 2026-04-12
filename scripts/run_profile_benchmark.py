@@ -23,12 +23,20 @@ for candidate in (REPO_ROOT, SRC_ROOT, SCRIPT_ROOT):
 from check_hf_refactor_parity import build_glue_command, prepare_assets
 
 
-METHODS = ("full", "lora", "svdlora", "scaled_psilora")
+METHODS = ("full", "lora", "svdlora", "psilora", "scaled_psilora")
 FALLBACK_STEP_PATTERN = re.compile(r"Fallback .* step", flags=re.IGNORECASE)
 
 
 def count_fallback_step_messages(text: str) -> int:
     return len(FALLBACK_STEP_PATTERN.findall(text))
+
+
+def _last_nonempty_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line:
+            return line
+    return ""
 
 
 @dataclass(frozen=True)
@@ -76,6 +84,8 @@ def _toy_method_args(method: str) -> list[str]:
         return ["method=lora", "optimizer=sgd", "lr=0.01"]
     if method == "svdlora":
         return ["method=svdlora", "optimizer=sgd", "lr=0.1"]
+    if method == "psilora":
+        return ["method=lora", "optimizer=psilora", "lr=0.05", "psilora_iters=1"]
     if method == "scaled_psilora":
         return ["method=lora", "optimizer=scaled_psilora", "lr=0.05", "psilora_iters=1"]
     raise ValueError(f"Unsupported toy method '{method}'.")
@@ -123,6 +133,33 @@ def _hf_method_args(method: str) -> list[str]:
             "4",
             "--lora_alpha",
             "4",
+        ]
+    if method == "psilora":
+        return [
+            "--optim",
+            "sgd",
+            "--learning_rate",
+            "5e-2",
+            "--momentum",
+            "0.9",
+            "--weight_decay",
+            "0.0",
+            "--max_grad_norm",
+            "1.0",
+            "--adapter_method",
+            "lora",
+            "--adapter_optimizer",
+            "psilora",
+            "--lora_rank",
+            "4",
+            "--lora_alpha",
+            "4",
+            "--psilora_lookahead_iters",
+            "0",
+            "--psilora_lmbd",
+            "1e-2",
+            "--learning_rate_for_non_lora",
+            "1e-3",
         ]
     if method == "scaled_psilora":
         return [
@@ -271,6 +308,9 @@ def run_case(case: BenchmarkCase) -> dict[str, Any]:
     if completed.returncode != 0:
         status = "failed"
         failures.append(f"returncode={completed.returncode}")
+        error_line = _last_nonempty_line(completed.stderr or "") or _last_nonempty_line(completed.stdout or "")
+        if error_line:
+            failures.append(f"error={error_line[:240]}")
     if profile_error is not None:
         status = "failed"
         failures.append(profile_error)
@@ -283,10 +323,12 @@ def run_case(case: BenchmarkCase) -> dict[str, Any]:
 
     timings = (profile_data or {}).get("timings", {}) if isinstance(profile_data, dict) else {}
     memory = (profile_data or {}).get("memory", {}) if isinstance(profile_data, dict) else {}
+    device = (profile_data or {}).get("device", "unknown") if isinstance(profile_data, dict) else "unknown"
 
     return {
         "suite": case.suite,
         "method": case.method,
+        "device": str(device),
         "status": status,
         "failures": failures,
         "returncode": completed.returncode,
@@ -317,6 +359,7 @@ def write_aggregate_reports(output_root: Path, case_reports: list[dict[str, Any]
     fieldnames = [
         "suite",
         "method",
+        "device",
         "status",
         "returncode",
         "fallback_regex_count",
@@ -346,8 +389,7 @@ def main() -> int:
             print("PyTorch is required for this benchmark harness.", file=sys.stderr)
             return 2
         if not torch.cuda.is_available():
-            print("CUDA is required for this benchmark harness.", file=sys.stderr)
-            return 2
+            print("CUDA is not available; running benchmark on CPU.", file=sys.stderr)
 
     cases = [*build_toy_cases(args), *build_hf_glue_cases(args)]
 

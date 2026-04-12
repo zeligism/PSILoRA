@@ -62,6 +62,32 @@ def test_fallback_step_counter_increments_when_cache_is_missing() -> None:
     assert optimizer.fallback_step_count == before + 1
 
 
+def test_clip_grads_does_not_mutate_cached_lora_factors() -> None:
+    model, optimizer, module_key = _build_optimizer()
+
+    loss = model(torch.randn(6, 4)).pow(2).mean()
+    loss.backward()
+
+    cached_input = optimizer.inputs[module_key].detach().clone()
+    cached_grad_output = optimizer.grad_outputs[module_key].detach().clone()
+
+    clip_coef = optimizer.clip_grads_(max_grad_norm=0.05)
+
+    assert 0.0 < clip_coef <= 1.0
+    assert torch.allclose(optimizer.inputs[module_key], cached_input, atol=0.0, rtol=0.0)
+    assert torch.allclose(optimizer.grad_outputs[module_key], cached_grad_output, atol=0.0, rtol=0.0)
+
+
+def test_clip_grads_supports_mixed_cached_factor_dtypes() -> None:
+    model, optimizer, module_key = _build_optimizer()
+
+    optimizer.inputs[module_key] = torch.randn(5, 4, dtype=torch.float32)
+    optimizer.grad_outputs[module_key] = torch.randn(5, 3, dtype=torch.bfloat16)
+
+    clip_coef = optimizer.clip_grads_(max_grad_norm=0.05)
+    assert 0.0 < clip_coef <= 1.0
+
+
 def test_lora_pro_adamw_fallback_step_counter_increments_on_missing_grads() -> None:
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
     optimizer = AdamWWithLoRAPro(model.parameters(), model_context=model, lr=0.01, weight_decay=0.0)

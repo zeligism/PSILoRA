@@ -94,10 +94,11 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         momentum = group["momentum"]
         dampening = group["dampening"]
         max_grad_norm = group["max_grad_norm"]
+        clip_coef = 1.0
 
         # Gradient clipping
         if max_grad_norm > 0.0:
-            self.clip_grads_(max_grad_norm)
+            clip_coef = self.clip_grads_(max_grad_norm)
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
@@ -116,21 +117,22 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 self.sgd_step_(weight_out, lr)
                 continue
             
-            input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
+            input = input.to(device=weight_in.device, dtype=weight_in.dtype)
+            grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
 
             # Step
             if COMBINED_SUBSPACE_ITERATION:
                 self.subspace_iteration_step_combined(
-                    weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening
+                    weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening, grad_scale=clip_coef
                 )
             else:
                 self.subspace_iteration_step(
-                    weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening
+                    weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening, grad_scale=clip_coef
                 )
 
             # Update momentum
             self.update_lowrank_momentum(
-                weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening
+                weight_in, weight_out, input, grad_output, lr, momentum=momentum, dampening=dampening, grad_scale=clip_coef
             )
 
         # SGD + momentum step for other parameters
@@ -139,7 +141,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
 
         return loss
 
-    def subspace_iteration_step(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0, dampening=0.0):
+    def subspace_iteration_step(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0, dampening=0.0, grad_scale=1.0):
         raise DeprecationWarning("subspace_iteration_step is deprecated")
         # Preconditioned low-rank gradient descent
         weight_in_t, weight_out_t = low_rank_sum(
@@ -147,7 +149,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 (weight_in, weight_out),  # weight = weight_out @ weight_in
                 (input, grad_output.T),  # grad_weight = grad_output^T @ input
             ),
-            coefficients=(1.0, -lr * (1 - dampening)),
+            coefficients=(1.0, -lr * (1 - dampening) * grad_scale),
             num_iters=self.defaults["lookahead_iters"],
             lmbd=lr * self.defaults["lmbd"],
             inv_free=INV_FREE,
@@ -172,7 +174,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 alpha=lr * momentum
             )
 
-    def subspace_iteration_step_combined(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0, dampening=0.0):
+    def subspace_iteration_step_combined(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0, dampening=0.0, grad_scale=1.0):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
         buf_factor_in = pstate_in["momentum_factor"]
@@ -189,7 +191,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 (buf_factor_in, buf_factor_out),  # buf = buf_factor_in @ buf_factor_out
                 # (Vt, U),
             ),
-            coefficients=(1.0, -lr * (1 - dampening), -lr * momentum),
+            coefficients=(1.0, -lr * (1 - dampening) * grad_scale, -lr * momentum),
             # coefficients=(1.0, -lr),
             num_iters=self.defaults["lookahead_iters"],
             lmbd=lr * self.defaults["lmbd"],
@@ -208,7 +210,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         # weight_in.copy_(torch.diag(S[:r]) @ Vt[:r, :])
         # weight_out.copy_(U[:, :r])
 
-    def update_lowrank_momentum(self, weight_in, weight_out, input, grad_output, lr, momentum, dampening=0.0):
+    def update_lowrank_momentum(self, weight_in, weight_out, input, grad_output, lr, momentum, dampening=0.0, grad_scale=1.0):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
         buf_factor_in = pstate_in["momentum_factor"]
@@ -221,7 +223,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                     (buf_factor_in, buf_factor_out),
                     (input, grad_output.T),
                 ],
-                coefficients=[momentum, 1.0 - dampening],
+                coefficients=[momentum, (1.0 - dampening) * grad_scale],
                 num_iters=self.defaults["lookahead_iters"],
                 lmbd=lr * self.defaults["lmbd_momentum"],
                 inv_free=INV_FREE,
@@ -248,7 +250,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                     (input, grad_output.T),
                     (res_factor_in, res_factor_out)
                 ],
-                coefficients=[momentum, 1.0 - dampening, 1.0],
+                coefficients=[momentum, (1.0 - dampening) * grad_scale, 1.0],
                 num_iters=self.defaults["lookahead_iters"],
                 lmbd=lr * self.defaults["lmbd_momentum"],
                 inv_free=INV_FREE,
@@ -261,7 +263,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                     (input, grad_output.T),
                     (buf_factor_in_next, buf_factor_out_next),
                 ],
-                coefficients=(1.0, momentum, 1.0, -1.0),
+                coefficients=(1.0, momentum, grad_scale, -1.0),
                 num_iters=self.defaults["lookahead_iters"],
                 lmbd=lr * self.defaults["lmbd_momentum"],
                 inv_free=INV_FREE,
@@ -324,10 +326,11 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         momentum = group["momentum"]
         dampening = group["dampening"]
         max_grad_norm = group["max_grad_norm"]
+        clip_coef = 1.0
 
         # Gradient clipping
         if max_grad_norm > 0.0:
-            self.clip_grads_(max_grad_norm)
+            clip_coef = self.clip_grads_(max_grad_norm)
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
@@ -345,7 +348,8 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
                 self.sgd_step_(weight_out, lr)
                 continue
 
-            input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
+            input = input.to(device=weight_in.device, dtype=weight_in.dtype)
+            grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
 
             # Preconditioned low-rank gradient descent
             weight_in_t, weight_out_t = low_rank_sum(
@@ -353,7 +357,7 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
                     (weight_in, weight_out),  # weight = weight_out @ weight_in
                     (input, grad_output.T),  # grad_weight = grad_output^T @ input
                 ),
-                coefficients=(1.0, -lr * (1 - dampening)),
+                coefficients=(1.0, -lr * (1 - dampening) * clip_coef),
                 num_iters=self.defaults["lookahead_iters"],
                 lmbd=lr * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
                 inv_free=INV_FREE,
@@ -362,7 +366,7 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
             weight_out.copy_(weight_out_t)
 
             self.proj_momentum_and_apply(
-                weight_in, weight_out, input, grad_output, lr, momentum, dampening=dampening
+                weight_in, weight_out, input, grad_output, lr, momentum, dampening=dampening, grad_scale=clip_coef
             )
 
         # SGD + momentum step for other parameters
@@ -371,7 +375,7 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
 
         return loss
 
-    def proj_momentum_and_apply(self, weight_in, weight_out, input, grad_output, lr, momentum, dampening=0.0):
+    def proj_momentum_and_apply(self, weight_in, weight_out, input, grad_output, lr, momentum, dampening=0.0, grad_scale=1.0):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
 
@@ -382,6 +386,9 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         precond_out = _solve(weight_in @ weight_in.T + eye, weight_in, inv_free=INV_FREE).T
         grad_weight_in = (precond_in @ grad_output.T) @ input
         grad_weight_out = grad_output.T @ (input @ precond_out)
+        if grad_scale != 1.0:
+            grad_weight_in = grad_weight_in.mul(grad_scale)
+            grad_weight_out = grad_weight_out.mul(grad_scale)
 
         if "prev" not in pstate_in and "prev" not in pstate_out:
             pstate_in["momentum_buffer"] = grad_weight_in.clone().detach()

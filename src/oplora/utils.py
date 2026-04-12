@@ -172,12 +172,13 @@ def low_rank_sum(
 
     # Pay extra attention to the _t suffix, these are the lookahead weights
     weight_in, weight_out = factors[0]
-    weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
+    weight_in_t, weight_out_t = weight_in, weight_out
     eye_r = torch.eye(weight_in_t.shape[0], device=weight_in_device, dtype=weight_in_dtype)
 
     for t in range(int(2 * num_iters)):
-        prev_in  = weight_in_t.clone()
-        prev_out = weight_out_t.clone()
+        if tol > 0:
+            prev_in = weight_in_t.clone()
+            prev_out = weight_out_t.clone()
 
         if start_turn == "in" and t % 2 == 0 or start_turn == "out" and t % 2 == 1:
             # ---------- Weight in ---------- #
@@ -250,7 +251,7 @@ def scaled_low_rank_sum(
     weight_in, weight_out = factors[0]
     # input, grad_output_T = factors[1]
     # _, lr = coefficients
-    weight_in_t, weight_out_t = weight_in.clone(), weight_out.clone()
+    weight_in_t, weight_out_t = weight_in, weight_out
     eye_r = torch.eye(weight_in_t.shape[0], device=device, dtype=weight_in_t.dtype)
     metric_in, metric_out = metrics
 

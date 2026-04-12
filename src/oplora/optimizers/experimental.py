@@ -72,10 +72,11 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         lr = group["lr"]
         momentum = group["momentum"]
         max_grad_norm = group["max_grad_norm"]
+        clip_coef = 1.0
 
         # Gradient clipping
         if max_grad_norm > 0.0:
-            self.clip_grads_(max_grad_norm)
+            clip_coef = self.clip_grads_(max_grad_norm)
 
         # OPLoRA + momentum step
         for name, module in self.lora_modules.items():
@@ -93,11 +94,12 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
                 self.sgd_step_(weight_out, lr)
                 continue
             
-            input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
+            input = input.to(device=weight_in.device, dtype=weight_in.dtype)
+            grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
 
             # Step
             self.subspace_iteration_step(
-                weight_in, weight_out, input, grad_output, lr, momentum=momentum,
+                weight_in, weight_out, input, grad_output, lr, momentum=momentum, grad_scale=clip_coef,
             )
 
         # SGD + momentum step for other parameters
@@ -105,7 +107,7 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
             self.sgd_step_(param, **self.sgd_args_for_other_parameters)
 
         return loss
-    def subspace_iteration_step(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0):
+    def subspace_iteration_step(self, weight_in, weight_out, input, grad_output, lr, momentum=0.0, grad_scale=1.0):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
 
@@ -124,7 +126,7 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
                 (weight_in, weight_out),  # weight = weight_out @ weight_in
                 (input, grad_output.T),  # grad_weight = grad_output^T @ input
             ),
-            coefficients=(1.0, -lr),
+            coefficients=(1.0, -lr * grad_scale),
             **lorsum_args
         )
         # copy_update_and_maybe_shrink_(
@@ -210,8 +212,9 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
 
         # Evaluate grad at current params
         loss = closure()
+        clip_coef_current = 1.0
         if max_grad_norm > 0.0:
-            self.clip_grads_(max_grad_norm)
+            clip_coef_current = self.clip_grads_(max_grad_norm)
 
         # Save grad and param, set to prev param
         for name, param in self.other_parameters.items():
@@ -236,20 +239,22 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
             pstate_in, pstate_out = self.state[weight_in], self.state[weight_out]
             if input is None or grad_output is None:
                 continue
-            input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
+            input = input.to(device=weight_in.device, dtype=weight_in.dtype)
+            grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
             if "prev" not in pstate_in:
                 pstate_in["prev"], pstate_out["prev"] = weight_in.clone(), weight_out.clone()
                 pstate_in["momentum_buffer"] = torch.randn_like(weight_in)
                 pstate_out["momentum_buffer"] = torch.zeros_like(weight_out)
-            pstate_in["_cached_grad"] = (input, grad_output)
+            pstate_in["_cached_grad"] = (input, grad_output, clip_coef_current)
             prev_in, prev_out = pstate_in["prev"].clone(), pstate_out["prev"].clone()
             pstate_in["prev"], pstate_out["prev"] = weight_in.clone(), weight_out.clone()
             weight_in.copy_(prev_in), weight_out.copy_(prev_out)
 
         # Evaluate grad at previous params
         closure()
+        clip_coef_prev = 1.0
         if max_grad_norm > 0.0:
-            self.clip_grads_(max_grad_norm)
+            clip_coef_prev = self.clip_grads_(max_grad_norm)
 
         # VR update
         for name, param in self.other_parameters.items():
@@ -280,11 +285,16 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
             self.is_stale_grad_outputs[key] = True
             weight_in, weight_out = self.get_lora_weights(module)
             pstate_in, pstate_out = self.state[weight_in], self.state[weight_out]
-            (input, grad_output) = pstate_in.pop("_cached_grad")
+            (input, grad_output, clip_coef_current) = pstate_in.pop("_cached_grad")
             if prev_input is None or prev_grad_output is None:
                 logger.warning(f"Missing VR factors for {name}; skipping this module")
                 continue
-            prev_input, prev_grad_output = prev_input.to(weight_in.dtype), prev_grad_output.to(weight_in.dtype)
+            prev_input = prev_input.to(device=weight_in.device, dtype=weight_in.dtype)
+            prev_grad_output = prev_grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
+            if clip_coef_current != 1.0:
+                input = input.mul(clip_coef_current)
+            if clip_coef_prev != 1.0:
+                prev_input = prev_input.mul(clip_coef_prev)
 
             if group["which_vr"] == "storm":
                 damp = momentum

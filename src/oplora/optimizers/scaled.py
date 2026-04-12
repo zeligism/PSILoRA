@@ -129,13 +129,13 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         beta1, beta2 = group["betas"]
         group["step"] = group.get("step", 0) + 1
         max_grad_norm = group["max_grad_norm"]
+        clip_coef = 1.0
 
         # TODO: removing debug info later
 
         # Gradient clipping
-        clip_grads_inplace = True  # TODO: hardcode True, clipping grads directly seems to be superior
         if max_grad_norm > 0.0:
-            clip_coef = self.clip_grads_(max_grad_norm, dont_clip=not clip_grads_inplace, use_metric=False, use_lora_norm=False)
+            clip_coef = self.clip_grads_(max_grad_norm, dont_clip=False, use_metric=False, use_lora_norm=False)
             # XXX: experimental
             # self.defaults["quartic_kernel"] = "scalar"
             # self.defaults["quartic_kernel_kwargs"] = {
@@ -161,10 +161,10 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 self.sgd_step_(weight_out, lr)
                 continue
 
-            input, grad_output = input.to(weight_in.dtype), grad_output.to(weight_in.dtype)
-
-            if not clip_grads_inplace:
-                lr = group["lr"] * clip_coef
+            input = input.to(device=weight_in.device, dtype=weight_in.dtype)
+            grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
+            input = input if clip_coef == 1.0 else input.mul(clip_coef)
+            lr_step = group["lr"]
 
             metric_in, metric_out = self.compute_metrics_and_update(
                 weight_in, weight_out, input, grad_output
@@ -180,8 +180,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
 
             # TODO: remove, not used
             if group["step"] < group["start_precondition_step"]:
-                self.adam_step_(weight_in, lr, betas=(beta1, beta2))
-                self.adam_step_(weight_out, lr, betas=(beta1, beta2))
+                self.adam_step_(weight_in, lr_step, betas=(beta1, beta2))
+                self.adam_step_(weight_out, lr_step, betas=(beta1, beta2))
                 if group["step"] == group["start_precondition_step"] - 1:
                     pass  # TODO: delete stats?
                 continue
@@ -202,7 +202,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                         (weight_in, weight_out),  # weight = weight_out @ weight_in
                         (input, grad_output.T),  # grad_weight = grad_output^T @ input
                     ],
-                    coefficients=[1.0, -lr],
+                    coefficients=[1.0, -lr_step],
                     metrics=(metric_in, metric_out),
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
@@ -235,7 +235,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                         (weight_in, weight_out),  # weight = weight_out @ weight_in
                         (input, grad_output.T),  # grad_weight = grad_output^T @ input
                     ],
-                    coefficients=[1.0, -lr],
+                    coefficients=[1.0, -lr_step],
                     # metrics=(metric_in, metric_out),
                     metrics=(torch.ones_like(metric_in), torch.ones_like(metric_out)),
                     num_iters=self.defaults["lookahead_iters"],
@@ -252,8 +252,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 buf_out.mul_(beta1).add_(grad_out + aaa * weight_out.sub(weight_out_proj))
                 # weight_in.sub_(weight_in.sub(weight_in_proj), alpha=aaa)
                 # weight_out.sub_(weight_out.sub(weight_out_proj), alpha=aaa)
-                weight_in.sub_(buf_in, alpha=lr)
-                weight_out.sub_(buf_out, alpha=lr)
+                weight_in.sub_(buf_in, alpha=lr_step)
+                weight_out.sub_(buf_out, alpha=lr_step)
 
                 # Update low-rank momentum, if any
                 # if beta1 > 0.0:
@@ -268,7 +268,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                         (input, grad_output.T),  # grad_weight = grad_output^T @ input
                         (buf_factor_in, buf_factor_out),
                     ],
-                    coefficients=[1.0, -lr * (1.0 - beta1), -lr * beta1],
+                    coefficients=[1.0, -lr_step * (1.0 - beta1), -lr_step * beta1],
                     metrics=(metric_in, metric_out),
                     # precomputed_metric_inverses=precomputed_metric_inverses,
                     num_iters=self.defaults["lookahead_iters"],
@@ -290,7 +290,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         for name, param in self.other_parameters.items():
             adam_args_for_other_parameters = self.adam_args_for_other_parameters.copy()
             lr = adam_args_for_other_parameters.pop("lr", 1e-3)
-            lr = lr * clip_coef if not clip_grads_inplace else lr
             sched =  group["lr"] / self.defaults["lr"]
             self.adam_step_(param, lr=sched * lr, **adam_args_for_other_parameters)
 

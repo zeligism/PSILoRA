@@ -545,6 +545,15 @@ def create_tiny_model_assets(models_dir: Path) -> None:
     gpt2_dir = models_dir / "tiny_gpt2_clm"
     t5_dir = models_dir / "tiny_t5_seq2seq"
 
+    def _is_ready(model_dir: Path) -> bool:
+        return (
+            (model_dir / "config.json").exists()
+            and (model_dir / "tokenizer_config.json").exists()
+        )
+
+    if _is_ready(roberta_dir) and _is_ready(gpt2_dir) and _is_ready(t5_dir):
+        return
+
     remake_dir(roberta_dir)
     remake_dir(gpt2_dir)
     remake_dir(t5_dir)
@@ -766,7 +775,6 @@ def build_glue_command(output_dir: Path, assets: AssetBundle) -> list[str]:
         "1",
         "--report_to",
         "none",
-        "--overwrite_output_dir",
         "--dataloader_num_workers",
         "0",
         "--seed",
@@ -809,7 +817,6 @@ def build_clm_command(output_dir: Path, assets: AssetBundle) -> list[str]:
         "1",
         "--report_to",
         "none",
-        "--overwrite_output_dir",
         "--dataloader_num_workers",
         "0",
         "--seed",
@@ -862,7 +869,6 @@ def build_seq2seq_command(output_dir: Path, assets: AssetBundle) -> list[str]:
         "1",
         "--report_to",
         "none",
-        "--overwrite_output_dir",
         "--dataloader_num_workers",
         "0",
         "--seed",

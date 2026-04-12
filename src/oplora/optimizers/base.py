@@ -128,7 +128,9 @@ class PSILoraOptimizerBase(optim.Optimizer):
             if len(input) > 1:
                 logger.warning(f"Module {module} received multiple inputs, using the first one.")
             input = input[0]
-            input = input.contiguous().view(-1, input.shape[-1]).clone().detach()
+            input = input.detach().reshape(-1, input.shape[-1])
+            if not input.is_contiguous():
+                input = input.contiguous()
             with self._hook_lock:
                 if key in self.inputs:
                     # Accumulate inputs if multiple forward passes occur before stepping
@@ -152,7 +154,9 @@ class PSILoraOptimizerBase(optim.Optimizer):
             if len(grad_output) > 1:
                 logger.warning(f"Module {module} received multiple grad outputs, using the first one.")
             grad_output = grad_output[0]
-            grad_output = grad_output.view(-1, grad_output.shape[-1]).clone().detach()
+            grad_output = grad_output.detach().reshape(-1, grad_output.shape[-1])
+            if not grad_output.is_contiguous():
+                grad_output = grad_output.contiguous()
 
             # Cache batch size once
             if self._cached_batch_size is None:
@@ -267,7 +271,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
         total_norm_square = 0.0
         lora_total_norm_square = 0.0
 
-        # Use ||S^T X||_F^2 = Tr((S^T X)^T S^T X) = Tr(XX^T SS^T) = <XX^T, SS^T>_F --> O(B^2 max{m,n})
+        # Use ||S^T X||_F^2 = Tr((S^T X)^T S^T X) to avoid explicit BxB covariances.
         # Use ||S^T X||_KFAC^2 = Tr(( E[SS^T]^-p S^T X E[XX^T]^-p )^T E[SS^T]^-p S^T X E[XX^T]^-p)
         #   = Tr(X E[XX^T]^-2p X^T S E[SS^T]^-2p S^T)
         for name, module in self.lora_modules.items():
@@ -290,11 +294,17 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 metric_out = metric_out.add(group["damping"])
                 input_cov = torch.sum(input.square() * metric_in.pow(-1).view(1, -1), dim=1)
                 grad_output_cov = torch.sum(grad_output.square() * metric_out.pow(-1).view(1, -1), dim=1)
+                total_norm_square += torch.sum(input_cov * grad_output_cov).item()
             else:
-                input_cov = input @ input.T
-                grad_output_cov = grad_output @ grad_output.T
-            total_norm_square += torch.sum(input_cov * grad_output_cov).item()
-            lora_total_norm_square += weight_in.grad.square().sum().item() + weight_out.grad.square().sum().item()
+                # Hook caches can be mixed precision under AMP/autocast.
+                # Compute clipping norm in fp32 for dtype-safe and stable scaling.
+                grad_weight = grad_output.to(dtype=torch.float32).T @ input.to(dtype=torch.float32)
+                total_norm_square += grad_weight.square().sum().item()
+
+            if weight_in.grad is not None:
+                lora_total_norm_square += weight_in.grad.square().sum().item()
+            if weight_out.grad is not None:
+                lora_total_norm_square += weight_out.grad.square().sum().item()
             # if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
             #     logger.info(f"[Clipping] step={group['step']:d} module={name}, input_cov={input_cov.mean():.3e}, grad_output_cov={grad_output_cov.mean():.3e}, norm={torch.sum(input_cov * grad_output_cov).sqrt().item():.3e}, total_norm={total_norm_square ** 0.5:.3e}")
         # Compute norm of other parameters as normal
@@ -321,15 +331,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
         if dont_clip:
             return clip_coef
 
-        # Implicitly clip FULL grads, not lora grads
-        # XXX: Will not work correctly with gradient accumulation across steps
-        for name, module in self.lora_modules.items():
-            key = getattr(module, PSILORA_MODULE_KEY, name)
-            if key in self.inputs and key in self.grad_outputs:
-                # TODO: Distribute clipping scale evenly?
-                self.inputs[key].mul_(clip_coef)
-                # self.grad_outputs[key].mul_(clip_coef ** 0.5)
-        # Then clip other grads normally
+        # Clip non-LoRA grads in place; LoRA low-rank factors consume `clip_coef` explicitly.
         for name, param in self.other_parameters.items():
             if param.grad is not None:
                 param.grad.mul_(clip_coef)

@@ -403,6 +403,15 @@ def validate_adapter_flags(training_args):
 
 @dataclass
 class PSILoRATrainingArguments(TrainingArguments):
+    overwrite_output_dir: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Whether to overwrite the content of the output directory. "
+                "Compatibility flag kept for scripts that still pass `--overwrite_output_dir`."
+            )
+        },
+    )
     lora_rank: int = field(
         default=8,
         metadata={"help": "LoRA rank r"}
