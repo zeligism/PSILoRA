@@ -56,9 +56,6 @@ from psilora_training_args import (
     validate_adapter_flags,
 )
 
-RETURN_OVERFLOWING_TOKENS = True
-NO_ANSWER = ""
-
 
 # Will error if the minimal version of Transformers is not installed. Remove at your own risks.
 # check_min_version("4.57.0.dev0")
@@ -256,6 +253,19 @@ class DataTrainingArguments:
         metadata={
             "help": "Whether to ignore the tokens corresponding to padded labels in the loss computation or not."
         },
+    )
+    return_overflowing_tokens: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Whether validation/prediction preprocessing should request overflowing-token mappings "
+                "for long contexts."
+            )
+        },
+    )
+    no_answer_text: str = field(
+        default="",
+        metadata={"help": "Text used as target/prediction for empty-answer examples."},
     )
 
     def __post_init__(self):
@@ -484,7 +494,7 @@ def main():
             return " ".join(["question:", _question.lstrip(), "context:", _context.lstrip()])
 
         inputs = [generate_input(question, context) for question, context in zip(questions, contexts)]
-        targets = [answer["text"][0] if len(answer["text"]) > 0 else NO_ANSWER for answer in answers]
+        targets = [answer["text"][0] if len(answer["text"]) > 0 else data_args.no_answer_text for answer in answers]
         return inputs, targets
 
     def preprocess_function(examples):
@@ -509,8 +519,8 @@ def main():
         inputs, targets = preprocess_squad_batch(examples, question_column, context_column, answer_column)
 
         model_inputs = tokenizer(inputs, max_length=max_seq_length, padding=padding, truncation=True,
-            return_overflowing_tokens=RETURN_OVERFLOWING_TOKENS,
-            return_offsets_mapping=RETURN_OVERFLOWING_TOKENS,
+            return_overflowing_tokens=data_args.return_overflowing_tokens,
+            return_offsets_mapping=data_args.return_overflowing_tokens,
         )
 
         # Tokenize targets with the `text_target` keyword argument
@@ -523,7 +533,7 @@ def main():
                 [(l if l != tokenizer.pad_token_id else -100) for l in label] for label in labels["input_ids"]
             ]
         
-        if RETURN_OVERFLOWING_TOKENS:
+        if data_args.return_overflowing_tokens:
             # Since one example might give us several features if it has a long context, we need a map from a feature to
             # its corresponding example. This key gives us just that.
             sample_mapping = model_inputs.pop("overflow_to_sample_mapping")
@@ -652,7 +662,7 @@ def main():
         preds = np.where(preds != -100, preds, tokenizer.pad_token_id)
         decoded_preds = tokenizer.batch_decode(preds, skip_special_tokens=True)
 
-        if RETURN_OVERFLOWING_TOKENS:
+        if data_args.return_overflowing_tokens:
             # Build a map example to its corresponding features.
             example_id_to_index = {k: i for i, k in enumerate(examples["id"])}
             feature_per_example = {example_id_to_index[feature["example_id"]]: i for i, feature in enumerate(features)}
@@ -679,7 +689,7 @@ def main():
                 formatted_predictions = [
                     {
                         "id": i, 
-                        "prediction_text": "" if pred == NO_ANSWER else pred,
+                        "prediction_text": "" if pred == data_args.no_answer_text else pred,
                         "no_answer_probability": 0.0
                     }
                     for i, pred in predictions.items()

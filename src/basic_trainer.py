@@ -17,9 +17,6 @@ logger = logging.getLogger(__name__)
 LossFn   = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 MetricFn = Callable[[torch.Tensor, torch.Tensor], float]
 
-METRICS_FILENAME = "metrics.json"
-MODEL_FILENAME = "model.pth"
-
 
 class BasicTrainer:
     def __init__(self,
@@ -35,6 +32,8 @@ class BasicTrainer:
                  metric_fns: dict[str, MetricFn] = {},
                  grad_accumulation_steps: int = 1,
                  profile: dict | None = None,
+                 metrics_filename: str = "metrics.json",
+                 model_filename: str = "model.pth",
                  ) -> None:
 
         self.model = model.to(device)
@@ -49,6 +48,8 @@ class BasicTrainer:
         self.grad_accumulation_steps = grad_accumulation_steps
         self.profile_config = profile or {}
         self.runtime_profiler: RuntimeProfiler | None = None
+        self.metrics_filename = metrics_filename
+        self.model_filename = model_filename
 
         logger.info(f"Using device: {device}")
 
@@ -194,8 +195,8 @@ class BasicTrainer:
             ) -> float:
         # Load metrics and model
         metrics = Metrics()
-        metrics_path = output_dir / METRICS_FILENAME
-        model_path = output_dir / MODEL_FILENAME
+        metrics_path = output_dir / self.metrics_filename
+        model_path = output_dir / self.model_filename
         epochs_done = 0
 
         if continue_training:

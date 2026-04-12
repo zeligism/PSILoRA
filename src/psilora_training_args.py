@@ -99,6 +99,10 @@ class ResolvedPSILoRAHyperparams:
     beta2: float
     kfac_metric: bool
     metric_power: float
+    rank_multiplier: float
+    scale_lmbd_with_lr: bool
+    scaled_momentum_mode: str
+    lora_pro_eps: float
 
 
 def _normalize_choice(raw_value, *, field_name: str, choices: tuple[str, ...]) -> str:
@@ -121,6 +125,12 @@ def normalize_adapter_optimizer_name(raw_optimizer: str, *, warn_legacy: bool = 
 
 
 def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
+    rank_multiplier = float(
+        getattr(training_args, "psilora_rank_multiplier", getattr(training_args, "psilora_rank_mult", 1.0))
+    )
+    legacy_rank_mult = getattr(training_args, "psilora_rank_mult", None)
+    if legacy_rank_mult is not None:
+        rank_multiplier = float(legacy_rank_mult)
     return ResolvedPSILoRAHyperparams(
         lmbd=float(getattr(training_args, "psilora_lmbd", PSILORA_HPARAM_DEFAULTS["psilora_lmbd"])),
         lookahead_iters=int(
@@ -135,6 +145,10 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         metric_power=float(
             getattr(training_args, "psilora_metric_power", PSILORA_HPARAM_DEFAULTS["psilora_metric_power"])
         ),
+        rank_multiplier=rank_multiplier,
+        scale_lmbd_with_lr=bool(getattr(training_args, "psilora_scale_lmbd_with_lr", True)),
+        scaled_momentum_mode=str(getattr(training_args, "scaled_psilora_momentum_mode", "normal")).strip().lower(),
+        lora_pro_eps=float(getattr(training_args, "lora_pro_eps", 1e-8)),
     )
 
 
@@ -265,6 +279,8 @@ def validate_adapter_flags(training_args):
                 "`--adapter_optimizer lora_pro` currently requires `--weight_decay 0.0` "
                 "on the HF adapter-only path."
             )
+        if psilora_hparams.lora_pro_eps <= 0:
+            raise ValueError("`--lora_pro_eps` must be > 0.")
 
     if adapter_config.optimizer in PSILORA_OPTIMIZER_CHOICES:
         if not is_sgd_optimizer(training_args.optim):
@@ -275,6 +291,10 @@ def validate_adapter_flags(training_args):
             raise ValueError("`--psilora_lookahead_iters` must be >= 0.")
         if training_args.learning_rate_for_non_lora <= 0:
             raise ValueError("`--learning_rate_for_non_lora` must be positive.")
+        if psilora_hparams.rank_multiplier <= 0:
+            raise ValueError("`--psilora_rank_multiplier` must be > 0.")
+        if psilora_hparams.scaled_momentum_mode not in {"normal", "fista", "naive"}:
+            raise ValueError("`--scaled_psilora_momentum_mode` must be one of: normal, fista, naive.")
 
     if adapter_config.optimizer == "scaled_psilora" and not (0.0 <= psilora_hparams.metric_power <= 1.0):
         raise ValueError("`--psilora_metric_power` must be between 0 and 1 for scaled PSI-LoRA.")
@@ -347,6 +367,29 @@ class PSILoRATrainingArguments(TrainingArguments):
     )
     psilora_metric_power: float = field(
         default=0.5, metadata={"help": "Fractional power for scaled PSI-LoRA metric (0 to 1)"}
+    )
+    psilora_rank_multiplier: float = field(
+        default=1.0,
+        metadata={"help": "Multiplier used to derive low-rank momentum/metric buffers."},
+    )
+    psilora_rank_mult: Optional[float] = field(
+        default=None,
+        metadata={"help": "Legacy alias for `--psilora_rank_multiplier`."},
+    )
+    psilora_scale_lmbd_with_lr: bool = field(
+        default=True,
+        metadata={"help": "Scale PSI-LoRA lambda by current learning rate when enabled."},
+    )
+    scaled_psilora_momentum_mode: str = field(
+        default="normal",
+        metadata={
+            "help": "Scaled PSI-LoRA momentum mode: `normal`, `fista`, or `naive`.",
+            "choices": ("normal", "fista", "naive"),
+        },
+    )
+    lora_pro_eps: float = field(
+        default=1e-8,
+        metadata={"help": "LoRA-Pro regularization epsilon used in stabilized solves."},
     )
     learning_rate_for_non_lora: float = field(
         default=5e-5, metadata={"help": "Learning rate for non-LoRA parameters (used with scaled PSI-LoRA)"}

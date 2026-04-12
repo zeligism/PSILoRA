@@ -5,15 +5,11 @@ import torch.nn as nn
 from ..utils import distributed_mean_reduce_, low_rank_sum, safe_inv, scaled_low_rank_sum
 from .base import PSILoraOptimizerBase
 from .common import (
-    INV_FREE,
-    LR_LMBD,
     PSILORA_MODULE_KEY,
-    RANK_MULTIPLIER,
-    SCALED_PSILORA_LOG_FREQ,
-    SCALED_PSILORA_MOMENTUM_MODE,
     _apply_matrix_metric_power,
     copy_update_and_maybe_shrink_,
     logger,
+    resolve_rank_budget,
 )
 
 
@@ -41,7 +37,9 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         kfac_metric: bool = True,
         metric_power: float = 1.0,
         loss_reduction: str = "mean",
-        rank_multiplier: float = RANK_MULTIPLIER,
+        rank_multiplier: float = 1.0,
+        scale_lmbd_with_lr: bool = True,
+        scaled_momentum_mode: str = "normal",
         start_precondition_step: int = 0,
         adam_args_for_other_parameters: dict = {},
         quartic_kernel: str = "none",
@@ -54,6 +52,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         assert lmbd >= 0.0
         assert metric_type in self.METRIC_TYPES
         assert 0.0 <= metric_power <= 1.0
+        assert scaled_momentum_mode in {"normal", "fista", "naive"}
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
@@ -67,6 +66,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             metric_power=metric_power,
             loss_reduction=loss_reduction,
             rank_multiplier=rank_multiplier,
+            scale_lmbd_with_lr=scale_lmbd_with_lr,
+            scaled_momentum_mode=scaled_momentum_mode,
             start_precondition_step=start_precondition_step,
             quartic_kernel=quartic_kernel,
             quartic_kernel_kwargs=quartic_kernel_kwargs,
@@ -118,9 +119,12 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
 
-        momentum_rank = round(weight_in.shape[0] * self.defaults["rank_multiplier"])
-        pstate_in["momentum_factor"] = torch.randn(momentum_rank, weight_in.shape[1]).to(weight_in)
-        pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_rank).to(weight_out)
+        momentum_buffer_rank = resolve_rank_budget(
+            base_rank=weight_in.shape[0],
+            rank_multiplier=self.defaults["rank_multiplier"],
+        )
+        pstate_in["momentum_factor"] = torch.randn(momentum_buffer_rank, weight_in.shape[1]).to(weight_in)
+        pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_buffer_rank).to(weight_out)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -196,10 +200,10 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 continue
 
             # How to compute lmbd? Make it scaled with lr
-            lmbd = group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"]
+            lmbd = group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"]
             lmbd = max(lmbd, 1e-5)  # don't make it go too small
 
-            if SCALED_PSILORA_MOMENTUM_MODE == "fista":
+            if group["scaled_momentum_mode"] == "fista":
                 pstate_in = self.state[weight_in]
                 pstate_out = self.state[weight_out]
                 if "prev" not in pstate_in and "prev" not in pstate_out:
@@ -215,7 +219,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     metrics=(metric_in, metric_out),
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
-                    inv_free=INV_FREE,
                 )
 
                 weight_in_heavyball, weight_out_heavyball = low_rank_sum(
@@ -226,14 +229,13 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     coefficients=(1.0 + beta1, -beta1),
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
-                    inv_free=INV_FREE,
                 )
 
                 pstate_in["prev"] = weight_in_proj.clone().detach()
                 pstate_out["prev"] = weight_out_proj.clone().detach()
                 weight_in.copy_(weight_in_heavyball)
                 weight_out.copy_(weight_out_heavyball)
-            elif SCALED_PSILORA_MOMENTUM_MODE == "naive":
+            elif group["scaled_momentum_mode"] == "naive":
                 if "momentum_buffer" not in self.state[weight_in]:
                     self.state[weight_in]["momentum_buffer"] = torch.zeros_like(weight_in)
                     self.state[weight_out]["momentum_buffer"] = torch.zeros_like(weight_out)
@@ -249,7 +251,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     metrics=(torch.ones_like(metric_in), torch.ones_like(metric_out)),
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
-                    inv_free=INV_FREE,
                     alternating=True,
                     return_grads=True,
                 )
@@ -282,7 +283,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     # precomputed_metric_inverses=precomputed_metric_inverses,
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
-                    inv_free=INV_FREE,
                 )
 
                 shrink = copy_update_and_maybe_shrink_(
@@ -425,8 +425,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     ],
                     coefficients=[beta2, (1 - beta2)],
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
-                    inv_free=INV_FREE,
+                    lmbd=group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
                 )
                 metric_out_A_next, metric_out_B_next = low_rank_sum(
                     factors=[
@@ -435,8 +434,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     ],
                     coefficients=[beta2, (1 - beta2)],
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
-                    inv_free=INV_FREE,
+                    lmbd=group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
                 )
 
             except:
@@ -504,8 +502,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             ],
             coefficients=[beta1, 1 - beta1],
             num_iters=group["lookahead_iters"],
-            lmbd=group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"],
-            inv_free=INV_FREE,
+            lmbd=group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
         )
         buf_factor_in.copy_(buf_factor_in_next)
         buf_factor_out.copy_(buf_factor_out_next)

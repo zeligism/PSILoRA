@@ -9,7 +9,7 @@ import hydra
 from hydra.core.hydra_config import HydraConfig
 from hydra.utils import instantiate
 
-from src.basic_trainer import BasicTrainer, METRICS_FILENAME
+from src.basic_trainer import BasicTrainer
 from src.utils import Metrics, init_seed
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
@@ -32,7 +32,8 @@ def run(cfg: DictConfig, output_dir: Path) -> float:
         raise AssertionError(f"Optimizer '{cfg.optimizer.name}' requires method 'lora'.")
 
     if cfg.continue_training:
-        metrics_path = output_dir / METRICS_FILENAME
+        metrics_filename = cfg.trainer.get("metrics_filename", "metrics.json")
+        metrics_path = output_dir / metrics_filename
         if metrics_path.exists():
             metrics = Metrics()
             metrics.load(metrics_path)

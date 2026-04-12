@@ -12,15 +12,22 @@ from ..utils import (
 logger = logging.getLogger(__name__)
 logger.level = logging.DEBUG
 
-COMBINED_SUBSPACE_ITERATION = True
-RANK_MULTIPLIER = 1.0
-USE_MOMENTUM_RESIDUAL = False
-INV_FREE = True
-LR_LMBD = True
-SCALED_PSILORA_LOG_FREQ = 250
-SCALED_PSILORA_MOMENTUM_MODE = "normal"  # "normal", "fista", "naive"
 PSILORA_MODULE_KEY = "_psilora_key"
-LORA_PRO_EPS = 1e-8
+
+
+def resolve_rank_budget(
+    *,
+    base_rank: int,
+    rank_multiplier: float,
+    min_rank: int = 1,
+) -> int:
+    if rank_multiplier <= 0:
+        raise ValueError(f"rank_multiplier must be > 0, got {rank_multiplier}.")
+
+    resolved = int(round(base_rank * rank_multiplier))
+    if resolved < min_rank:
+        return min_rank
+    return resolved
 
 
 def _apply_matrix_metric_power(metric: torch.Tensor, power: float) -> torch.Tensor:
@@ -42,9 +49,11 @@ def copy_update_and_maybe_shrink_(
     metric_in=None,
     metric_out=None,
     shrinkage_type="none",
-    shrinkage_kwargs={},
+    shrinkage_kwargs=None,
 ):
     # TODO: this function's design is ugly, need to pretty it up
+    if shrinkage_kwargs is None:
+        shrinkage_kwargs = {}
     metrics = None
     if metric_in is not None and metric_out is not None:
         metrics = (metric_in, metric_out)

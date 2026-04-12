@@ -103,8 +103,38 @@ def test_run_case_falls_back_to_regex_when_profile_has_no_structured_fallback(
         command=["python", "-m", "src.run"],
         case_dir=case_dir,
     )
-    report = benchmark.run_case(case)
+    report = benchmark.run_case(
+        case,
+        fallback_pattern=benchmark.re.compile(benchmark.DEFAULT_FALLBACK_PATTERN, flags=benchmark.re.IGNORECASE),
+    )
 
     assert report["status"] == "failed"
     assert report["fallback_regex_count"] == 1
     assert "fallback_regex_count=1" in report["failures"]
+
+
+def test_profile_benchmark_dry_run_accepts_method_filter_and_custom_pattern() -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--dry-run",
+            "--methods",
+            "psilora,scaled_psilora",
+            "--fallback-pattern",
+            "fallback .* step",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    assert len(lines) == 4
+    assert {line.split(" ", 1)[0] for line in lines} == {
+        "[toy:psilora]",
+        "[toy:scaled_psilora]",
+        "[hf_glue:psilora]",
+        "[hf_glue:scaled_psilora]",
+    }

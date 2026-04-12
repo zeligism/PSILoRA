@@ -52,6 +52,11 @@ def test_build_runner_env_sets_deterministic_defaults() -> None:
     assert env["PYTHONHASHSEED"] == str(parity.DEFAULT_SEED)
 
 
+def test_build_runner_env_accepts_cli_seed_override() -> None:
+    env = parity.build_runner_env(seed=321)
+    assert env["PYTHONHASHSEED"] == "321"
+
+
 def test_escape_csv_cell_quotes_special_characters() -> None:
     assert parity.escape_csv_cell("plain-text") == "plain-text"
     assert parity.escape_csv_cell('has "quotes"') == '"has ""quotes"""'
@@ -103,6 +108,14 @@ def test_build_case_command_rejects_unknown_runner(tmp_path: Path) -> None:
     spec = parity.CaseSpec(name="case", runner="unsupported", extra_args=())
     with pytest.raises(ValueError, match="Unsupported runner 'unsupported'"):
         parity.build_case_command(spec, tmp_path / "out", _asset_bundle(tmp_path))
+
+
+def test_build_case_command_propagates_seed_override(tmp_path: Path) -> None:
+    spec = parity.CaseSpec(name="case", runner="glue", extra_args=())
+    command = parity.build_case_command(spec, tmp_path / "out", _asset_bundle(tmp_path), seed=777)
+    assert "--seed" in command
+    seed_idx = command.index("--seed")
+    assert command[seed_idx + 1] == "777"
 
 
 def test_clean_runtime_metrics_and_project_trainer_state() -> None:
@@ -271,6 +284,7 @@ def test_run_and_compare_case_marks_failed_runs(
         assets=_asset_bundle(tmp_path),
         runs_dir=tmp_path / "runs",
         env={},
+        seed=123,
         rtol=1e-6,
         atol=1e-7,
     )

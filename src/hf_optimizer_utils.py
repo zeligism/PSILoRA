@@ -16,25 +16,31 @@ from psilora_training_args import (
     resolve_psilora_hyperparams,
 )
 
-
-HF_INTERNAL_GRAD_CLIP_DISABLED = 1e10
+# Lazy HACK: keep HF grad-norm logging on while effectively disabling HF clipping.
+HF_INTERNAL_GRAD_CLIP_DISABLE_HACK = 1e10
 
 
 def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger | None = None):
     optimizer_cls_and_kwargs = _build_default_optimizer_cls_and_kwargs(training_args)
     adapter_config = resolve_adapter_config(training_args)
+    psilora_hparams = resolve_psilora_hyperparams(training_args)
 
     if adapter_config.optimizer_mode == "lora_pro":
         if log is not None:
             log.info("-----> Using LoRA-Pro")
-        optimizer_cls_and_kwargs = _build_lora_pro_optimizer(training_args, model)
-        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLED
+        optimizer_cls_and_kwargs = _build_lora_pro_optimizer(training_args, model, psilora_hparams)
+        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_HACK
     elif adapter_config.optimizer_mode == "precond_lora":
-        optimizer_cls_and_kwargs = _build_precond_lora_optimizer(training_args, model)
-        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLED
+        optimizer_cls_and_kwargs = _build_precond_lora_optimizer(training_args, model, psilora_hparams)
+        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_HACK
     elif adapter_config.optimizer_mode == "psilora":
-        optimizer_cls_and_kwargs = _build_psilora_optimizer(training_args, model, adapter_config.psilora_variant)
-        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLED
+        optimizer_cls_and_kwargs = _build_psilora_optimizer(
+            training_args,
+            model,
+            adapter_config.psilora_variant,
+            psilora_hparams,
+        )
+        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_HACK
 
     return optimizer_cls_and_kwargs
 
@@ -54,7 +60,7 @@ def _build_default_optimizer_cls_and_kwargs(training_args):
     )
 
 
-def _build_lora_pro_optimizer(training_args, model):
+def _build_lora_pro_optimizer(training_args, model, psilora_hparams):
     if is_sgd_optimizer(training_args.optim):
         return (
             SGDWithLoRAPro,
@@ -65,6 +71,7 @@ def _build_lora_pro_optimizer(training_args, model):
                 "momentum": training_args.momentum,
                 "weight_decay": training_args.weight_decay,
                 "max_grad_norm": training_args.max_grad_norm,
+                "lora_pro_eps": psilora_hparams.lora_pro_eps,
             },
         )
 
@@ -78,12 +85,12 @@ def _build_lora_pro_optimizer(training_args, model):
             "eps": training_args.adam_epsilon,
             "weight_decay": training_args.weight_decay,
             "max_grad_norm": training_args.max_grad_norm,
+            "lora_pro_eps": psilora_hparams.lora_pro_eps,
         },
     )
 
 
-def _build_precond_lora_optimizer(training_args, model):
-    psilora_hparams = resolve_psilora_hyperparams(training_args)
+def _build_precond_lora_optimizer(training_args, model, psilora_hparams):
     if is_sgd_optimizer(training_args.optim):
         return (
             SGDWithPreconditionedLora,
@@ -111,10 +118,9 @@ def _build_precond_lora_optimizer(training_args, model):
     )
 
 
-def _build_psilora_optimizer(training_args, model, psilora_variant: str | None):
+def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, psilora_hparams):
     if psilora_variant is None:
         raise ValueError("PSI-LoRA optimizer path requires a resolved PSI-LoRA adapter optimizer variant.")
-    psilora_hparams = resolve_psilora_hyperparams(training_args)
 
     optimizer_cls = {
         "psilora": PSILoraOptimizer,
@@ -131,6 +137,8 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None):
         "lmbd": psilora_hparams.lmbd,
         "momentum": training_args.momentum,
         "max_grad_norm": training_args.max_grad_norm,
+        "rank_multiplier": psilora_hparams.rank_multiplier,
+        "scale_lmbd_with_lr": psilora_hparams.scale_lmbd_with_lr,
     }
 
     if optimizer_cls == PSILoraOptimizer:
@@ -148,6 +156,7 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None):
                 "metric_type": "diagonal",
                 "kfac_metric": psilora_hparams.kfac_metric,
                 "metric_power": psilora_hparams.metric_power,
+                "scaled_momentum_mode": psilora_hparams.scaled_momentum_mode,
                 "loss_reduction": "mean",
                 "adam_args_for_other_parameters": {
                     "lr": training_args.learning_rate_for_non_lora,

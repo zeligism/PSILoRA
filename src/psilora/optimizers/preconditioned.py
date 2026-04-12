@@ -3,7 +3,7 @@ import torch.nn as nn
 
 from ..utils import precond_lora_grad_
 from .base import PSILoraOptimizerBase
-from .common import INV_FREE, PSILORA_MODULE_KEY
+from .common import PSILORA_MODULE_KEY
 
 
 # ================================================================
@@ -64,7 +64,7 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
 
             # Precondition then step
             weight_in, weight_out = self.get_lora_weights(module)
-            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"], inv_free=INV_FREE)
+            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"])
             self.sgd_step_(weight_in, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
             self.sgd_step_(weight_out, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
 
@@ -110,7 +110,7 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self.get_lora_weights(module)
-            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"], inv_free=INV_FREE)
+            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"])
             self.adam_step_(weight_in, lr, betas=betas, weight_decay=weight_decay)
             self.adam_step_(weight_out, lr, betas=betas, weight_decay=weight_decay)
 
@@ -119,4 +119,3 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
             self.adam_step_(param, lr, betas=betas, weight_decay=weight_decay)
 
         return loss
-

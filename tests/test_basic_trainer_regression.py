@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from src.basic_trainer import BasicTrainer, METRICS_FILENAME
+from src.basic_trainer import BasicTrainer
 from src.utils import Metrics
 
 
@@ -32,7 +32,13 @@ def _make_toy_dataset() -> TensorDataset:
     return TensorDataset(inputs, targets)
 
 
-def _make_trainer(*, batch_size: int, grad_accumulation_steps: int) -> BasicTrainer:
+def _make_trainer(
+    *,
+    batch_size: int,
+    grad_accumulation_steps: int,
+    metrics_filename: str = "metrics.json",
+    model_filename: str = "model.pth",
+) -> BasicTrainer:
     model = torch.nn.Linear(2, 2, bias=False)
     with torch.no_grad():
         model.weight.zero_()
@@ -49,6 +55,8 @@ def _make_trainer(*, batch_size: int, grad_accumulation_steps: int) -> BasicTrai
         test_criterion=torch.nn.MSELoss(reduction="mean"),
         optimizer=optimizer,
         grad_accumulation_steps=grad_accumulation_steps,
+        metrics_filename=metrics_filename,
+        model_filename=model_filename,
     )
 
 
@@ -89,7 +97,7 @@ def test_resume_checkpoint_and_latest_metric_lookup_are_stable(tmp_path) -> None
     )
     assert math.isfinite(metric_after_resume)
 
-    metrics_path = output_dir / METRICS_FILENAME
+    metrics_path = output_dir / trainer_resume.metrics_filename
     metrics_payload = json.loads(metrics_path.read_text(encoding="utf-8"))
     epoch_keys = set(map(int, metrics_payload[target_metric].keys()))
     assert epoch_keys == {1, 2}
@@ -120,3 +128,26 @@ def test_metrics_load_normalizes_epoch_indices_to_int(tmp_path) -> None:
     assert loaded_metrics.get_last_index(metric_name) == 2
     assert loaded_metrics.get(-1, metric_name) == pytest.approx(0.5)
     assert loaded_metrics.get_last_metric(metric_name) == pytest.approx(0.5)
+
+
+def test_trainer_respects_custom_artifact_filenames(tmp_path) -> None:
+    output_dir = tmp_path / "custom_artifacts"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    trainer = _make_trainer(
+        batch_size=2,
+        grad_accumulation_steps=1,
+        metrics_filename="my_metrics.json",
+        model_filename="my_model.pth",
+    )
+    trainer.run(
+        num_epochs=1,
+        output_dir=output_dir,
+        continue_training=False,
+        target_metric="test/loss",
+    )
+
+    assert (output_dir / "my_metrics.json").exists()
+    assert (output_dir / "my_model.pth").exists()
+    assert not (output_dir / "metrics.json").exists()
+    assert not (output_dir / "model.pth").exists()

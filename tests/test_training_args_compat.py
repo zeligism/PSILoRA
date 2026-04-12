@@ -5,6 +5,7 @@ from transformers import HfArgumentParser
 from src.psilora_training_args import (
     PSILoRASeq2SeqTrainingArguments,
     PSILoRATrainingArguments,
+    resolve_psilora_hyperparams,
 )
 
 
@@ -24,3 +25,42 @@ def test_psilora_seq2seq_training_args_accept_overwrite_output_dir_flag() -> Non
     )
 
     assert args.overwrite_output_dir is True
+
+
+def test_psilora_training_args_accept_new_runtime_knobs() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+            "--psilora_rank_multiplier",
+            "2.5",
+            "--scaled_psilora_momentum_mode",
+            "fista",
+            "--psilora_scale_lmbd_with_lr",
+            "false",
+            "--lora_pro_eps",
+            "1e-7",
+        ]
+    )
+
+    assert args.psilora_rank_multiplier == 2.5
+    assert args.scaled_psilora_momentum_mode == "fista"
+    assert args.psilora_scale_lmbd_with_lr is False
+    assert args.lora_pro_eps == 1e-7
+
+
+def test_resolve_psilora_hyperparams_prefers_legacy_rank_alias_when_present() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+            "--psilora_rank_multiplier",
+            "2.0",
+            "--psilora_rank_mult",
+            "4.0",
+        ]
+    )
+    resolved = resolve_psilora_hyperparams(args)
+    assert resolved.rank_multiplier == 4.0

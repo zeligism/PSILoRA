@@ -7,4 +7,5 @@ optimizer:
   momentum: ${momentum}
   lmbd: ${psilora_lmbd}
   lookahead_iters: ${psilora_iters}
-  rank_multiplier: ${psilora_rank_mult}
+  rank_multiplier: ${psilora_rank_multiplier}
+  scale_lmbd_with_lr: ${psilora_scale_lmbd_with_lr}

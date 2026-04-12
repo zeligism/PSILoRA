@@ -326,6 +326,12 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_ATOL,
         help=f"Absolute tolerance for numeric and tensor comparisons. Defaults to {DEFAULT_ATOL}.",
     )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Seed used for runner commands and deterministic environment setup. Defaults to {DEFAULT_SEED}.",
+    )
     return parser.parse_args()
 
 
@@ -351,7 +357,7 @@ def main() -> int:
         assets = prepare_assets(work_dir)
         prepare_baseline_worktree(repo_root, baseline_repo, args.baseline_ref)
 
-        env = build_runner_env()
+        env = build_runner_env(args.seed)
         runs_dir = work_dir / "runs"
         for case_name in selected_cases:
             spec = CASE_SPECS[case_name]
@@ -362,6 +368,7 @@ def main() -> int:
                 assets=assets,
                 runs_dir=runs_dir,
                 env=env,
+                seed=args.seed,
                 rtol=args.rtol,
                 atol=args.atol,
             )
@@ -391,13 +398,13 @@ def parse_case_selection(raw_cases: list[str] | None) -> list[str]:
     return flattened
 
 
-def build_runner_env() -> dict[str, str]:
+def build_runner_env(seed: int = DEFAULT_SEED) -> dict[str, str]:
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ""
     env["TOKENIZERS_PARALLELISM"] = "false"
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
-    env["PYTHONHASHSEED"] = str(DEFAULT_SEED)
+    env["PYTHONHASHSEED"] = str(seed)
     return env
 
 
@@ -664,6 +671,7 @@ def run_and_compare_case(
     assets: AssetBundle,
     runs_dir: Path,
     env: dict[str, str],
+    seed: int,
     rtol: float,
     atol: float,
 ) -> dict[str, Any]:
@@ -673,8 +681,8 @@ def run_and_compare_case(
     remake_dir(baseline_output_dir)
     remake_dir(current_output_dir)
 
-    baseline_command = build_case_command(spec, baseline_output_dir, assets)
-    current_command = build_case_command(spec, current_output_dir, assets)
+    baseline_command = build_case_command(spec, baseline_output_dir, assets, seed=seed)
+    current_command = build_case_command(spec, current_output_dir, assets, seed=seed)
 
     baseline_run = execute_case(
         repo_root=baseline_repo,
@@ -729,20 +737,26 @@ def run_and_compare_case(
     return case_report
 
 
-def build_case_command(spec: CaseSpec, output_dir: Path, assets: AssetBundle) -> list[str]:
+def build_case_command(
+    spec: CaseSpec,
+    output_dir: Path,
+    assets: AssetBundle,
+    *,
+    seed: int = DEFAULT_SEED,
+) -> list[str]:
     if spec.runner == "glue":
-        command = build_glue_command(output_dir, assets)
+        command = build_glue_command(output_dir, assets, seed=seed)
     elif spec.runner == "clm":
-        command = build_clm_command(output_dir, assets)
+        command = build_clm_command(output_dir, assets, seed=seed)
     elif spec.runner == "seq2seq":
-        command = build_seq2seq_command(output_dir, assets)
+        command = build_seq2seq_command(output_dir, assets, seed=seed)
     else:
         raise ValueError(f"Unsupported runner '{spec.runner}'.")
     command.extend(spec.extra_args)
     return command
 
 
-def build_glue_command(output_dir: Path, assets: AssetBundle) -> list[str]:
+def build_glue_command(output_dir: Path, assets: AssetBundle, *, seed: int = DEFAULT_SEED) -> list[str]:
     return [
         sys.executable,
         "src/run_glue.py",
@@ -778,13 +792,13 @@ def build_glue_command(output_dir: Path, assets: AssetBundle) -> list[str]:
         "--dataloader_num_workers",
         "0",
         "--seed",
-        str(DEFAULT_SEED),
+        str(seed),
         "--output_dir",
         str(output_dir),
     ]
 
 
-def build_clm_command(output_dir: Path, assets: AssetBundle) -> list[str]:
+def build_clm_command(output_dir: Path, assets: AssetBundle, *, seed: int = DEFAULT_SEED) -> list[str]:
     return [
         sys.executable,
         "src/run_clm.py",
@@ -820,13 +834,13 @@ def build_clm_command(output_dir: Path, assets: AssetBundle) -> list[str]:
         "--dataloader_num_workers",
         "0",
         "--seed",
-        str(DEFAULT_SEED),
+        str(seed),
         "--output_dir",
         str(output_dir),
     ]
 
 
-def build_seq2seq_command(output_dir: Path, assets: AssetBundle) -> list[str]:
+def build_seq2seq_command(output_dir: Path, assets: AssetBundle, *, seed: int = DEFAULT_SEED) -> list[str]:
     return [
         sys.executable,
         "src/run_seq2seq_qa.py",
@@ -872,7 +886,7 @@ def build_seq2seq_command(output_dir: Path, assets: AssetBundle) -> list[str]:
         "--dataloader_num_workers",
         "0",
         "--seed",
-        str(DEFAULT_SEED),
+        str(seed),
         "--output_dir",
         str(output_dir),
     ]

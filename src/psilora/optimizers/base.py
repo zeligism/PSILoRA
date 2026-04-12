@@ -8,7 +8,7 @@ import torch.optim as optim
 from ..lora_access import get_lora_weights as resolve_lora_weights
 from ..lora_access import is_lora_module
 from ..utils import low_rank_sum
-from .common import INV_FREE, PSILORA_MODULE_KEY, logger
+from .common import PSILORA_MODULE_KEY, logger
 
 
 class PSILoraOptimizerBase(optim.Optimizer):
@@ -190,7 +190,11 @@ class PSILoraOptimizerBase(optim.Optimizer):
                             # ratio=self.grad_compression_ratio,
                             lorsum_args={
                                 "num_iters": self.defaults["lookahead_iters"],
-                                "lmbd": self.defaults["lr"] * self.defaults["lmbd"],
+                                "lmbd": (
+                                    self.defaults["lr"] * self.defaults["lmbd"]
+                                    if self.defaults.get("scale_lmbd_with_lr", True)
+                                    else self.defaults["lmbd"]
+                                ),
                             },
                             method=self.grad_compression_method,
                         )
@@ -206,7 +210,9 @@ class PSILoraOptimizerBase(optim.Optimizer):
         return vector
 
     @staticmethod
-    def _compress_grad_factors(input, grad_output, ratio=0.5, lorsum_args={}, method="none"):
+    def _compress_grad_factors(input, grad_output, ratio=0.5, lorsum_args=None, method="none"):
+        if lorsum_args is None:
+            lorsum_args = {}
         assert method in [
             "lorsum", "sample_idx", "sketch", "sketch_centered", "none"
         ], f"Unknown compression method: {method}"
@@ -218,7 +224,6 @@ class PSILoraOptimizerBase(optim.Optimizer):
                     (input[compressed_len:, :], grad_output[compressed_len:, :].T),
                 ),
                 coefficients=(1.0, 1.0),
-                inv_free=INV_FREE,
                 **lorsum_args
             )
             return input, grad_output_T.T
@@ -305,7 +310,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 lora_total_norm_square += weight_in.grad.square().sum().item()
             if weight_out.grad is not None:
                 lora_total_norm_square += weight_out.grad.square().sum().item()
-            # if group["step"] % SCALED_PSILORA_LOG_FREQ == 0:
+            # Optional debug logging hook can be added here if needed.
             #     logger.info(f"[Clipping] step={group['step']:d} module={name}, input_cov={input_cov.mean():.3e}, grad_output_cov={grad_output_cov.mean():.3e}, norm={torch.sum(input_cov * grad_output_cov).sqrt().item():.3e}, total_norm={total_norm_square ** 0.5:.3e}")
         # Compute norm of other parameters as normal
         for name, param in self.other_parameters.items():
@@ -322,7 +327,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
         lora_clip_coef = max_grad_norm / (lora_total_norm + 1e-6)
         lora_clip_coef = min(lora_clip_coef, 1.0)
 
-        # if group["step"] % SCALED_PSILORA_LOG_FREQ == 0:
+        # Optional debug logging hook can be added here if needed.
         #     logger.info(f"[Clipping] step={group['step']:d}, clip_coef={clip_coef:.3e}, lora_clip_coef={lora_clip_coef:.3e} (total_norm={total_norm:.3e}, lora_total_norm={lora_total_norm:.3e}), max_grad_norm={max_grad_norm:.3e}")
 
         if use_lora_norm:

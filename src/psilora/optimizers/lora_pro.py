@@ -6,7 +6,7 @@ import torch.nn as nn
 from ..lora_access import resolve_adapter_name
 from ..utils import safe_inv
 from .base import PSILoraOptimizerBase
-from .common import LORA_PRO_EPS, logger
+from .common import logger
 
 
 # ================================================================
@@ -48,7 +48,7 @@ class LoRAProOptimizerBase(PSILoraOptimizerBase):
         return scaling
 
     @staticmethod
-    def _regularized_inverse(matrix: torch.Tensor, eps: float = LORA_PRO_EPS) -> torch.Tensor:
+    def _regularized_inverse(matrix: torch.Tensor, eps: float) -> torch.Tensor:
         eye = torch.eye(matrix.shape[0], dtype=matrix.dtype, device=matrix.device)
         return safe_inv(matrix + eye.mul(eps))
 
@@ -74,6 +74,7 @@ class LoRAProOptimizerBase(PSILoraOptimizerBase):
         scaling: float,
         *,
         solve_x: bool,
+        lora_pro_eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         weight_in_fp32 = weight_in.detach().to(torch.float32)
         weight_out_fp32 = weight_out.detach().to(torch.float32)
@@ -83,8 +84,8 @@ class LoRAProOptimizerBase(PSILoraOptimizerBase):
         scale_sq = float(scaling) ** 2
         gram_out = weight_out_fp32.T @ weight_out_fp32
         gram_in = weight_in_fp32 @ weight_in_fp32.T
-        gram_out_inv = cls._regularized_inverse(gram_out)
-        gram_in_inv = cls._regularized_inverse(gram_in)
+        gram_out_inv = cls._regularized_inverse(gram_out, lora_pro_eps)
+        gram_in_inv = cls._regularized_inverse(gram_in, lora_pro_eps)
 
         grad_in = gram_out_inv @ grad_in_lora_fp32
         grad_in.mul_(1.0 / scale_sq)
@@ -97,8 +98,8 @@ class LoRAProOptimizerBase(PSILoraOptimizerBase):
             eye_r = torch.eye(gram_out.shape[0], dtype=gram_out.dtype, device=gram_out.device)
             rhs = -(gram_out_inv @ grad_in_lora_fp32 @ weight_in_fp32.T) / scale_sq
             matrix_x = cls._solve_sylvester(
-                gram_out + eye_r.mul(LORA_PRO_EPS),
-                gram_in + eye_r.mul(LORA_PRO_EPS),
+                gram_out + eye_r.mul(lora_pro_eps),
+                gram_in + eye_r.mul(lora_pro_eps),
                 rhs,
             )
             grad_in.add_(matrix_x @ weight_in_fp32)
@@ -114,6 +115,7 @@ class LoRAProOptimizerBase(PSILoraOptimizerBase):
         weight_out: torch.Tensor,
         full_grad: torch.Tensor,
         scaling: float,
+        lora_pro_eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         weight_in_fp32 = weight_in.detach().to(torch.float32)
         weight_out_fp32 = weight_out.detach().to(torch.float32)
@@ -127,10 +129,11 @@ class LoRAProOptimizerBase(PSILoraOptimizerBase):
             grad_out_lora,
             scaling,
             solve_x=True,
+            lora_pro_eps=lora_pro_eps,
         )
         return grad_in, grad_out
 
-    def _clip_lora_pro_grads_(self, max_grad_norm: float) -> float:
+    def _clip_lora_pro_grads_(self, max_grad_norm: float, *, lora_pro_eps: float) -> float:
         if max_grad_norm <= 0.0:
             return 1.0
 
@@ -148,6 +151,7 @@ class LoRAProOptimizerBase(PSILoraOptimizerBase):
                 weight_out.grad,
                 scaling,
                 solve_x=False,
+                lora_pro_eps=lora_pro_eps,
             )
             total_norm_square += equivalent_grad.square().sum().item()
 
@@ -187,6 +191,7 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
         dampening: float = 0.0,
         weight_decay: float = 0.0,
         max_grad_norm: float = 0.0,
+        lora_pro_eps: float = 1e-8,
     ) -> None:
 
         defaults = dict(
@@ -195,6 +200,7 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
             dampening=dampening,
             weight_decay=weight_decay,
             max_grad_norm=max_grad_norm,
+            lora_pro_eps=lora_pro_eps,
         )
         super().__init__(params, defaults, model_context=model_context)
 
@@ -211,12 +217,13 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
         dampening = group["dampening"]
         weight_decay = group["weight_decay"]
         max_grad_norm = group["max_grad_norm"]
+        lora_pro_eps = group["lora_pro_eps"]
 
         if weight_decay > 0.0:
             raise ValueError("LoRA-Pro currently requires `weight_decay == 0.0` on the HF adapter-only path.")
 
         if max_grad_norm > 0.0:
-            self._clip_lora_pro_grads_(max_grad_norm)
+            self._clip_lora_pro_grads_(max_grad_norm, lora_pro_eps=lora_pro_eps)
 
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self.get_lora_weights(module)
@@ -237,6 +244,7 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
                     weight_out.grad,
                     scaling,
                     solve_x=False,
+                    lora_pro_eps=lora_pro_eps,
                 )
                 pstate = self.state[weight_in]
                 if "lora_pro_full_momentum" not in pstate:
@@ -248,6 +256,7 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
                     weight_out,
                     pstate["lora_pro_full_momentum"],
                     scaling,
+                    lora_pro_eps=lora_pro_eps,
                 )
             else:
                 grad_in, grad_out, _ = self._adjust_lora_grads(
@@ -257,6 +266,7 @@ class SGDWithLoRAPro(LoRAProOptimizerBase):
                     weight_out.grad,
                     scaling,
                     solve_x=True,
+                    lora_pro_eps=lora_pro_eps,
                 )
 
             grad_in = grad_in.to(device=weight_in.device, dtype=weight_in.dtype)
@@ -283,6 +293,7 @@ class AdamWWithLoRAPro(LoRAProOptimizerBase):
         eps: float = 1e-8,
         weight_decay: float = 0.0,
         max_grad_norm: float = 0.0,
+        lora_pro_eps: float = 1e-8,
     ) -> None:
 
         defaults = dict(
@@ -291,6 +302,7 @@ class AdamWWithLoRAPro(LoRAProOptimizerBase):
             eps=eps,
             weight_decay=weight_decay,
             max_grad_norm=max_grad_norm,
+            lora_pro_eps=lora_pro_eps,
         )
         super().__init__(params, defaults, model_context=model_context)
 
@@ -307,12 +319,13 @@ class AdamWWithLoRAPro(LoRAProOptimizerBase):
         eps = group["eps"]
         weight_decay = group["weight_decay"]
         max_grad_norm = group["max_grad_norm"]
+        lora_pro_eps = group["lora_pro_eps"]
 
         if weight_decay > 0.0:
             raise ValueError("LoRA-Pro currently requires `weight_decay == 0.0` on the HF adapter-only path.")
 
         if max_grad_norm > 0.0:
-            self._clip_lora_pro_grads_(max_grad_norm)
+            self._clip_lora_pro_grads_(max_grad_norm, lora_pro_eps=lora_pro_eps)
 
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self.get_lora_weights(module)
@@ -331,6 +344,7 @@ class AdamWWithLoRAPro(LoRAProOptimizerBase):
                 weight_out.grad,
                 scaling,
                 solve_x=False,
+                lora_pro_eps=lora_pro_eps,
             )
 
             pstate = self.state[weight_in]
@@ -356,6 +370,7 @@ class AdamWWithLoRAPro(LoRAProOptimizerBase):
                 weight_out,
                 full_adam_grad,
                 scaling,
+                lora_pro_eps=lora_pro_eps,
             )
             grad_in = grad_in.to(device=weight_in.device, dtype=weight_in.dtype)
             grad_out = grad_out.to(device=weight_out.device, dtype=weight_out.dtype)

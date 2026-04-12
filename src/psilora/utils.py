@@ -1,7 +1,6 @@
 import torch
 import torch.distributed as dist
 
-DEBUG = False
 _PRINTED_MSGS = set()
 
 LORSUM_DTYPE = torch.float32
@@ -41,21 +40,18 @@ def safe_inv(matrix, eps=1e-8):
     return matrix_inv
 
 
-def _solve(A: torch.Tensor, B: torch.Tensor, inv_free: bool = True, eps: float = 1e-6) -> torch.Tensor:
-    if inv_free:
-        n = A.shape[-1]
-        I = torch.eye(n).to(A)
-        L, info = torch.linalg.cholesky_ex(A + I.mul(eps))
-        if int(info) == 0:
-            return torch.cholesky_solve(B, L)
-        # Fallback
-        return torch.linalg.solve(A, B)
-    
-    return torch.linalg.inv(A) @ B
+def _solve(A: torch.Tensor, B: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    n = A.shape[-1]
+    I = torch.eye(n).to(A)
+    L, info = torch.linalg.cholesky_ex(A + I.mul(eps))
+    if int(info) == 0:
+        return torch.cholesky_solve(B, L)
+    # Fallback
+    return torch.linalg.solve(A, B)
 
 
-def _solve_sqrt(A: torch.Tensor, B: torch.Tensor, inv_free: bool) -> torch.Tensor:
-    return _solve(sqrtm_newton_schulz(A), B, inv_free=inv_free)
+def _solve_sqrt(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return _solve(sqrtm_newton_schulz(A), B)
 
 
 # @torch.jit.script
@@ -104,7 +100,6 @@ def precond_lora_grad_(
     lmbd: float = 0.0,
     lmbd_in: float = 0.0,  # TODO: remove
     lmbd_out: float = 0.0,  # TODO: remove
-    inv_free: bool = True,
 ) -> None:
 
     # Handle choice of weight decay param
@@ -117,13 +112,11 @@ def precond_lora_grad_(
         weight_in.grad = _solve(
             weight_out.T @ weight_out + eye_r.mul(lmbd_in),
             weight_in.grad,
-            inv_free=inv_free
         )
     if weight_out.grad is not None:
         weight_out.grad = _solve(
             weight_in @ weight_in.T + eye_r.mul(lmbd_out),
             weight_out.grad.T,
-            inv_free=inv_free
         ).T
 
 
@@ -137,7 +130,6 @@ def low_rank_sum(
     lmbd_in: float = 0.0,  # TODO: remove
     lmbd_out: float = 0.0,  # TODO: remove
     tol: float = 0.0,  # TODO: test
-    inv_free: bool = True,
     is_prox: bool = True,
     normalize_coefficients: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -185,7 +177,7 @@ def low_rank_sum(
             sum_in = weight_in.mul(lmbd_in if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_in.add_((weight_out_t.T @ factor_out) @ factor_in, alpha=coeff)
-            weight_in_sol = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in), sum_in, inv_free=inv_free)
+            weight_in_sol = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in), sum_in)
             if alternating:
                 weight_in_t = weight_in_sol
 
@@ -194,7 +186,7 @@ def low_rank_sum(
             sum_out = weight_out.mul(lmbd_out if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_out.add_(factor_out @ (factor_in @ weight_in_t.T), alpha=coeff)
-            weight_out_sol = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(lmbd_out), sum_out.T, inv_free=inv_free).T
+            weight_out_sol = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(lmbd_out), sum_out.T).T
             if alternating:
                 weight_out_t = weight_out_sol
 
@@ -220,7 +212,6 @@ def scaled_low_rank_sum(
     start_turn: str = "in",
     num_iters: int = 1,
     lmbd: float = 0.0,
-    inv_free: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     factor_in: (r, n)
@@ -267,8 +258,8 @@ def scaled_low_rank_sum(
     else:
         pfactors = [
             (
-                _solve(metric_in, factor_in.T, inv_free=inv_free).T,
-                _solve(metric_out, factor_out, inv_free=inv_free),
+                _solve(metric_in, factor_in.T).T,
+                _solve(metric_out, factor_out),
             )
             for factor_in, factor_out in factors[1:]
         ]
@@ -297,7 +288,6 @@ def scaled_low_rank_sum(
             weight_in_out = _solve(
                 sweight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in),
                 pivot,
-                inv_free=inv_free
             )
             if alternating:
                 weight_in_t = weight_in_out
@@ -322,7 +312,6 @@ def scaled_low_rank_sum(
             weight_out_out = _solve(
                 weight_in_t @ sweight_in_t.T + eye_r.mul(lmbd_out),
                 pivot.T,
-                inv_free=inv_free
             ).T
             weight_out_t = weight_out_out
 
@@ -339,7 +328,6 @@ def _scaled_low_rank_sum_debug(
     num_iters: int = 1,
     lmbd: float = 0.0,
     min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled PSI-LoRA
-    inv_free: bool = True,
     sqrt: bool = False,
     return_grads: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -381,8 +369,8 @@ def _scaled_low_rank_sum_debug(
         else:
             pfactors = [
                 (
-                    _solve(metric_in, factor_in.T, inv_free=inv_free).T,
-                    _solve(metric_out, factor_out, inv_free=inv_free),
+                    _solve(metric_in, factor_in.T).T,
+                    _solve(metric_out, factor_out),
                 )
                 for factor_in, factor_out in factors[1:]
             ]
@@ -441,12 +429,10 @@ def _scaled_low_rank_sum_debug(
             weight_in_out = _solve(
                 sweight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in),
                 pivot,
-                inv_free=inv_free
             )
             grad_in = _solve(
                 sweight_out_t.T @ weight_out_t + eye_r.mul(lmbd_in),
                 grad_in,
-                inv_free=inv_free
             )
             weight_in_proj = weight_in_out - grad_in
             if alternating:
@@ -476,12 +462,10 @@ def _scaled_low_rank_sum_debug(
             weight_out_out = _solve(
                 weight_in_t @ sweight_in_t.T + eye_r.mul(lmbd_out),
                 pivot.T,
-                inv_free=inv_free
             ).T
             grad_out = _solve(
                 weight_in_t @ sweight_in_t.T + eye_r.mul(lmbd_out),
                 grad_out.T,
-                inv_free=inv_free
             ).T
             weight_out_proj = weight_out_out - grad_out
             weight_out_t = weight_out_out

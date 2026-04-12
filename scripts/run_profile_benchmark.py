@@ -23,12 +23,12 @@ for candidate in (REPO_ROOT, SRC_ROOT, SCRIPT_ROOT):
 from check_hf_refactor_parity import build_glue_command, prepare_assets
 
 
-METHODS = ("full", "lora", "svdlora", "psilora", "scaled_psilora")
-FALLBACK_STEP_PATTERN = re.compile(r"Fallback .* step", flags=re.IGNORECASE)
+DEFAULT_METHODS = ("full", "lora", "svdlora", "psilora", "scaled_psilora")
+DEFAULT_FALLBACK_PATTERN = r"Fallback .* step"
 
 
-def count_fallback_step_messages(text: str) -> int:
-    return len(FALLBACK_STEP_PATTERN.findall(text))
+def count_fallback_step_messages(text: str, fallback_pattern: re.Pattern[str]) -> int:
+    return len(fallback_pattern.findall(text))
 
 
 def _last_nonempty_line(text: str) -> str:
@@ -47,6 +47,27 @@ class BenchmarkCase:
     case_dir: Path
 
 
+def _normalize_methods(raw_methods: list[str]) -> list[str]:
+    flattened: list[str] = []
+    for item in raw_methods:
+        flattened.extend(part.strip() for part in item.split(",") if part.strip())
+
+    if not flattened:
+        return list(DEFAULT_METHODS)
+
+    unknown = sorted(set(flattened) - set(DEFAULT_METHODS))
+    if unknown:
+        raise ValueError(f"Unsupported methods: {', '.join(unknown)}")
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for method in flattened:
+        if method not in seen:
+            deduped.append(method)
+            seen.add(method)
+    return deduped
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run toy + GLUE runtime profiling benchmark matrix.")
     parser.add_argument(
@@ -59,8 +80,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-steps", type=int, default=1, help="Warmup steps excluded from timing means.")
     parser.add_argument("--measured-steps", type=int, default=2, help="Measured training steps per benchmark case.")
     parser.add_argument("--trace-steps", type=int, default=0, help="Optional active trace steps per case.")
+    parser.add_argument(
+        "--methods",
+        nargs="*",
+        default=list(DEFAULT_METHODS),
+        help="Benchmark methods to run. Supports repeated values or comma-separated lists.",
+    )
+    parser.add_argument(
+        "--fallback-pattern",
+        default=DEFAULT_FALLBACK_PATTERN,
+        help="Regex used to detect fallback-step warnings in command stdout/stderr.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print generated commands without executing them.")
-    return parser.parse_args()
+    args = parser.parse_args()
+    try:
+        args.methods = _normalize_methods(args.methods)
+    except ValueError as err:
+        parser.error(str(err))
+    return args
 
 
 def _set_or_append_arg(command: list[str], flag: str, value: str) -> list[str]:
@@ -195,7 +232,7 @@ def build_toy_cases(args: argparse.Namespace) -> list[BenchmarkCase]:
     total_steps = max(1, args.warmup_steps + args.measured_steps)
     cases: list[BenchmarkCase] = []
 
-    for method in METHODS:
+    for method in args.methods:
         case_dir = args.output_root / "toy" / method
         profile_json, profile_csv, trace_dir = _profile_paths(case_dir)
         command = [
@@ -239,7 +276,7 @@ def build_hf_glue_cases(args: argparse.Namespace) -> list[BenchmarkCase]:
         assets = prepare_assets(args.output_root)
 
     cases: list[BenchmarkCase] = []
-    for method in METHODS:
+    for method in args.methods:
         case_dir = args.output_root / "hf_glue" / method
         profile_json, profile_csv, trace_dir = _profile_paths(case_dir)
 
@@ -270,7 +307,7 @@ def build_hf_glue_cases(args: argparse.Namespace) -> list[BenchmarkCase]:
     return cases
 
 
-def run_case(case: BenchmarkCase) -> dict[str, Any]:
+def run_case(case: BenchmarkCase, *, fallback_pattern: re.Pattern[str]) -> dict[str, Any]:
     case.case_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = case.case_dir / "stdout.log"
     stderr_path = case.case_dir / "stderr.log"
@@ -301,7 +338,10 @@ def run_case(case: BenchmarkCase) -> dict[str, Any]:
     else:
         profile_error = "missing profile.json"
 
-    fallback_regex_count = count_fallback_step_messages((completed.stdout or "") + "\n" + (completed.stderr or ""))
+    fallback_regex_count = count_fallback_step_messages(
+        (completed.stdout or "") + "\n" + (completed.stderr or ""),
+        fallback_pattern,
+    )
 
     status = "ok"
     failures: list[str] = []
@@ -381,6 +421,11 @@ def write_aggregate_reports(output_root: Path, case_reports: list[dict[str, Any]
 
 def main() -> int:
     args = parse_args()
+    try:
+        fallback_pattern = re.compile(args.fallback_pattern, flags=re.IGNORECASE)
+    except re.error as err:
+        print(f"Invalid --fallback-pattern regex: {err}", file=sys.stderr)
+        return 2
 
     if not args.dry_run:
         try:
@@ -401,7 +446,7 @@ def main() -> int:
 
     reports: list[dict[str, Any]] = []
     for case in cases:
-        report = run_case(case)
+        report = run_case(case, fallback_pattern=fallback_pattern)
         reports.append(report)
         status = report["status"]
         print(f"[{case.suite}:{case.method}] status={status}")

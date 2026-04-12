@@ -62,7 +62,6 @@ def test_psilora_step_matches_explicit_low_rank_sum_update() -> None:
         coefficients=(1.0, -lr * (1.0 - dampening)),
         num_iters=optimizer.defaults["lookahead_iters"],
         lmbd=lr * optimizer.defaults["lmbd"],
-        inv_free=True,
     )
 
     optimizer.step()
@@ -111,7 +110,6 @@ def test_psilora_step_matches_expected_update_with_gradient_clipping() -> None:
         coefficients=(1.0, -lr * (1.0 - dampening) * clip_coef),
         num_iters=optimizer.defaults["lookahead_iters"],
         lmbd=lr * optimizer.defaults["lmbd"],
-        inv_free=True,
     )
 
     optimizer.step()
@@ -139,7 +137,6 @@ def test_low_rank_sum_does_not_mutate_input_factors() -> None:
         coefficients=(1.0, -0.1),
         num_iters=2,
         lmbd=1e-2,
-        inv_free=True,
     )
 
     assert torch.allclose(weight_in, before[0], atol=0.0, rtol=0.0)
@@ -347,3 +344,45 @@ def test_psilora_and_psilora_proj_match_when_momentum_is_disabled() -> None:
     assert torch.allclose(model_psilora.lora_B, model_proj.lora_B, atol=1e-6, rtol=0.0)
     assert optimizer_psilora.fallback_step_count == 0
     assert optimizer_proj.fallback_step_count == 0
+
+
+def test_psilora_rank_multiplier_controls_momentum_buffer_rank() -> None:
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    optimizer = PSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.05,
+        lookahead_iters=0,
+        lmbd=1e-2,
+        momentum=0.0,
+        rank_multiplier=4.0,
+    )
+
+    expected_rank = max(1, round(model.lora_A.shape[0] * 4.0))
+    momentum_in = optimizer.state[model.lora_A]["momentum_factor"]
+    momentum_out = optimizer.state[model.lora_B]["momentum_factor"]
+    assert momentum_in.shape[0] == expected_rank
+    assert momentum_out.shape[1] == expected_rank
+
+
+def test_scaled_psilora_rank_multiplier_controls_momentum_buffer_rank() -> None:
+    model = LoRALinear(in_features=5, out_features=4, rank=3, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        lmbd=1e-2,
+        betas=(0.9, 0.99),
+        damping=0.1,
+        metric_type="diagonal",
+        rank_multiplier=2.0,
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    expected_rank = max(1, round(model.lora_A.shape[0] * 2.0))
+    momentum_in = optimizer.state[model.lora_A]["momentum_factor"]
+    momentum_out = optimizer.state[model.lora_B]["momentum_factor"]
+    assert momentum_in.shape[0] == expected_rank
+    assert momentum_out.shape[1] == expected_rank

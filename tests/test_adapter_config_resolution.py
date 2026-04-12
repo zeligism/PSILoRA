@@ -25,6 +25,11 @@ def _make_training_args(**overrides):
         lora_rank=8,
         lora_alpha=16.0,
         psilora_lookahead_iters=1,
+        psilora_rank_multiplier=1.0,
+        psilora_rank_mult=None,
+        psilora_scale_lmbd_with_lr=True,
+        scaled_psilora_momentum_mode="normal",
+        lora_pro_eps=1e-8,
         learning_rate_for_non_lora=1e-4,
         psilora_metric_power=0.5,
         profile_warmup_steps=0,
@@ -138,3 +143,48 @@ def test_resolve_psilora_hyperparams_uses_canonical_fields_only() -> None:
     assert resolved.lmbd == pytest.approx(3e-2)
     assert resolved.lookahead_iters == 4
     assert resolved.metric_power == pytest.approx(0.25)
+
+
+def test_resolve_psilora_hyperparams_maps_rank_alias_and_new_runtime_knobs() -> None:
+    args = _make_training_args(
+        psilora_rank_multiplier=2.0,
+        psilora_rank_mult=3.0,
+        psilora_scale_lmbd_with_lr=False,
+        scaled_psilora_momentum_mode="FISTA",
+        lora_pro_eps=1e-6,
+    )
+    resolved = resolve_psilora_hyperparams(args)
+    assert resolved.rank_multiplier == pytest.approx(3.0)
+    assert resolved.scale_lmbd_with_lr is False
+    assert resolved.scaled_momentum_mode == "fista"
+    assert resolved.lora_pro_eps == pytest.approx(1e-6)
+
+
+def test_validate_adapter_flags_rejects_invalid_runtime_knobs() -> None:
+    with pytest.raises(ValueError, match="psilora_rank_multiplier"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="psilora",
+                psilora_rank_multiplier=0.0,
+            )
+        )
+
+    with pytest.raises(ValueError, match="scaled_psilora_momentum_mode"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="psilora",
+                scaled_psilora_momentum_mode="bad_mode",
+            )
+        )
+
+def test_validate_adapter_flags_rejects_non_positive_lora_pro_eps() -> None:
+    with pytest.raises(ValueError, match="lora_pro_eps"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="lora_pro",
+                lora_pro_eps=0.0,
+            )
+        )
