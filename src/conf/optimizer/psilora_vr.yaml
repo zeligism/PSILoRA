@@ -1,8 +1,8 @@
 # This optimizer requires a closure
-name: oplora_vr
+name: psilora_vr
 
 optimizer:
-  _target_: src.oplora.optimizers.experimental.PSILoraOptimizerVR
+  _target_: src.psilora.optimizers.experimental.PSILoraOptimizerVR
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}

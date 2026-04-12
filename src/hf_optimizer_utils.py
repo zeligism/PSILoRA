@@ -1,6 +1,6 @@
 import logging
 
-from oplora.optimizers import (
+from psilora.optimizers import (
     AdamWWithLoRAPro,
     AdamWWithPreconditionedLora,
     PSILoraOptimizer,
@@ -10,7 +10,7 @@ from oplora.optimizers import (
     SGDWithPreconditionedLora,
     ScaledPSILoraOptimizer,
 )
-from oplora_training_args import (
+from psilora_training_args import (
     is_sgd_optimizer,
     resolve_adapter_config,
     resolve_psilora_hyperparams,

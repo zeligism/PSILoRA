@@ -338,7 +338,7 @@ def _scaled_low_rank_sum_debug(
     start_turn: str = "in",
     num_iters: int = 1,
     lmbd: float = 0.0,
-    min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled oplora
+    min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled PSI-LoRA
     inv_free: bool = True,
     sqrt: bool = False,
     return_grads: bool = False,

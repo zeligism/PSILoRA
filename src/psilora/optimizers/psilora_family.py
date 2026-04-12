@@ -16,7 +16,7 @@ from .common import (
 
 
 # ================================================================
-# ====================== OPLoRA Optimizers ======================
+# ====================== PSI-LoRA Optimizers ======================
 # ================================================================
 
 
@@ -100,7 +100,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         if max_grad_norm > 0.0:
             clip_coef = self.clip_grads_(max_grad_norm)
 
-        # OPLoRA + momentum step
+        # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
             # Get (and clear out) input and grad_output
             key = getattr(module, PSILORA_MODULE_KEY, name)
@@ -332,7 +332,7 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         if max_grad_norm > 0.0:
             clip_coef = self.clip_grads_(max_grad_norm)
 
-        # OPLoRA + momentum step
+        # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
             key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.pop(key, None)
@@ -414,7 +414,3 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         # Apply
         weight_in.sub_(proj_buf_in, alpha=lr * momentum)
         weight_out.sub_(proj_buf_out, alpha=lr * momentum)
-
-
-OPLoraOptimizer = PSILoraOptimizer
-OPLoraOptimizerProj = PSILoraOptimizerProj

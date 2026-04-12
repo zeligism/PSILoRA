@@ -1,6 +1,6 @@
 name: sgd_precond_lora
 optimizer:
-  _target_: src.oplora.optimizers.preconditioned.SGDWithPreconditionedLora
+  _target_: src.psilora.optimizers.preconditioned.SGDWithPreconditionedLora
   _partial_: True
   lmbd: ${psilora_lmbd}
   lr: ${lr}

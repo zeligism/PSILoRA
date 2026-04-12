@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from oplora.lora_access import (
+from psilora.lora_access import (
     get_base_weight,
     get_lora_weights,
     is_lora_module,

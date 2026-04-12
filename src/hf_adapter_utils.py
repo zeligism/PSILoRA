@@ -5,7 +5,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import TrainerCallback
 
 from lora_one_for_hf import initialize_lora_one
-from oplora_training_args import resolve_adapter_config
+from psilora_training_args import resolve_adapter_config
 
 try:
     from runtime_profiler import RuntimeProfiler

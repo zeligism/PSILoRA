@@ -50,7 +50,7 @@ from hf_adapter_utils import (
     wrap_hf_model_with_lora,
 )
 from hf_optimizer_utils import build_hf_optimizer_cls_and_kwargs
-from oplora_training_args import (
+from psilora_training_args import (
     PSILoRASeq2SeqTrainingArguments,
     reject_legacy_adapter_cli_flags,
     validate_adapter_flags,

@@ -14,7 +14,7 @@ from .common import (
 
 
 # ============================================================================
-# ====================== Experimental OPLoRA Optimizers ======================
+# ====================== Experimental PSI-LoRA Optimizers ======================
 # ============================================================================
 
 
@@ -78,7 +78,7 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         if max_grad_norm > 0.0:
             clip_coef = self.clip_grads_(max_grad_norm)
 
-        # OPLoRA + momentum step
+        # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
             key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.pop(key, None)
@@ -368,7 +368,3 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
                 raise ValueError(f"Unknown variance reduction type: {group['which_vr']}")
 
         return loss
-
-
-OPLoraOptimizerFISTA = PSILoraOptimizerFISTA
-OPLoraOptimizerVR = PSILoraOptimizerVR

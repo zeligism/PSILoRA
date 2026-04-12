@@ -9,8 +9,8 @@ from .common import (
     LR_LMBD,
     PSILORA_MODULE_KEY,
     RANK_MULTIPLIER,
-    SCALED_OPLORA_LOG_FREQ,
-    SCALED_OPLORA_MOMENTUM_MODE,
+    SCALED_PSILORA_LOG_FREQ,
+    SCALED_PSILORA_MOMENTUM_MODE,
     _apply_matrix_metric_power,
     copy_update_and_maybe_shrink_,
     logger,
@@ -18,7 +18,7 @@ from .common import (
 
 
 # ================================================================
-# =================== Scaled OPLoRA Optimizers ===================
+# =================== Scaled PSI-LoRA Optimizers ===================
 # ================================================================
 
 
@@ -143,7 +143,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             #     "alpha": 0.0002,
             # }
 
-        # OPLoRA
+        # PSI-LoRA
         for name, module in self.lora_modules.items():
             key = getattr(module, PSILORA_MODULE_KEY, name)
             input = self.inputs.pop(key, None)
@@ -190,7 +190,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             lmbd = group["lr"] * self.defaults["lmbd"] if LR_LMBD else self.defaults["lmbd"]
             lmbd = max(lmbd, 1e-5)  # don't make it go too small
 
-            if SCALED_OPLORA_MOMENTUM_MODE == "fista":
+            if SCALED_PSILORA_MOMENTUM_MODE == "fista":
                 pstate_in = self.state[weight_in]
                 pstate_out = self.state[weight_out]
                 if "prev" not in pstate_in and "prev" not in pstate_out:
@@ -224,7 +224,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 pstate_out["prev"] = weight_out_proj.clone().detach()
                 weight_in.copy_(weight_in_heavyball)
                 weight_out.copy_(weight_out_heavyball)
-            elif SCALED_OPLORA_MOMENTUM_MODE == "naive":
+            elif SCALED_PSILORA_MOMENTUM_MODE == "naive":
                 if "momentum_buffer" not in self.state[weight_in]:
                     self.state[weight_in]["momentum_buffer"] = torch.zeros_like(weight_in)
                     self.state[weight_out]["momentum_buffer"] = torch.zeros_like(weight_out)
@@ -259,7 +259,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 # if beta1 > 0.0:
                 #     self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
             else:
-                # Scaled OPLoRA step
+                # Scaled PSI-LoRA step
                 buf_factor_in = self.state[weight_in]["momentum_factor"]
                 buf_factor_out = self.state[weight_out]["momentum_factor"]
                 weight_in_t, weight_out_t = scaled_low_rank_sum(
@@ -469,6 +469,3 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         )
         buf_factor_in.copy_(buf_factor_in_next)
         buf_factor_out.copy_(buf_factor_out_next)
-
-
-ScaledOPLoraOptimizer = ScaledPSILoraOptimizer

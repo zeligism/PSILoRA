@@ -305,7 +305,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 lora_total_norm_square += weight_in.grad.square().sum().item()
             if weight_out.grad is not None:
                 lora_total_norm_square += weight_out.grad.square().sum().item()
-            # if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
+            # if group["step"] % SCALED_PSILORA_LOG_FREQ == 0:
             #     logger.info(f"[Clipping] step={group['step']:d} module={name}, input_cov={input_cov.mean():.3e}, grad_output_cov={grad_output_cov.mean():.3e}, norm={torch.sum(input_cov * grad_output_cov).sqrt().item():.3e}, total_norm={total_norm_square ** 0.5:.3e}")
         # Compute norm of other parameters as normal
         for name, param in self.other_parameters.items():
@@ -322,7 +322,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
         lora_clip_coef = max_grad_norm / (lora_total_norm + 1e-6)
         lora_clip_coef = min(lora_clip_coef, 1.0)
 
-        # if group["step"] % SCALED_OPLORA_LOG_FREQ == 0:
+        # if group["step"] % SCALED_PSILORA_LOG_FREQ == 0:
         #     logger.info(f"[Clipping] step={group['step']:d}, clip_coef={clip_coef:.3e}, lora_clip_coef={lora_clip_coef:.3e} (total_norm={total_norm:.3e}, lora_total_norm={lora_total_norm:.3e}), max_grad_norm={max_grad_norm:.3e}")
 
         if use_lora_norm:
@@ -374,6 +374,3 @@ class PSILoraOptimizerBase(optim.Optimizer):
         if weight_decay > 0.0:
             param.sub_(param, alpha=lr * weight_decay)
         param.addcdiv_(exp_avg, denom, value=-step_size)
-
-
-OPLoraOptimizerBase = PSILoraOptimizerBase

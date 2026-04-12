@@ -1,7 +1,7 @@
 name: svdlora_fista
 
 optimizer:
-  _target_: src.oplora.svdlora_optimizers.SVDLoRAFISTA
+  _target_: src.psilora.svdlora_optimizers.SVDLoRAFISTA
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}

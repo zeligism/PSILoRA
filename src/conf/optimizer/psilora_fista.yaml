@@ -1,7 +1,7 @@
 name: psilora_fista
 
 optimizer:
-  _target_: src.oplora.optimizers.experimental.PSILoraOptimizerFISTA
+  _target_: src.psilora.optimizers.experimental.PSILoraOptimizerFISTA
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}

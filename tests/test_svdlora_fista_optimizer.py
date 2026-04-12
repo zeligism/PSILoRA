@@ -2,7 +2,7 @@ import math
 
 import torch
 
-from src.oplora.svdlora_optimizers import SVDLoRAFISTA
+from src.psilora.svdlora_optimizers import SVDLoRAFISTA
 
 
 def _scalar_param(value: float) -> torch.nn.Parameter:

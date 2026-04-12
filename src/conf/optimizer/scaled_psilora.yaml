@@ -1,7 +1,7 @@
 # python -m src.run task=linear method=lora optimizer=scaled_psilora num_epochs=300 lr=0.5 psilora_iters=16 psilora_betas="[0.75, 0.9]" psilora_damping=1
 name: scaled_psilora
 optimizer:
-  _target_: src.oplora.optimizers.scaled.ScaledPSILoraOptimizer
+  _target_: src.psilora.optimizers.scaled.ScaledPSILoraOptimizer
   _partial_: True
   lr: ${lr}
   lmbd: ${psilora_lmbd}

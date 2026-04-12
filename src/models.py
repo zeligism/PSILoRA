@@ -1,7 +1,7 @@
 import math
 import torch
 import torch.nn as nn
-from src.oplora.lora_access import get_lora_weights, is_lora_module
+from src.psilora.lora_access import get_lora_weights, is_lora_module
 from src.utils import init_seed
 
 

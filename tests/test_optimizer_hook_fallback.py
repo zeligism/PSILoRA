@@ -4,12 +4,12 @@ import pytest
 import torch
 
 from src.models import LoRALinear
-from src.oplora.optimizers import AdamWWithLoRAPro, OPLORA_MODULE_KEY, OPLoraOptimizer
+from src.psilora.optimizers import AdamWWithLoRAPro, PSILORA_MODULE_KEY, PSILoraOptimizer
 
 
-def _build_optimizer() -> tuple[LoRALinear, OPLoraOptimizer, str]:
+def _build_optimizer() -> tuple[LoRALinear, PSILoraOptimizer, str]:
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
-    optimizer = OPLoraOptimizer(
+    optimizer = PSILoraOptimizer(
         model.parameters(),
         model_context=model,
         lr=0.1,
@@ -17,7 +17,7 @@ def _build_optimizer() -> tuple[LoRALinear, OPLoraOptimizer, str]:
         lmbd=0.0,
         momentum=0.0,
     )
-    module_key = getattr(model, OPLORA_MODULE_KEY)
+    module_key = getattr(model, PSILORA_MODULE_KEY)
     return model, optimizer, module_key
 
 
@@ -99,7 +99,7 @@ def test_lora_pro_adamw_fallback_step_counter_increments_on_missing_grads() -> N
 
 def test_params_first_constructor_with_model_context_is_supported() -> None:
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
-    optimizer = OPLoraOptimizer(
+    optimizer = PSILoraOptimizer(
         model.parameters(),
         model_context=model,
         lr=0.1,
@@ -112,12 +112,12 @@ def test_params_first_constructor_with_model_context_is_supported() -> None:
     loss.backward()
     optimizer.step()
 
-    assert isinstance(optimizer, OPLoraOptimizer)
+    assert isinstance(optimizer, PSILoraOptimizer)
 
 
 def test_from_model_constructor_is_supported() -> None:
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
-    optimizer = OPLoraOptimizer.from_model(
+    optimizer = PSILoraOptimizer.from_model(
         model,
         lr=0.1,
         lookahead_iters=0,
@@ -125,13 +125,13 @@ def test_from_model_constructor_is_supported() -> None:
         momentum=0.0,
     )
 
-    assert isinstance(optimizer, OPLoraOptimizer)
+    assert isinstance(optimizer, PSILoraOptimizer)
 
 
 def test_missing_model_context_raises_clear_error() -> None:
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
     with pytest.raises(TypeError):
-        OPLoraOptimizer(
+        PSILoraOptimizer(
             model.parameters(),
             lr=0.1,
             lookahead_iters=0,

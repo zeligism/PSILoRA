@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("transformers")
 
-from oplora_training_args import (
+from psilora_training_args import (
     reject_legacy_adapter_cli_flags,
     resolve_adapter_config,
     resolve_psilora_hyperparams,
@@ -126,22 +126,15 @@ def test_run_clm_rejects_legacy_flags_before_parse(monkeypatch: pytest.MonkeyPat
         run_clm.main()
 
 
-def test_resolve_adapter_config_accepts_legacy_optimizer_alias() -> None:
+def test_resolve_adapter_config_rejects_legacy_optimizer_alias() -> None:
     args = _make_training_args(adapter_method="lora", adapter_optimizer="oplora_scaled")
-    adapter_config = resolve_adapter_config(args)
-    assert adapter_config.optimizer == "scaled_psilora"
-    assert adapter_config.optimizer_mode == "psilora"
+    with pytest.raises(ValueError, match="adapter_optimizer"):
+        resolve_adapter_config(args)
 
 
-def test_resolve_psilora_hyperparams_accepts_legacy_aliases() -> None:
-    args = _make_training_args(oplora_lmbd=3e-2, oplora_lookahead_iters=4, oplora_metric_power=0.25)
+def test_resolve_psilora_hyperparams_uses_canonical_fields_only() -> None:
+    args = _make_training_args(psilora_lmbd=3e-2, psilora_lookahead_iters=4, psilora_metric_power=0.25)
     resolved = resolve_psilora_hyperparams(args)
     assert resolved.lmbd == pytest.approx(3e-2)
     assert resolved.lookahead_iters == 4
     assert resolved.metric_power == pytest.approx(0.25)
-
-
-def test_resolve_psilora_hyperparams_rejects_conflicting_old_and_new_values() -> None:
-    args = _make_training_args(psilora_lmbd=3e-2, oplora_lmbd=2e-2)
-    with pytest.raises(ValueError, match="Conflicting values"):
-        resolve_psilora_hyperparams(args)

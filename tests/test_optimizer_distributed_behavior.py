@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from src.models import LoRALinear
-from src.oplora.optimizers import OPLORA_MODULE_KEY, OPLoraOptimizer, ScaledOPLoraOptimizer
+from src.psilora.optimizers import PSILORA_MODULE_KEY, PSILoraOptimizer, ScaledPSILoraOptimizer
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +33,7 @@ def _require_gloo() -> None:
         return
 
     os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    preflight_dir = Path(tempfile.mkdtemp(prefix="oplora_gloo_preflight_"))
+    preflight_dir = Path(tempfile.mkdtemp(prefix="psilora_gloo_preflight_"))
     init_file = preflight_dir / "dist_init"
     init_file.touch()
     try:
@@ -102,7 +102,7 @@ def _ddp_hook_cache_worker(rank: int, world_size: int, init_file: str, output_di
     torch.manual_seed(17)
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
     ddp_model = torch.nn.parallel.DistributedDataParallel(model)
-    optimizer = OPLoraOptimizer(
+    optimizer = PSILoraOptimizer(
         ddp_model.parameters(),
         model_context=ddp_model,
         lr=0.1,
@@ -154,7 +154,7 @@ def _scaled_metric_reduce_worker(rank: int, world_size: int, init_file: str, out
 
     torch.manual_seed(23)
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
-    optimizer = ScaledOPLoraOptimizer(
+    optimizer = ScaledPSILoraOptimizer(
         model.parameters(),
         model_context=model,
         lr=0.05,
@@ -174,7 +174,7 @@ def _scaled_metric_reduce_worker(rank: int, world_size: int, init_file: str, out
     loss = model(inputs).pow(2).mean()
     loss.backward()
 
-    module_key = getattr(model, OPLORA_MODULE_KEY)
+    module_key = getattr(model, PSILORA_MODULE_KEY)
     cached_input = optimizer.inputs[module_key]
     cached_grad_output = optimizer.grad_outputs[module_key]
     local_input_stat = float(cached_input.square().sum().item())
@@ -254,7 +254,7 @@ def _build_tiny_local_clm_assets(root: Path) -> tuple[Path, Path, Path]:
     return model_dir, train_file, validation_file
 
 
-def test_ddp_oplora_hook_cache_lifecycle_and_rank_parity(tmp_path: Path) -> None:
+def test_ddp_psilora_hook_cache_lifecycle_and_rank_parity(tmp_path: Path) -> None:
     _require_gloo()
 
     init_file = tmp_path / "ddp_init"
@@ -280,7 +280,7 @@ def test_ddp_oplora_hook_cache_lifecycle_and_rank_parity(tmp_path: Path) -> None
     assert torch.allclose(rank0["lora_B"], rank1["lora_B"], atol=1e-7, rtol=0.0)
 
 
-def test_scaled_oplora_metric_reduction_matches_across_ranks(tmp_path: Path) -> None:
+def test_scaled_psilora_metric_reduction_matches_across_ranks(tmp_path: Path) -> None:
     _require_gloo()
 
     init_file = tmp_path / "scaled_init"
@@ -306,7 +306,7 @@ def test_scaled_oplora_metric_reduction_matches_across_ranks(tmp_path: Path) -> 
     assert torch.allclose(rank0["metric_out"], rank1["metric_out"], atol=1e-6, rtol=0.0)
 
 
-def test_hf_clm_scaled_oplora_ddp_smoke(tmp_path: Path) -> None:
+def test_hf_clm_scaled_psilora_ddp_smoke(tmp_path: Path) -> None:
     _require_gloo()
 
     model_dir, train_file, validation_file = _build_tiny_local_clm_assets(tmp_path / "assets")
@@ -370,24 +370,24 @@ def test_hf_clm_scaled_oplora_ddp_smoke(tmp_path: Path) -> None:
         "--adapter_method",
         "lora",
         "--adapter_optimizer",
-        "oplora_scaled",
+        "scaled_psilora",
         "--lora_rank",
         "4",
         "--lora_alpha",
         "4",
-        "--oplora_lookahead_iters",
+        "--psilora_lookahead_iters",
         "0",
-        "--oplora_lmbd",
+        "--psilora_lmbd",
         "1e-2",
-        "--oplora_damping",
+        "--psilora_damping",
         "1e-5",
-        "--oplora_beta1",
+        "--psilora_beta1",
         "0.9",
-        "--oplora_beta2",
+        "--psilora_beta2",
         "0.99",
-        "--oplora_metric_power",
+        "--psilora_metric_power",
         "0.5",
-        "--oplora_kfac_metric",
+        "--psilora_kfac_metric",
         "--learning_rate_for_non_lora",
         "1e-3",
         "--use_cpu",

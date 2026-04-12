@@ -5,13 +5,13 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader
 
-from oplora.lora_access import (
+from psilora.lora_access import (
     get_base_weight,
     get_lora_weights,
     iter_lora_modules,
     list_adapter_names,
 )
-from oplora_training_args import resolve_adapter_config
+from psilora_training_args import resolve_adapter_config
 
 logger = logging.getLogger(__name__)
 

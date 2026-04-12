@@ -54,7 +54,7 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
         # if max_grad_norm > 0.0:
         #     self.clip_grads_(max_grad_norm)
 
-        # OPLoRA + momentum step
+        # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
             # Clear gradients
             key = getattr(module, PSILORA_MODULE_KEY, name)
@@ -107,7 +107,7 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         betas = group["betas"]
         weight_decay = group["weight_decay"]
 
-        # OPLoRA + momentum step
+        # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self.get_lora_weights(module)
             precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"], inv_free=INV_FREE)
