@@ -2,7 +2,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from ..utils import distributed_mean_reduce_, low_rank_sum, safe_inv, scaled_low_rank_sum
+from ..utils import distributed_mean_reduce_, low_rank_sum, scaled_low_rank_sum
 from .base import PSILoraOptimizerBase
 from .common import (
     PSILORA_MODULE_KEY,
@@ -37,13 +37,15 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         kfac_metric: bool = True,
         metric_power: float = 1.0,
         loss_reduction: str = "mean",
+        momentum_rank_multiplier: float | None = None,
+        metric_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
         scale_lmbd_with_lr: bool = True,
         scaled_momentum_mode: str = "normal",
         start_precondition_step: int = 0,
-        adam_args_for_other_parameters: dict = {},
+        adam_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "none",
-        quartic_kernel_kwargs: dict = {},
+        quartic_kernel_kwargs: dict | None = None,
         beta2_warmup: bool = False,
     ) -> None:
         # sanity checks
@@ -53,6 +55,26 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         assert metric_type in self.METRIC_TYPES
         assert 0.0 <= metric_power <= 1.0
         assert scaled_momentum_mode in {"normal", "fista", "naive"}
+        resolved_momentum_rank_multiplier = (
+            rank_multiplier
+            if momentum_rank_multiplier is None
+            else momentum_rank_multiplier
+        )
+        resolved_metric_rank_multiplier = (
+            rank_multiplier
+            if metric_rank_multiplier is None
+            else metric_rank_multiplier
+        )
+        assert resolved_momentum_rank_multiplier > 0.0
+        assert resolved_metric_rank_multiplier > 0.0
+        if adam_args_for_other_parameters is None:
+            adam_args_for_other_parameters = {}
+        else:
+            adam_args_for_other_parameters = dict(adam_args_for_other_parameters)
+        if quartic_kernel_kwargs is None:
+            quartic_kernel_kwargs = {}
+        else:
+            quartic_kernel_kwargs = dict(quartic_kernel_kwargs)
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
@@ -66,6 +88,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             metric_power=metric_power,
             loss_reduction=loss_reduction,
             rank_multiplier=rank_multiplier,
+            momentum_rank_multiplier=resolved_momentum_rank_multiplier,
+            metric_rank_multiplier=resolved_metric_rank_multiplier,
             scale_lmbd_with_lr=scale_lmbd_with_lr,
             scaled_momentum_mode=scaled_momentum_mode,
             start_precondition_step=start_precondition_step,
@@ -102,26 +126,20 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             pstate_in["metric_work"] = torch.empty_like(metric_in)
             pstate_out["metric_work"] = torch.empty_like(metric_out)
         elif group["metric_type"] == "lowrank":
-            metric_rank = min(1, round(weight_in.shape[0] * self.defaults["rank_multiplier"]))
-            if True:
-                pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
-                pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
-                pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
-                pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
-            else:
-                # TODO: remove
-                pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
-                Q, _ = torch.qr(pstate_in["metric_A"].T)
-                pstate_in["metric_B"] = Q.mul(init_scale / metric_rank)
-                pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
-                Q, _ = torch.qr(pstate_out["metric_A"].T)
-                pstate_out["metric_B"] = Q.mul(init_scale / metric_rank)
+            metric_rank = resolve_rank_budget(
+                base_rank=weight_in.shape[0],
+                rank_multiplier=group["metric_rank_multiplier"],
+            )
+            pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
+            pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
+            pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
+            pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
 
         momentum_buffer_rank = resolve_rank_budget(
             base_rank=weight_in.shape[0],
-            rank_multiplier=self.defaults["rank_multiplier"],
+            rank_multiplier=group["momentum_rank_multiplier"],
         )
         pstate_in["momentum_factor"] = torch.randn(momentum_buffer_rank, weight_in.shape[1]).to(weight_in)
         pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_buffer_rank).to(weight_out)
@@ -182,14 +200,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             metric_in, metric_out = self.compute_metrics_and_update(
                 weight_in, weight_out, input, grad_output
             )
-
-            # TODO: remove precomputed inverses
-            if isinstance(metric_in, tuple):
-                metric_in, metric_in_inv = metric_in
-                metric_out, metric_out_inv = metric_out
-                precomputed_metric_inverses = (metric_in_inv, metric_out_inv)
-            else:
-                precomputed_metric_inverses = None
 
             # TODO: remove, not used
             if group["step"] < group["start_precondition_step"]:
@@ -280,7 +290,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     ],
                     coefficients=[1.0, -lr_step * (1.0 - beta1), -lr_step * beta1],
                     metrics=(metric_in, metric_out),
-                    # precomputed_metric_inverses=precomputed_metric_inverses,
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
                 )
@@ -437,14 +446,15 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     lmbd=group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
                 )
 
-            except:
-                print("Error in low-rank metric update:")
-                print(metric_in_A.norm(), metric_in_A.trace())
-                print(metric_in_B.norm(), metric_in_B.trace())
-                print("A", (metric_in_B @ metric_in_A).norm(), (metric_in_B @ metric_in_A).trace())
-                print(metric_out_A.norm(), metric_out_A.trace())
-                print(metric_out_B.norm(), metric_out_B.trace())
-                print("B", (metric_out_B @ metric_out_A).norm(), (metric_out_B @ metric_out_A).trace())
+            except Exception:
+                logger.exception(
+                    "Low-rank metric update failed. "
+                    "metric_in_A=%s metric_in_B=%s metric_out_A=%s metric_out_B=%s",
+                    tuple(metric_in_A.shape),
+                    tuple(metric_in_B.shape),
+                    tuple(metric_out_A.shape),
+                    tuple(metric_out_B.shape),
+                )
                 raise
 
             metric_in_A.copy_(metric_in_A_next)
@@ -461,23 +471,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             metric_in = metric_in.add(eye_in)
             metric_out = metric_out.add(eye_out)
 
-            # Woodbury -> (U V^T + lmbd I)^-1 = lmbd^-1 (I - U (lmbd I + V^T U)^-1 V^T)
-            def metric_inv_from_sqrt(U, Vt: torch.Tensor) -> torch.Tensor:
-                inner = Vt @ U
-                inner.add_(torch.eye(inner.shape[0]).to(inner).mul(group["damping"]))
-                full_inv = torch.eye(U.shape[0]).to(U)
-                full_inv.sub_(U @ safe_inv(inner) @ Vt)
-                full_inv.mul_(1.0 / group["damping"])
-                return full_inv
-
-            metric_in_inv = metric_inv_from_sqrt(metric_in_B, metric_in_A)
-            metric_out_inv = metric_inv_from_sqrt(metric_out_B, metric_out_A)
-
-            INVERTED = False  # XXX
-            if INVERTED:
-                return (metric_in, metric_in_inv), (metric_out, metric_out_inv)
-            else:
-                return metric_in, metric_out
+            return metric_in, metric_out
 
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")

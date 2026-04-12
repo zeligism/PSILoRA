@@ -137,7 +137,8 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         "lmbd": psilora_hparams.lmbd,
         "momentum": training_args.momentum,
         "max_grad_norm": training_args.max_grad_norm,
-        "rank_multiplier": psilora_hparams.rank_multiplier,
+        "momentum_rank_multiplier": psilora_hparams.momentum_rank_multiplier,
+        "rank_multiplier": psilora_hparams.rank_multiplier,  # compatibility fallback for direct constructors
         "scale_lmbd_with_lr": psilora_hparams.scale_lmbd_with_lr,
     }
 
@@ -156,6 +157,7 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
                 "metric_type": "diagonal",
                 "kfac_metric": psilora_hparams.kfac_metric,
                 "metric_power": psilora_hparams.metric_power,
+                "metric_rank_multiplier": psilora_hparams.metric_rank_multiplier,
                 "scaled_momentum_mode": psilora_hparams.scaled_momentum_mode,
                 "loss_reduction": "mean",
                 "adam_args_for_other_parameters": {

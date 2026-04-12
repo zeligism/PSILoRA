@@ -41,6 +41,23 @@ LEGACY_ADAPTER_FLAG_REPLACEMENTS = {
     "use_oplora_scaled": "--adapter_method lora --adapter_optimizer scaled_psilora",
 }
 
+REMOVED_ADAPTER_RUNTIME_FLAGS = {
+    "psilora_inv_free": (
+        "`--psilora_inv_free` was removed because inverse-free solves are now always enabled."
+    ),
+    "psilora_combined_subspace_iteration": (
+        "`--psilora_combined_subspace_iteration` was removed because the combined update path is now always enabled."
+    ),
+    "hf_internal_grad_clip_disabled": (
+        "`--hf_internal_grad_clip_disabled` was removed; HF grad clipping is now internally disabled on adapter optimizers "
+        "to keep grad-norm logging behavior."
+    ),
+    "psilora_momentum_rank": (
+        "`--psilora_momentum_rank` was removed; use `--psilora_momentum_rank_multiplier` "
+        "(or shared `--psilora_rank_multiplier`) instead."
+    ),
+}
+
 
 @dataclass(frozen=True)
 class ResolvedAdapterConfig:
@@ -100,6 +117,8 @@ class ResolvedPSILoRAHyperparams:
     kfac_metric: bool
     metric_power: float
     rank_multiplier: float
+    momentum_rank_multiplier: float
+    metric_rank_multiplier: float
     scale_lmbd_with_lr: bool
     scaled_momentum_mode: str
     lora_pro_eps: float
@@ -131,6 +150,18 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
     legacy_rank_mult = getattr(training_args, "psilora_rank_mult", None)
     if legacy_rank_mult is not None:
         rank_multiplier = float(legacy_rank_mult)
+    raw_momentum_rank_multiplier = getattr(training_args, "psilora_momentum_rank_multiplier", None)
+    raw_metric_rank_multiplier = getattr(training_args, "psilora_metric_rank_multiplier", None)
+    momentum_rank_multiplier = (
+        rank_multiplier
+        if raw_momentum_rank_multiplier is None
+        else float(raw_momentum_rank_multiplier)
+    )
+    metric_rank_multiplier = (
+        rank_multiplier
+        if raw_metric_rank_multiplier is None
+        else float(raw_metric_rank_multiplier)
+    )
     return ResolvedPSILoRAHyperparams(
         lmbd=float(getattr(training_args, "psilora_lmbd", PSILORA_HPARAM_DEFAULTS["psilora_lmbd"])),
         lookahead_iters=int(
@@ -146,6 +177,8 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
             getattr(training_args, "psilora_metric_power", PSILORA_HPARAM_DEFAULTS["psilora_metric_power"])
         ),
         rank_multiplier=rank_multiplier,
+        momentum_rank_multiplier=momentum_rank_multiplier,
+        metric_rank_multiplier=metric_rank_multiplier,
         scale_lmbd_with_lr=bool(getattr(training_args, "psilora_scale_lmbd_with_lr", True)),
         scaled_momentum_mode=str(getattr(training_args, "scaled_psilora_momentum_mode", "normal")).strip().lower(),
         lora_pro_eps=float(getattr(training_args, "lora_pro_eps", 1e-8)),
@@ -155,6 +188,7 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
 def reject_legacy_adapter_cli_flags(argv: Iterable[str]) -> None:
     seen: set[str] = set()
     found_flags: list[str] = []
+    found_removed_flags: list[str] = []
 
     for token in argv:
         if not token.startswith("--"):
@@ -163,21 +197,38 @@ def reject_legacy_adapter_cli_flags(argv: Iterable[str]) -> None:
         if raw_name in LEGACY_ADAPTER_FLAG_REPLACEMENTS and raw_name not in seen:
             found_flags.append(raw_name)
             seen.add(raw_name)
+        if raw_name in REMOVED_ADAPTER_RUNTIME_FLAGS and raw_name not in seen:
+            found_removed_flags.append(raw_name)
+            seen.add(raw_name)
 
-    if not found_flags:
+    if not found_flags and not found_removed_flags:
         return
 
-    replacements = "\n".join(
-        f"  --{legacy_flag} -> {LEGACY_ADAPTER_FLAG_REPLACEMENTS[legacy_flag]}"
-        for legacy_flag in found_flags
-    )
-    raise ValueError(
-        "Legacy adapter CLI flags are no longer supported.\n"
-        "Use `--adapter_method` + `--adapter_optimizer` instead.\n"
-        f"Detected: {', '.join(f'--{flag}' for flag in found_flags)}\n"
-        "Migration:\n"
-        f"{replacements}"
-    )
+    messages: list[str] = []
+    if found_flags:
+        replacements = "\n".join(
+            f"  --{legacy_flag} -> {LEGACY_ADAPTER_FLAG_REPLACEMENTS[legacy_flag]}"
+            for legacy_flag in found_flags
+        )
+        messages.append(
+            "Legacy adapter CLI flags are no longer supported.\n"
+            "Use `--adapter_method` + `--adapter_optimizer` instead.\n"
+            f"Detected: {', '.join(f'--{flag}' for flag in found_flags)}\n"
+            "Migration:\n"
+            f"{replacements}"
+        )
+    if found_removed_flags:
+        removed_guidance = "\n".join(
+            f"  --{flag}: {REMOVED_ADAPTER_RUNTIME_FLAGS[flag]}"
+            for flag in found_removed_flags
+        )
+        messages.append(
+            "Removed runtime flags detected.\n"
+            f"Detected: {', '.join(f'--{flag}' for flag in found_removed_flags)}\n"
+            "Guidance:\n"
+            f"{removed_guidance}"
+        )
+    raise ValueError("\n\n".join(messages))
 
 
 def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
@@ -293,6 +344,10 @@ def validate_adapter_flags(training_args):
             raise ValueError("`--learning_rate_for_non_lora` must be positive.")
         if psilora_hparams.rank_multiplier <= 0:
             raise ValueError("`--psilora_rank_multiplier` must be > 0.")
+        if psilora_hparams.momentum_rank_multiplier <= 0:
+            raise ValueError("`--psilora_momentum_rank_multiplier` must be > 0 when provided.")
+        if psilora_hparams.metric_rank_multiplier <= 0:
+            raise ValueError("`--psilora_metric_rank_multiplier` must be > 0 when provided.")
         if psilora_hparams.scaled_momentum_mode not in {"normal", "fista", "naive"}:
             raise ValueError("`--scaled_psilora_momentum_mode` must be one of: normal, fista, naive.")
 
@@ -370,11 +425,19 @@ class PSILoRATrainingArguments(TrainingArguments):
     )
     psilora_rank_multiplier: float = field(
         default=1.0,
-        metadata={"help": "Multiplier used to derive low-rank momentum/metric buffers."},
+        metadata={"help": "Shared multiplier used to derive low-rank momentum/metric buffers when dedicated multipliers are not set."},
     )
     psilora_rank_mult: Optional[float] = field(
         default=None,
         metadata={"help": "Legacy alias for `--psilora_rank_multiplier`."},
+    )
+    psilora_momentum_rank_multiplier: Optional[float] = field(
+        default=None,
+        metadata={"help": "Dedicated multiplier for PSI-LoRA momentum low-rank buffer size."},
+    )
+    psilora_metric_rank_multiplier: Optional[float] = field(
+        default=None,
+        metadata={"help": "Dedicated multiplier for scaled PSI-LoRA low-rank metric size."},
     )
     psilora_scale_lmbd_with_lr: bool = field(
         default=True,

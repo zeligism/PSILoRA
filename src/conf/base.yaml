@@ -50,6 +50,8 @@ psilora_damping: 0.1
 psilora_betas: [0.9, 0.999]
 psilora_rank_multiplier: 1
 psilora_rank_mult: ${psilora_rank_multiplier}  # legacy alias used by some scripts
+psilora_momentum_rank_multiplier: ${psilora_rank_multiplier}
+psilora_metric_rank_multiplier: ${psilora_rank_multiplier}
 psilora_scale_lmbd_with_lr: true
 scaled_psilora_momentum_mode: normal
 lora_pro_eps: 1e-8

@@ -41,6 +41,8 @@ def _make_training_args(**overrides):
         psilora_metric_power=0.5,
         psilora_rank_multiplier=1.0,
         psilora_rank_mult=None,
+        psilora_momentum_rank_multiplier=None,
+        psilora_metric_rank_multiplier=None,
         psilora_scale_lmbd_with_lr=True,
         scaled_psilora_momentum_mode="normal",
         lora_pro_eps=1e-8,
@@ -110,7 +112,8 @@ def test_psilora_kwargs_use_params_and_model_context() -> None:
     assert tuple(optimizer_kwargs["params"]) == tuple(model.parameters())
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_HACK)
-    assert optimizer_kwargs["rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
+    assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
+    assert "metric_rank_multiplier" not in optimizer_kwargs
     assert optimizer_kwargs["scale_lmbd_with_lr"] is True
 
 
@@ -131,7 +134,8 @@ def test_scaled_psilora_kwargs_use_params_and_model_context() -> None:
     assert tuple(optimizer_kwargs["params"]) == tuple(model.parameters())
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_HACK)
-    assert optimizer_kwargs["rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
+    assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
+    assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
     assert optimizer_kwargs["scale_lmbd_with_lr"] is True
     assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
 
@@ -189,6 +193,42 @@ def test_psilora_rank_alias_and_runtime_knobs_flow_to_optimizer_kwargs() -> None
     _, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
 
     # Legacy alias should win when provided for backwards compatibility.
-    assert optimizer_kwargs["rank_multiplier"] == pytest.approx(3.0)
+    assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(3.0)
     assert optimizer_kwargs["scale_lmbd_with_lr"] is False
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_HACK)
+
+
+def test_scaled_psilora_rank_alias_and_runtime_knobs_flow_to_optimizer_kwargs() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="scaled_psilora",
+        optim="sgd",
+        psilora_rank_multiplier=2.0,
+        psilora_rank_mult=3.0,
+        psilora_scale_lmbd_with_lr=False,
+    )
+    model = torch.nn.Linear(4, 3)
+
+    _, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
+
+    assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(3.0)
+    assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(3.0)
+    assert optimizer_kwargs["scale_lmbd_with_lr"] is False
+
+
+def test_dedicated_rank_multipliers_override_shared_rank_multiplier() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="scaled_psilora",
+        optim="sgd",
+        psilora_rank_multiplier=2.0,
+        psilora_rank_mult=3.0,
+        psilora_momentum_rank_multiplier=4.0,
+        psilora_metric_rank_multiplier=5.0,
+    )
+    model = torch.nn.Linear(4, 3)
+
+    _, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
+
+    assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(4.0)
+    assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(5.0)

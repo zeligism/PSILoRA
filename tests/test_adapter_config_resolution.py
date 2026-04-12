@@ -27,6 +27,8 @@ def _make_training_args(**overrides):
         psilora_lookahead_iters=1,
         psilora_rank_multiplier=1.0,
         psilora_rank_mult=None,
+        psilora_momentum_rank_multiplier=None,
+        psilora_metric_rank_multiplier=None,
         psilora_scale_lmbd_with_lr=True,
         scaled_psilora_momentum_mode="normal",
         lora_pro_eps=1e-8,
@@ -155,9 +157,24 @@ def test_resolve_psilora_hyperparams_maps_rank_alias_and_new_runtime_knobs() -> 
     )
     resolved = resolve_psilora_hyperparams(args)
     assert resolved.rank_multiplier == pytest.approx(3.0)
+    assert resolved.momentum_rank_multiplier == pytest.approx(3.0)
+    assert resolved.metric_rank_multiplier == pytest.approx(3.0)
     assert resolved.scale_lmbd_with_lr is False
     assert resolved.scaled_momentum_mode == "fista"
     assert resolved.lora_pro_eps == pytest.approx(1e-6)
+
+
+def test_resolve_psilora_hyperparams_allows_dedicated_rank_multiplier_overrides() -> None:
+    args = _make_training_args(
+        psilora_rank_multiplier=2.0,
+        psilora_rank_mult=4.0,
+        psilora_momentum_rank_multiplier=6.0,
+        psilora_metric_rank_multiplier=7.0,
+    )
+    resolved = resolve_psilora_hyperparams(args)
+    assert resolved.rank_multiplier == pytest.approx(4.0)
+    assert resolved.momentum_rank_multiplier == pytest.approx(6.0)
+    assert resolved.metric_rank_multiplier == pytest.approx(7.0)
 
 
 def test_validate_adapter_flags_rejects_invalid_runtime_knobs() -> None:
@@ -178,6 +195,22 @@ def test_validate_adapter_flags_rejects_invalid_runtime_knobs() -> None:
                 scaled_psilora_momentum_mode="bad_mode",
             )
         )
+    with pytest.raises(ValueError, match="psilora_momentum_rank_multiplier"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="psilora",
+                psilora_momentum_rank_multiplier=0.0,
+            )
+        )
+    with pytest.raises(ValueError, match="psilora_metric_rank_multiplier"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="psilora",
+                psilora_metric_rank_multiplier=0.0,
+            )
+        )
 
 def test_validate_adapter_flags_rejects_non_positive_lora_pro_eps() -> None:
     with pytest.raises(ValueError, match="lora_pro_eps"):
@@ -188,3 +221,13 @@ def test_validate_adapter_flags_rejects_non_positive_lora_pro_eps() -> None:
                 lora_pro_eps=0.0,
             )
         )
+
+
+def test_reject_legacy_adapter_cli_flags_reports_removed_runtime_flags() -> None:
+    with pytest.raises(ValueError) as err:
+        reject_legacy_adapter_cli_flags(["--psilora_inv_free", "--psilora_momentum_rank=8"])
+
+    message = str(err.value)
+    assert "Removed runtime flags detected" in message
+    assert "--psilora_inv_free" in message
+    assert "--psilora_momentum_rank" in message

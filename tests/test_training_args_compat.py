@@ -35,6 +35,10 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
             "/tmp/psilora-test",
             "--psilora_rank_multiplier",
             "2.5",
+            "--psilora_momentum_rank_multiplier",
+            "3.5",
+            "--psilora_metric_rank_multiplier",
+            "4.5",
             "--scaled_psilora_momentum_mode",
             "fista",
             "--psilora_scale_lmbd_with_lr",
@@ -45,6 +49,8 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
     )
 
     assert args.psilora_rank_multiplier == 2.5
+    assert args.psilora_momentum_rank_multiplier == 3.5
+    assert args.psilora_metric_rank_multiplier == 4.5
     assert args.scaled_psilora_momentum_mode == "fista"
     assert args.psilora_scale_lmbd_with_lr is False
     assert args.lora_pro_eps == 1e-7
@@ -64,3 +70,27 @@ def test_resolve_psilora_hyperparams_prefers_legacy_rank_alias_when_present() ->
     )
     resolved = resolve_psilora_hyperparams(args)
     assert resolved.rank_multiplier == 4.0
+    assert resolved.momentum_rank_multiplier == 4.0
+    assert resolved.metric_rank_multiplier == 4.0
+
+
+def test_resolve_psilora_hyperparams_prefers_dedicated_rank_multiplier_overrides() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+            "--psilora_rank_multiplier",
+            "2.0",
+            "--psilora_rank_mult",
+            "4.0",
+            "--psilora_momentum_rank_multiplier",
+            "6.0",
+            "--psilora_metric_rank_multiplier",
+            "7.0",
+        ]
+    )
+    resolved = resolve_psilora_hyperparams(args)
+    assert resolved.rank_multiplier == 4.0
+    assert resolved.momentum_rank_multiplier == 6.0
+    assert resolved.metric_rank_multiplier == 7.0

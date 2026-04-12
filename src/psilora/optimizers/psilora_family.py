@@ -29,11 +29,12 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         momentum: float = 0.0,
         dampening: float = 0.0,  # TODO: might not be necessary
         use_momentum_residual: bool = False,
+        momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
         scale_lmbd_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
-        sgd_args_for_other_parameters: dict = {},
+        sgd_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "none",  # "none", "scalar_quartic", "gram_quartic"
     ) -> None:
         # sanity checks
@@ -41,6 +42,11 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         assert lookahead_iters >= 0
         assert lmbd >= 0.0
 
+        resolved_momentum_rank_multiplier = (
+            rank_multiplier
+            if momentum_rank_multiplier is None
+            else momentum_rank_multiplier
+        )
         defaults = dict(
             lr=lr,
             base_lr=lr,
@@ -51,12 +57,17 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             dampening=dampening,
             use_momentum_residual=use_momentum_residual,
             rank_multiplier=rank_multiplier,
+            momentum_rank_multiplier=resolved_momentum_rank_multiplier,
             scale_lmbd_with_lr=scale_lmbd_with_lr,
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
             quartic_kernel=quartic_kernel,
         )
         super().__init__(params, defaults, model_context=model_context)
+        if sgd_args_for_other_parameters is None:
+            sgd_args_for_other_parameters = {}
+        else:
+            sgd_args_for_other_parameters = dict(sgd_args_for_other_parameters)
         sgd_args_for_other_parameters.setdefault("lr", lr)
         sgd_args_for_other_parameters.setdefault("momentum", momentum)
         sgd_args_for_other_parameters.setdefault("dampening", dampening)
@@ -73,7 +84,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         # Initialize low-rank buffer of full momentum (i.e., momentum of grad_weight)
         momentum_buffer_rank = resolve_rank_budget(
             base_rank=weight_in.shape[0],
-            rank_multiplier=self.defaults["rank_multiplier"],
+            rank_multiplier=self.defaults["momentum_rank_multiplier"],
         )
         pstate_in["momentum_factor"] = torch.randn(momentum_buffer_rank, weight_in.shape[1]).to(weight_in)
         pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_buffer_rank).to(weight_out)
@@ -256,15 +267,18 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         lmbd_momentum: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
+        momentum_rank_multiplier: float | None = None,
         scale_lmbd_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
-        sgd_args_for_other_parameters: dict = {},
+        sgd_args_for_other_parameters: dict | None = None,
+        rank_multiplier: float = 1.0,
     ) -> None:
         # sanity checks
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert lmbd >= 0.0
+        del momentum_rank_multiplier, rank_multiplier
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
@@ -277,6 +291,10 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
             max_grad_norm=max_grad_norm,
         )
         super().__init__(params, defaults, model_context=model_context)
+        if sgd_args_for_other_parameters is None:
+            sgd_args_for_other_parameters = {}
+        else:
+            sgd_args_for_other_parameters = dict(sgd_args_for_other_parameters)
         sgd_args_for_other_parameters.setdefault("lr", lr)
         sgd_args_for_other_parameters.setdefault("momentum", momentum)
         sgd_args_for_other_parameters.setdefault("dampening", dampening)

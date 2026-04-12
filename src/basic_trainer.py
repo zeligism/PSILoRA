@@ -29,7 +29,7 @@ class BasicTrainer:
                  lr_scheduler: torch.optim.lr_scheduler.LRScheduler = None,
                  device: torch.device = torch.device("cpu"),
                  seed: int = 0,
-                 metric_fns: dict[str, MetricFn] = {},
+                 metric_fns: dict[str, MetricFn] | None = None,
                  grad_accumulation_steps: int = 1,
                  profile: dict | None = None,
                  metrics_filename: str = "metrics.json",
@@ -44,7 +44,7 @@ class BasicTrainer:
 
         self.device = device
         self.seed = seed
-        self.metric_fns = metric_fns
+        self.metric_fns = metric_fns or {}
         self.grad_accumulation_steps = grad_accumulation_steps
         self.profile_config = profile or {}
         self.runtime_profiler: RuntimeProfiler | None = None
@@ -242,7 +242,11 @@ class BasicTrainer:
 
         try:
             return metrics.get(-1, target_metric)
-        except:
+        except (KeyError, ValueError):
+            logger.warning(
+                "Unable to resolve target metric '%s' from recorded metrics; returning NaN.",
+                target_metric,
+            )
             return float('nan')
 
 

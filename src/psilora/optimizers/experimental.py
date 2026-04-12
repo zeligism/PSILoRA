@@ -27,11 +27,12 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         momentum: float = 0.0,
         dampening: float = 0.0,  # TODO: might not be necessary
         use_momentum_residual: bool = False,
+        momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
         scale_lmbd_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
-        sgd_args_for_other_parameters: dict = {},
+        sgd_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "scalar",
     ) -> None:
         # sanity checks
@@ -39,6 +40,7 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         assert lookahead_iters >= 0
         assert lmbd >= 0.0
 
+        del use_momentum_residual, momentum_rank_multiplier, rank_multiplier
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
@@ -50,6 +52,10 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
             quartic_kernel=quartic_kernel,
         )
         super().__init__(params, defaults, model_context=model_context)
+        if sgd_args_for_other_parameters is None:
+            sgd_args_for_other_parameters = {}
+        else:
+            sgd_args_for_other_parameters = dict(sgd_args_for_other_parameters)
         sgd_args_for_other_parameters.setdefault("lr", lr)
         sgd_args_for_other_parameters.setdefault("momentum", momentum)
         sgd_args_for_other_parameters.setdefault("dampening", dampening)
@@ -158,11 +164,12 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         momentum: float = 0.0,
         dampening: float = 0.0,  # TODO: might not be necessary
         use_momentum_residual: bool = False,
+        momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
         scale_lmbd_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
-        sgd_args_for_other_parameters: dict = {},
+        sgd_args_for_other_parameters: dict | None = None,
         which_vr: str = "mars",  # "storm" or "mars"
         correction_strength: float = 0.5,
     ) -> None:
@@ -170,7 +177,15 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert lmbd >= 0.0
-        assert rank_multiplier == 1.0, "PSILoraOptimizerVR only supports rank_multiplier=1.0 for now."
+        resolved_momentum_rank_multiplier = (
+            rank_multiplier
+            if momentum_rank_multiplier is None
+            else momentum_rank_multiplier
+        )
+        assert (
+            resolved_momentum_rank_multiplier == 1.0
+        ), "PSILoraOptimizerVR only supports momentum_rank_multiplier=1.0 for now."
+        del use_momentum_residual
 
         defaults = dict(
             lr=lr,
@@ -184,6 +199,10 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
             correction_strength=correction_strength,
         )
         super().__init__(params, defaults, model_context=model_context)
+        if sgd_args_for_other_parameters is None:
+            sgd_args_for_other_parameters = {}
+        else:
+            sgd_args_for_other_parameters = dict(sgd_args_for_other_parameters)
         sgd_args_for_other_parameters.setdefault("lr", lr)
         sgd_args_for_other_parameters.setdefault("momentum", momentum)
         sgd_args_for_other_parameters.setdefault("dampening", dampening)
