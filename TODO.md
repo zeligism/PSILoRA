@@ -53,7 +53,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Likely bottleneck 2: repeated cloning inside `low_rank_sum()` and `scaled_low_rank_sum()` in [`src/oplora/utils.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora/utils.py). Reduced hot-path cloning by avoiding unnecessary lookahead tensor clones (including per-iteration clones only when `tol > 0`).
   - [ ] Likely bottleneck 3: the SVD/projection path. `project_back()` in [`src/svdlora_for_hf.py`](/home/abdulla.almansoori/projects/OPLoRA/src/svdlora_for_hf.py) does a full SVD per adapted layer, per step, and then broadcasts the results in distributed mode.
   - [x] Likely bottleneck 4: gradient clipping for hook-based optimizers. Replaced quadratic `input @ input.T` / `grad_output @ grad_output.T` clipping norm construction with the equivalent `grad_output.T @ input` formulation.
-  - [ ] Likely bottleneck 5: scaled PSI-LoRA metric updates. `compute_metrics_and_update()` performs EMA metric updates, optional distributed reductions, damping, power transforms, and additional low-rank solves; dense metrics also hit `eigh()` / matrix square roots on the hot path.
+  - [x] Likely bottleneck 5: scaled PSI-LoRA metric updates. Optimized the production diagonal path in `compute_metrics_and_update()` by keeping EMA metric state in fp32, reusing transformed-metric work buffers, and removing avoidable dtype round-trips in `step()`.
   - [ ] Likely bottleneck 6: frequent dtype promotion / demotion and state cloning (`to(torch.float32)`, `clone().detach()`, `copy_()`), especially in the scaled optimizer and the experimental momentum variants.
   - Profile first, then optimize in this order:
     - remove unnecessary activation copies and stale-cache duplication

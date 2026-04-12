@@ -93,8 +93,13 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             pstate_in["metric"] = torch.eye(weight_in.shape[1]).to(weight_in).mul(init_scale)
             pstate_out["metric"] = torch.eye(weight_out.shape[0]).to(weight_out).mul(init_scale)
         elif group["metric_type"] == "diagonal":
-            pstate_in["metric"] = torch.ones(weight_in.shape[1]).to(weight_in).mul(init_scale)
-            pstate_out["metric"] = torch.ones(weight_out.shape[0]).to(weight_out).mul(init_scale)
+            metric_in = torch.ones(weight_in.shape[1], device=weight_in.device, dtype=torch.float32).mul_(init_scale)
+            metric_out = torch.ones(weight_out.shape[0], device=weight_out.device, dtype=torch.float32).mul_(init_scale)
+            pstate_in["metric"] = metric_in
+            pstate_out["metric"] = metric_out
+            # Reusable transformed-metric buffers: avoid per-step temporary allocations.
+            pstate_in["metric_work"] = torch.empty_like(metric_in)
+            pstate_out["metric_work"] = torch.empty_like(metric_out)
         elif group["metric_type"] == "lowrank":
             metric_rank = min(1, round(weight_in.shape[0] * self.defaults["rank_multiplier"]))
             if True:
@@ -161,8 +166,12 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 self.sgd_step_(weight_out, lr)
                 continue
 
-            input = input.to(device=weight_in.device, dtype=weight_in.dtype)
-            grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
+            input = input.to(device=weight_in.device)
+            grad_output = grad_output.to(device=weight_in.device)
+            if input.dtype != torch.float32:
+                input = input.to(dtype=torch.float32)
+            if grad_output.dtype != torch.float32:
+                grad_output = grad_output.to(dtype=torch.float32)
             input = input if clip_coef == 1.0 else input.mul(clip_coef)
             lr_step = group["lr"]
 
@@ -342,8 +351,35 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             return metric_in, metric_out
 
         elif group["metric_type"] == "diagonal":
-            metric_in = self.state[weight_in]["metric"]
-            metric_out = self.state[weight_out]["metric"]
+            pstate_in = self.state[weight_in]
+            pstate_out = self.state[weight_out]
+            metric_in = pstate_in["metric"]
+            metric_out = pstate_out["metric"]
+            if metric_in.dtype != torch.float32 or metric_in.device != weight_in.device:
+                metric_in = metric_in.to(device=weight_in.device, dtype=torch.float32)
+                pstate_in["metric"] = metric_in
+            if metric_out.dtype != torch.float32 or metric_out.device != weight_out.device:
+                metric_out = metric_out.to(device=weight_out.device, dtype=torch.float32)
+                pstate_out["metric"] = metric_out
+
+            metric_in_work = pstate_in.get("metric_work")
+            metric_out_work = pstate_out.get("metric_work")
+            if (
+                metric_in_work is None
+                or metric_in_work.shape != metric_in.shape
+                or metric_in_work.dtype != metric_in.dtype
+                or metric_in_work.device != metric_in.device
+            ):
+                metric_in_work = torch.empty_like(metric_in)
+                pstate_in["metric_work"] = metric_in_work
+            if (
+                metric_out_work is None
+                or metric_out_work.shape != metric_out.shape
+                or metric_out_work.dtype != metric_out.dtype
+                or metric_out_work.device != metric_out.device
+            ):
+                metric_out_work = torch.empty_like(metric_out)
+                pstate_out["metric_work"] = metric_out_work
 
             # Diagonal metric: just use the diagonal of the outer product
             if group["kfac_metric"]:
@@ -360,13 +396,17 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 distributed_mean_reduce_(metric_in)
                 distributed_mean_reduce_(metric_out)
 
-            metric_in = metric_in.add(group["damping"])
-            metric_out = metric_out.add(group["damping"])
             metric_power = group["metric_power"]
-            metric_in = metric_in.pow(metric_power)
-            metric_out = metric_out.pow(metric_power)
+            metric_in_work.copy_(metric_in).add_(group["damping"])
+            metric_out_work.copy_(metric_out).add_(group["damping"])
+            if metric_power == 0.5:
+                metric_in_work.sqrt_()
+                metric_out_work.sqrt_()
+            elif metric_power != 1.0:
+                metric_in_work.pow_(metric_power)
+                metric_out_work.pow_(metric_power)
 
-            return metric_in, metric_out
+            return metric_in_work, metric_out_work
 
         elif group["metric_type"] == "lowrank":
             # Low-rank metric: use a low-rank approximation of the K-FAC metric

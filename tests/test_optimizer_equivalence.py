@@ -191,6 +191,117 @@ def test_scaled_psilora_metric_update_uses_clipped_factors() -> None:
     assert torch.allclose(metric_out, expected_metric_out.to(metric_out.dtype), atol=1e-6, rtol=0.0)
 
 
+def test_scaled_psilora_diagonal_metric_state_stays_raw_and_returns_transformed_workspace() -> None:
+    torch.manual_seed(101)
+    beta2 = 0.3
+    damping = 0.2
+    metric_power = 0.5
+    init_metric_scale = 1.7
+
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        lmbd=1e-2,
+        betas=(0.0, beta2),
+        damping=damping,
+        metric_type="diagonal",
+        init_metric_scale=init_metric_scale,
+        kfac_metric=True,
+        metric_power=metric_power,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    inputs = torch.randn(7, 5)
+    targets = torch.randn(7, 4)
+    loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+    loss.backward()
+
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+    cached_input = optimizer.inputs[module_key].detach().clone().to(torch.float32)
+    cached_grad_output = optimizer.grad_outputs[module_key].detach().clone().to(torch.float32)
+
+    raw_metric_in_before = optimizer.state[model.lora_A]["metric"].detach().clone()
+    raw_metric_out_before = optimizer.state[model.lora_B]["metric"].detach().clone()
+
+    transformed_metric_in, transformed_metric_out = optimizer.compute_metrics_and_update(
+        model.lora_A, model.lora_B, cached_input, cached_grad_output
+    )
+
+    batch_size = cached_input.shape[0]
+    expected_raw_metric_in = raw_metric_in_before.mul(beta2).add(
+        cached_input.square().sum(dim=0), alpha=(1.0 - beta2) / batch_size
+    )
+    expected_raw_metric_out = raw_metric_out_before.mul(beta2).add(
+        cached_grad_output.square().sum(dim=0), alpha=(1.0 - beta2) * batch_size
+    )
+    expected_transformed_metric_in = expected_raw_metric_in.add(damping).pow(metric_power)
+    expected_transformed_metric_out = expected_raw_metric_out.add(damping).pow(metric_power)
+
+    raw_metric_in = optimizer.state[model.lora_A]["metric"]
+    raw_metric_out = optimizer.state[model.lora_B]["metric"]
+    assert raw_metric_in.dtype == torch.float32
+    assert raw_metric_out.dtype == torch.float32
+    assert torch.allclose(raw_metric_in, expected_raw_metric_in, atol=1e-6, rtol=0.0)
+    assert torch.allclose(raw_metric_out, expected_raw_metric_out, atol=1e-6, rtol=0.0)
+    assert torch.allclose(transformed_metric_in, expected_transformed_metric_in, atol=1e-6, rtol=0.0)
+    assert torch.allclose(transformed_metric_out, expected_transformed_metric_out, atol=1e-6, rtol=0.0)
+
+    metric_in_workspace = optimizer.state[model.lora_A]["metric_work"]
+    metric_out_workspace = optimizer.state[model.lora_B]["metric_work"]
+    assert transformed_metric_in.data_ptr() == metric_in_workspace.data_ptr()
+    assert transformed_metric_out.data_ptr() == metric_out_workspace.data_ptr()
+
+
+def test_scaled_psilora_diagonal_metric_workspace_is_reused_across_updates() -> None:
+    torch.manual_seed(2026)
+
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        lmbd=1e-2,
+        betas=(0.0, 0.5),
+        damping=0.1,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    inputs = torch.randn(7, 5)
+    targets = torch.randn(7, 4)
+    loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+    loss.backward()
+
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+    cached_input = optimizer.inputs[module_key].detach().clone().to(torch.float32)
+    cached_grad_output = optimizer.grad_outputs[module_key].detach().clone().to(torch.float32)
+
+    transformed_metric_in_1, transformed_metric_out_1 = optimizer.compute_metrics_and_update(
+        model.lora_A, model.lora_B, cached_input, cached_grad_output
+    )
+    in_ptr_1 = transformed_metric_in_1.data_ptr()
+    out_ptr_1 = transformed_metric_out_1.data_ptr()
+
+    transformed_metric_in_2, transformed_metric_out_2 = optimizer.compute_metrics_and_update(
+        model.lora_A, model.lora_B, cached_input * 0.75, cached_grad_output * 1.25
+    )
+    in_ptr_2 = transformed_metric_in_2.data_ptr()
+    out_ptr_2 = transformed_metric_out_2.data_ptr()
+
+    assert in_ptr_1 == in_ptr_2
+    assert out_ptr_1 == out_ptr_2
+
+
 def test_psilora_and_psilora_proj_match_when_momentum_is_disabled() -> None:
     torch.manual_seed(29)
     baseline = LoRALinear(in_features=6, out_features=5, rank=3, bias=False)
