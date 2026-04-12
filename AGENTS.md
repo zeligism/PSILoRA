@@ -18,3 +18,4 @@
 ## Env
 
 - Use the conda env `oplora` if your command run failed due to missing dependencies.
+- Don't rely on complex workarounds if your current environment does not have access to something that is normally (assumed to be) available to the user.
