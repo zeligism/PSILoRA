@@ -36,23 +36,23 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Make the benchmark script fail loudly when a method silently falls back to plain SGD/Adam because hooks or cached activations were missing.
 
 - [ ] Rename OPLoRA to PSI-LoRA, `oplora` to `psilora`, etc. PSI stands for Proximal Subspace Iteration.
-  - [ ] Rename the Python package directory [`src/oplora`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora) and the training-args module [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py).
+  - [x] Rename the Python package directory [`src/oplora`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora) and the training-args module [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py).
   - [x] Rename optimizer classes and config names consistently: `OPLoraOptimizer` -> `PSILoraOptimizer`, `ScaledOPLoraOptimizer` -> `ScaledPSILoraOptimizer`, `oplora_proj` -> `psilora_proj`, etc.
   - [x] Update Hydra config files under [`src/conf/optimizer`](/home/abdulla.almansoori/projects/OPLoRA/src/conf/optimizer) and any method/optimizer names embedded in sweep configs.
   - [x] Update CLI flags and HF training argument field names. This is currently a wide surface area: `use_oplora`, `use_oplora_scaled`, `oplora_lmbd`, `oplora_lookahead_iters`, `oplora_metric_power`, and related help text.
   - [x] Update shell scripts under [`scripts/`](/home/abdulla.almansoori/projects/OPLoRA/scripts) so experiment IDs, output paths, and method names all use the new naming.
   - [ ] Update notebook labels / legends / analysis code where "OPLoRA" or `oplora` still appears. Some notebooks already show "PSI-LoRA" labels while still reading `oplora` config fields, so there is already mixed naming.
-  - [ ] Decide whether the repository root name `OPLoRA` should also change. If yes, plan the migration carefully because output directories, plots, and any external paths may assume the old name.
+  - [x] Decide whether the repository root name `OPLoRA` should also change. If yes, plan the migration carefully because output directories, plots, and any external paths may assume the old name.
   - [x] Consider a temporary compatibility layer: legacy config aliases and import shims for one transition period, then remove them once experiments/scripts are updated.
 
 - [ ] Add option for more efficient SVD (randomized SVD or Lanczos method) instead of naive SVD in SVDLoRA.
-  - [ ] This should include a baseline against PSI-LoRA. The baseline should be a randomized SVD method that maintains the memory efficiency by never materializing a full dense matrix. The output lora_A and lora_B should be U S^pow and V S^(1-pow), where pow is a hyperparameter. Some reviewers mentioned that such a method makes the motivation for PSI-LoRA worse because randomized SVD already exists and we can do a procedure like the one I described. However, I want to show that PSI-LoRA is different and performs better.
+  - [x] Added configurable SVDLoRA projection backends (`full`, `randomized`, `lanczos`) with `U S^pow` / `V S^(1-pow)` factor split and fallback-to-full behavior in both HF and toy paths. The profile benchmark matrix now includes `svdlora_randomized` and `svdlora_lanczos` entries for direct PSI-LoRA baseline comparisons.
   - [ ] Try to improve this comparison. Propose a connection, an improvement, a generalization, or an analysis that would be a valuable addition to the paper.
 
 - [ ] Try to identify the biggest bottlenecks and improve the runtime performance and memory of PSI-LoRA / Scaled PSI-LoRA.
   - [x] Likely bottleneck 1: hook-side activation caching in [`src/oplora/optimizers/base.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora/optimizers/base.py). Removed eager `clone().detach()` from hook-cached activation/gradient factors and switched clipping to consume an explicit clip coefficient instead of mutating cached factors in place.
   - [x] Likely bottleneck 2: repeated cloning inside `low_rank_sum()` and `scaled_low_rank_sum()` in [`src/oplora/utils.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora/utils.py). Reduced hot-path cloning by avoiding unnecessary lookahead tensor clones (including per-iteration clones only when `tol > 0`).
-  - [ ] Likely bottleneck 3: the SVD/projection path. `project_back()` in [`src/svdlora_for_hf.py`](/home/abdulla.almansoori/projects/OPLoRA/src/svdlora_for_hf.py) does a full SVD per adapted layer, per step, and then broadcasts the results in distributed mode.
+  - [x] Likely bottleneck 3: the SVD/projection path. `project_back()` in [`src/svdlora_for_hf.py`](/home/abdulla.almansoori/projects/OPLoRA/src/svdlora_for_hf.py) now supports configurable `full`/`randomized`/`lanczos` backends with fallback-to-full to avoid hard failures while reducing projection cost when approximate solvers are selected.
   - [x] Likely bottleneck 4: gradient clipping for hook-based optimizers. Replaced quadratic `input @ input.T` / `grad_output @ grad_output.T` clipping norm construction with the equivalent `grad_output.T @ input` formulation.
   - [x] Likely bottleneck 5: scaled PSI-LoRA metric updates. Optimized the production diagonal path in `compute_metrics_and_update()` by keeping EMA metric state in fp32, reusing transformed-metric work buffers, and removing avoidable dtype round-trips in `step()`.
   - [ ] Likely bottleneck 6: frequent dtype promotion / demotion and state cloning (`to(torch.float32)`, `clone().detach()`, `copy_()`), especially in the scaled optimizer and the experimental momentum variants.
@@ -65,3 +65,9 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [ ] Check whether hook registration itself is a measurable tax versus computing the needed low-rank statistics directly from LoRA gradients.
   - [ ] Revisit gradient accumulation. The current accumulation/compression path is marked experimental and may be adding memory traffic without a clear win.
   - [ ] Add an explicit profiling report for toy tasks and at least one HF workload before and after each optimization pass so speedups are measurable rather than anecdotal.
+
+- [ ] Consider renaming `lmbd` to something like `prox_reg`.
+- [ ] Try to resolve all `TODO` and `XXX` code.
+- [ ] Remove legacy stuff.
+- [ ] Remove python2 stuff like `from __future__ import annotations`.
+- [ ] Improve structure of code files and directories.

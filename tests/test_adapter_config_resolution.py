@@ -21,6 +21,13 @@ def _make_training_args(**overrides):
         do_train=True,
         adapter_method="full",
         adapter_optimizer="default",
+        svdlora_projection_backend="full",
+        svdlora_singular_value_power=0.5,
+        svdlora_randomized_oversample=8,
+        svdlora_randomized_niter=2,
+        svdlora_lanczos_maxiter=20,
+        svdlora_lanczos_tol=1e-5,
+        svdlora_projection_fallback_to_full=True,
         target_modules="q_proj,v_proj",
         lora_rank=8,
         lora_alpha=16.0,
@@ -219,6 +226,44 @@ def test_validate_adapter_flags_rejects_non_positive_lora_pro_eps() -> None:
                 adapter_method="lora",
                 adapter_optimizer="lora_pro",
                 lora_pro_eps=0.0,
+            )
+        )
+
+
+def test_validate_adapter_flags_rejects_invalid_svdlora_runtime_knobs() -> None:
+    with pytest.raises(ValueError, match="svdlora_singular_value_power"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="svdlora",
+                svdlora_singular_value_power=1.1,
+            )
+        )
+    with pytest.raises(ValueError, match="svdlora_randomized_oversample"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="svdlora",
+                svdlora_randomized_oversample=-1,
+            )
+        )
+    with pytest.raises(ValueError, match="svdlora_randomized_niter"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="svdlora",
+                svdlora_randomized_niter=-1,
+            )
+        )
+    with pytest.raises(ValueError, match="svdlora_lanczos_maxiter"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="svdlora",
+                svdlora_lanczos_maxiter=0,
+            )
+        )
+    with pytest.raises(ValueError, match="svdlora_lanczos_tol"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="svdlora",
+                svdlora_lanczos_tol=0.0,
             )
         )
 

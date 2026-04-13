@@ -23,7 +23,15 @@ for candidate in (REPO_ROOT, SRC_ROOT, SCRIPT_ROOT):
 from check_hf_refactor_parity import build_glue_command, prepare_assets
 
 
-DEFAULT_METHODS = ("full", "lora", "svdlora", "psilora", "scaled_psilora")
+DEFAULT_METHODS = (
+    "full",
+    "lora",
+    "svdlora",
+    "svdlora_randomized",
+    "svdlora_lanczos",
+    "psilora",
+    "scaled_psilora",
+)
 DEFAULT_FALLBACK_PATTERN = r"Fallback .* step"
 
 
@@ -121,6 +129,20 @@ def _toy_method_args(method: str) -> list[str]:
         return ["method=lora", "optimizer=sgd", "lr=0.01"]
     if method == "svdlora":
         return ["method=svdlora", "optimizer=sgd", "lr=0.1"]
+    if method == "svdlora_randomized":
+        return [
+            "method=svdlora",
+            "optimizer=sgd",
+            "lr=0.1",
+            "svdlora_projection_backend=randomized",
+        ]
+    if method == "svdlora_lanczos":
+        return [
+            "method=svdlora",
+            "optimizer=sgd",
+            "lr=0.1",
+            "svdlora_projection_backend=lanczos",
+        ]
     if method == "psilora":
         return ["method=lora", "optimizer=psilora", "lr=0.05", "psilora_iters=1"]
     if method == "scaled_psilora":
@@ -170,6 +192,34 @@ def _hf_method_args(method: str) -> list[str]:
             "4",
             "--lora_alpha",
             "4",
+        ]
+    if method == "svdlora_randomized":
+        return [
+            *base_adamw,
+            "--adapter_method",
+            "svdlora",
+            "--adapter_optimizer",
+            "default",
+            "--lora_rank",
+            "4",
+            "--lora_alpha",
+            "4",
+            "--svdlora_projection_backend",
+            "randomized",
+        ]
+    if method == "svdlora_lanczos":
+        return [
+            *base_adamw,
+            "--adapter_method",
+            "svdlora",
+            "--adapter_optimizer",
+            "default",
+            "--lora_rank",
+            "4",
+            "--lora_alpha",
+            "4",
+            "--svdlora_projection_backend",
+            "lanczos",
         ]
     if method == "psilora":
         return [

@@ -5,7 +5,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import TrainerCallback
 
 from lora_one_for_hf import initialize_lora_one
-from psilora_training_args import resolve_adapter_config
+from psilora_training_args import resolve_adapter_config, resolve_svdlora_hyperparams
 
 try:
     from runtime_profiler import RuntimeProfiler
@@ -34,6 +34,21 @@ def _register_svdlora_modules(peft_config) -> None:
         pass
 
     peft_config._register_custom_module(custom_modules)
+
+
+def _configure_svdlora_projection(training_args) -> None:
+    from svdlora_for_hf import set_svdlora_projection_config
+
+    svdlora_hparams = resolve_svdlora_hyperparams(training_args)
+    set_svdlora_projection_config(
+        projection_backend=svdlora_hparams.projection_backend,
+        singular_value_power=svdlora_hparams.singular_value_power,
+        randomized_oversample=svdlora_hparams.randomized_oversample,
+        randomized_niter=svdlora_hparams.randomized_niter,
+        lanczos_maxiter=svdlora_hparams.lanczos_maxiter,
+        lanczos_tol=svdlora_hparams.lanczos_tol,
+        projection_fallback_to_full=svdlora_hparams.projection_fallback_to_full,
+    )
 
 
 def wrap_hf_model_with_lora(
@@ -70,6 +85,7 @@ def wrap_hf_model_with_lora(
         )
 
     if adapter_config.uses_svdlora_custom_modules:
+        _configure_svdlora_projection(training_args)
         _register_svdlora_modules(peft_config)
 
     model = get_peft_model(model, peft_config)

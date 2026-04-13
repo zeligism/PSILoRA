@@ -2,6 +2,7 @@ import math
 import torch
 import torch.nn as nn
 from src.psilora.lora_access import get_lora_weights, is_lora_module
+from src.psilora.svd_projection import SVDProjectionConfig, factorize_low_rank_weight
 from src.utils import init_seed
 
 
@@ -174,12 +175,28 @@ class SVDLoRALinear(nn.Linear):
         in_features: int, 
         out_features: int, 
         rank: int = 0,
+        projection_backend: str = "full",
+        singular_value_power: float = 0.5,
+        randomized_oversample: int = 8,
+        randomized_niter: int = 2,
+        lanczos_maxiter: int = 20,
+        lanczos_tol: float = 1e-5,
+        projection_fallback_to_full: bool = True,
         **kwargs
         ):
         nn.Linear.__init__(self, in_features, out_features, **kwargs)
         self.weight.requires_grad = False
 
         self.rank = rank
+        self.projection_config = SVDProjectionConfig(
+            backend=projection_backend,
+            singular_value_power=singular_value_power,
+            randomized_oversample=randomized_oversample,
+            randomized_niter=randomized_niter,
+            lanczos_maxiter=lanczos_maxiter,
+            lanczos_tol=lanczos_tol,
+            fallback_to_full=projection_fallback_to_full,
+        )
         self.lora_W = nn.Parameter(torch.empty((out_features, in_features)))
         nn.init.zeros_(self.lora_W)
 
@@ -195,14 +212,13 @@ class SVDLoRALinear(nn.Linear):
 
     @torch.no_grad()
     def project(self, W, threshold=None):
-        r = self.rank
-        U, S, Vt = torch.linalg.svd(W)
-        if threshold is not None:
-            S.sub_(threshold).clamp_(min=0.0)
-            nonzero = (S > 0).sum().item()
-            # print(f"  - Projecting to rank {nonzero}/{len(S)} (threshold={threshold:.4f})")
-            r = max(nonzero, 1)
-        self.lora_W.copy_(U[:, :r] @ torch.diag(S[:r]) @ Vt[:r, :])
+        projection = factorize_low_rank_weight(
+            W,
+            rank=self.rank,
+            config=self.projection_config,
+            threshold=threshold,
+        )
+        self.lora_W.copy_(projection.projected_weight.to(self.lora_W))
 
     @torch.no_grad()
     def project_back(self, threshold=None):

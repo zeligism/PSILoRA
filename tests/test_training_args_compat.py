@@ -6,6 +6,7 @@ from src.psilora_training_args import (
     PSILoRASeq2SeqTrainingArguments,
     PSILoRATrainingArguments,
     resolve_psilora_hyperparams,
+    resolve_svdlora_hyperparams,
 )
 
 
@@ -94,3 +95,68 @@ def test_resolve_psilora_hyperparams_prefers_dedicated_rank_multiplier_overrides
     assert resolved.rank_multiplier == 4.0
     assert resolved.momentum_rank_multiplier == 6.0
     assert resolved.metric_rank_multiplier == 7.0
+
+
+def test_psilora_training_args_accept_svdlora_projection_runtime_knobs() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+            "--svdlora_projection_backend",
+            "lanczos",
+            "--svdlora_singular_value_power",
+            "0.25",
+            "--svdlora_randomized_oversample",
+            "6",
+            "--svdlora_randomized_niter",
+            "3",
+            "--svdlora_lanczos_maxiter",
+            "30",
+            "--svdlora_lanczos_tol",
+            "1e-6",
+            "--svdlora_projection_fallback_to_full",
+            "false",
+        ]
+    )
+
+    assert args.svdlora_projection_backend == "lanczos"
+    assert args.svdlora_singular_value_power == 0.25
+    assert args.svdlora_randomized_oversample == 6
+    assert args.svdlora_randomized_niter == 3
+    assert args.svdlora_lanczos_maxiter == 30
+    assert args.svdlora_lanczos_tol == 1e-6
+    assert args.svdlora_projection_fallback_to_full is False
+
+
+def test_resolve_svdlora_hyperparams_uses_runtime_knobs() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+            "--svdlora_projection_backend",
+            "randomized",
+            "--svdlora_singular_value_power",
+            "0.7",
+            "--svdlora_randomized_oversample",
+            "9",
+            "--svdlora_randomized_niter",
+            "4",
+            "--svdlora_lanczos_maxiter",
+            "25",
+            "--svdlora_lanczos_tol",
+            "1e-4",
+            "--svdlora_projection_fallback_to_full",
+            "true",
+        ]
+    )
+
+    resolved = resolve_svdlora_hyperparams(args)
+    assert resolved.projection_backend == "randomized"
+    assert resolved.singular_value_power == 0.7
+    assert resolved.randomized_oversample == 9
+    assert resolved.randomized_niter == 4
+    assert resolved.lanczos_maxiter == 25
+    assert resolved.lanczos_tol == 1e-4
+    assert resolved.projection_fallback_to_full is True

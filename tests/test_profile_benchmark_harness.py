@@ -48,17 +48,21 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
     )
 
     lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-    assert len(lines) == 10
+    assert len(lines) == 14
 
     expected_labels = {
         "[toy:full]",
         "[toy:lora]",
         "[toy:svdlora]",
+        "[toy:svdlora_randomized]",
+        "[toy:svdlora_lanczos]",
         "[toy:psilora]",
         "[toy:scaled_psilora]",
         "[hf_glue:full]",
         "[hf_glue:lora]",
         "[hf_glue:svdlora]",
+        "[hf_glue:svdlora_randomized]",
+        "[hf_glue:svdlora_lanczos]",
         "[hf_glue:psilora]",
         "[hf_glue:scaled_psilora]",
     }
@@ -75,6 +79,14 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
             assert "--profile_warmup_steps 2" in line
             assert "--max_steps 5" in line
             assert "--seed 99" in line
+        if line.startswith("[toy:svdlora_randomized]"):
+            assert "svdlora_projection_backend=randomized" in line
+        if line.startswith("[toy:svdlora_lanczos]"):
+            assert "svdlora_projection_backend=lanczos" in line
+        if line.startswith("[hf_glue:svdlora_randomized]"):
+            assert "--svdlora_projection_backend randomized" in line
+        if line.startswith("[hf_glue:svdlora_lanczos]"):
+            assert "--svdlora_projection_backend lanczos" in line
 
 
 def test_run_case_falls_back_to_regex_when_profile_has_no_structured_fallback(

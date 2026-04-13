@@ -28,6 +28,16 @@ PSILORA_HPARAM_DEFAULTS = {
     "psilora_metric_power": 0.5,
 }
 
+SVDLORA_HPARAM_DEFAULTS = {
+    "svdlora_projection_backend": "full",
+    "svdlora_singular_value_power": 0.5,
+    "svdlora_randomized_oversample": 8,
+    "svdlora_randomized_niter": 2,
+    "svdlora_lanczos_maxiter": 20,
+    "svdlora_lanczos_tol": 1e-5,
+    "svdlora_projection_fallback_to_full": True,
+}
+
 LEGACY_ADAPTER_FLAG_REPLACEMENTS = {
     "use_lora": "--adapter_method lora --adapter_optimizer default",
     "use_lora_one": "--adapter_method lora --adapter_optimizer lora_one",
@@ -124,6 +134,17 @@ class ResolvedPSILoRAHyperparams:
     lora_pro_eps: float
 
 
+@dataclass(frozen=True)
+class ResolvedSVDLoRAHyperparams:
+    projection_backend: str
+    singular_value_power: float
+    randomized_oversample: int
+    randomized_niter: int
+    lanczos_maxiter: int
+    lanczos_tol: float
+    projection_fallback_to_full: bool
+
+
 def _normalize_choice(raw_value, *, field_name: str, choices: tuple[str, ...]) -> str:
     value = raw_value.value if hasattr(raw_value, "value") else raw_value
     normalized = str(value).strip().lower()
@@ -182,6 +203,63 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         scale_lmbd_with_lr=bool(getattr(training_args, "psilora_scale_lmbd_with_lr", True)),
         scaled_momentum_mode=str(getattr(training_args, "scaled_psilora_momentum_mode", "normal")).strip().lower(),
         lora_pro_eps=float(getattr(training_args, "lora_pro_eps", 1e-8)),
+    )
+
+
+def resolve_svdlora_hyperparams(training_args) -> ResolvedSVDLoRAHyperparams:
+    projection_backend = _normalize_choice(
+        getattr(
+            training_args,
+            "svdlora_projection_backend",
+            SVDLORA_HPARAM_DEFAULTS["svdlora_projection_backend"],
+        ),
+        field_name="svdlora_projection_backend",
+        choices=("full", "randomized", "lanczos"),
+    )
+    return ResolvedSVDLoRAHyperparams(
+        projection_backend=projection_backend,
+        singular_value_power=float(
+            getattr(
+                training_args,
+                "svdlora_singular_value_power",
+                SVDLORA_HPARAM_DEFAULTS["svdlora_singular_value_power"],
+            )
+        ),
+        randomized_oversample=int(
+            getattr(
+                training_args,
+                "svdlora_randomized_oversample",
+                SVDLORA_HPARAM_DEFAULTS["svdlora_randomized_oversample"],
+            )
+        ),
+        randomized_niter=int(
+            getattr(
+                training_args,
+                "svdlora_randomized_niter",
+                SVDLORA_HPARAM_DEFAULTS["svdlora_randomized_niter"],
+            )
+        ),
+        lanczos_maxiter=int(
+            getattr(
+                training_args,
+                "svdlora_lanczos_maxiter",
+                SVDLORA_HPARAM_DEFAULTS["svdlora_lanczos_maxiter"],
+            )
+        ),
+        lanczos_tol=float(
+            getattr(
+                training_args,
+                "svdlora_lanczos_tol",
+                SVDLORA_HPARAM_DEFAULTS["svdlora_lanczos_tol"],
+            )
+        ),
+        projection_fallback_to_full=bool(
+            getattr(
+                training_args,
+                "svdlora_projection_fallback_to_full",
+                SVDLORA_HPARAM_DEFAULTS["svdlora_projection_fallback_to_full"],
+            )
+        ),
     )
 
 
@@ -301,6 +379,7 @@ def is_sgd_optimizer(optim_name) -> bool:
 def validate_adapter_flags(training_args):
     adapter_config = resolve_adapter_config(training_args)
     psilora_hparams = resolve_psilora_hyperparams(training_args)
+    svdlora_hparams = resolve_svdlora_hyperparams(training_args)
 
     if adapter_config.enabled:
         if training_args.target_modules is None or not any(
@@ -354,6 +433,18 @@ def validate_adapter_flags(training_args):
     if adapter_config.optimizer == "scaled_psilora" and not (0.0 <= psilora_hparams.metric_power <= 1.0):
         raise ValueError("`--psilora_metric_power` must be between 0 and 1 for scaled PSI-LoRA.")
 
+    if adapter_config.method == "svdlora":
+        if not (0.0 <= svdlora_hparams.singular_value_power <= 1.0):
+            raise ValueError("`--svdlora_singular_value_power` must be between 0 and 1.")
+        if svdlora_hparams.randomized_oversample < 0:
+            raise ValueError("`--svdlora_randomized_oversample` must be >= 0.")
+        if svdlora_hparams.randomized_niter < 0:
+            raise ValueError("`--svdlora_randomized_niter` must be >= 0.")
+        if svdlora_hparams.lanczos_maxiter <= 0:
+            raise ValueError("`--svdlora_lanczos_maxiter` must be > 0.")
+        if svdlora_hparams.lanczos_tol <= 0.0:
+            raise ValueError("`--svdlora_lanczos_tol` must be > 0.")
+
     if training_args.profile_warmup_steps < 0:
         raise ValueError("`--profile_warmup_steps` must be >= 0.")
     if training_args.profile_trace_steps < 0:
@@ -401,6 +492,37 @@ class PSILoRATrainingArguments(TrainingArguments):
             ),
             "choices": ADAPTER_OPTIMIZER_CHOICES,
         },
+    )
+    svdlora_projection_backend: str = field(
+        default=SVDLORA_HPARAM_DEFAULTS["svdlora_projection_backend"],
+        metadata={
+            "help": "SVDLoRA projection backend: `full`, `randomized`, or `lanczos`.",
+            "choices": ("full", "randomized", "lanczos"),
+        },
+    )
+    svdlora_singular_value_power: float = field(
+        default=SVDLORA_HPARAM_DEFAULTS["svdlora_singular_value_power"],
+        metadata={"help": "Split power for SVDLoRA factorization: B uses S^pow, A uses S^(1-pow)."},
+    )
+    svdlora_randomized_oversample: int = field(
+        default=SVDLORA_HPARAM_DEFAULTS["svdlora_randomized_oversample"],
+        metadata={"help": "Oversampling parameter used by randomized SVD projection."},
+    )
+    svdlora_randomized_niter: int = field(
+        default=SVDLORA_HPARAM_DEFAULTS["svdlora_randomized_niter"],
+        metadata={"help": "Power-iteration count used by randomized SVD projection."},
+    )
+    svdlora_lanczos_maxiter: int = field(
+        default=SVDLORA_HPARAM_DEFAULTS["svdlora_lanczos_maxiter"],
+        metadata={"help": "Maximum LOBPCG iterations for Lanczos-style SVD projection."},
+    )
+    svdlora_lanczos_tol: float = field(
+        default=SVDLORA_HPARAM_DEFAULTS["svdlora_lanczos_tol"],
+        metadata={"help": "Convergence tolerance for Lanczos-style SVD projection."},
+    )
+    svdlora_projection_fallback_to_full: bool = field(
+        default=SVDLORA_HPARAM_DEFAULTS["svdlora_projection_fallback_to_full"],
+        metadata={"help": "Fallback to exact full SVD when randomized/Lanczos projection fails."},
     )
     psilora_lmbd: float = field(
         default=1e-2, metadata={"help": "PSI-LoRA lmbd"}

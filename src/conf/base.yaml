@@ -55,6 +55,13 @@ psilora_metric_rank_multiplier: ${psilora_rank_multiplier}
 psilora_scale_lmbd_with_lr: true
 scaled_psilora_momentum_mode: normal
 lora_pro_eps: 1e-8
+svdlora_projection_backend: full
+svdlora_singular_value_power: 0.5
+svdlora_randomized_oversample: 8
+svdlora_randomized_niter: 2
+svdlora_lanczos_maxiter: 20
+svdlora_lanczos_tol: 1e-5
+svdlora_projection_fallback_to_full: true
 
 profile:
   enabled: false

@@ -1,3 +1,4 @@
+import logging
 import torch
 import torch.nn as nn
 import torch.distributed as dist
@@ -5,9 +6,46 @@ from peft.tuners.lora import Linear
 from transformers import TrainerCallback
 
 try:
+    from psilora.svd_projection import (
+        SVDProjectionConfig,
+        factorize_low_rank_weight,
+    )
+except ImportError:  # pragma: no cover - package-mode import path
+    from src.psilora.svd_projection import (
+        SVDProjectionConfig,
+        factorize_low_rank_weight,
+    )
+
+try:
     from post_step_hooks import run_post_optimizer_step_hooks
 except ImportError:  # pragma: no cover - package-mode import path
     from src.post_step_hooks import run_post_optimizer_step_hooks
+
+logger = logging.getLogger(__name__)
+
+_SVDLORA_PROJECTION_CONFIG = SVDProjectionConfig()
+
+
+def set_svdlora_projection_config(
+    *,
+    projection_backend: str,
+    singular_value_power: float,
+    randomized_oversample: int,
+    randomized_niter: int,
+    lanczos_maxiter: int,
+    lanczos_tol: float,
+    projection_fallback_to_full: bool,
+) -> None:
+    global _SVDLORA_PROJECTION_CONFIG
+    _SVDLORA_PROJECTION_CONFIG = SVDProjectionConfig(
+        backend=projection_backend,
+        singular_value_power=singular_value_power,
+        randomized_oversample=randomized_oversample,
+        randomized_niter=randomized_niter,
+        lanczos_maxiter=lanczos_maxiter,
+        lanczos_tol=lanczos_tol,
+        fallback_to_full=projection_fallback_to_full,
+    )
 
 
 @torch.no_grad()
@@ -83,18 +121,22 @@ class SVDLoRALinear(Linear, nn.Module):
         for adapter_name in self.lora_W.keys():
             r = self.r[adapter_name]
             W = self.lora_W[adapter_name].weight
-            U, S, Vt = torch.linalg.svd(W.float(), full_matrices=False)
+            projection = factorize_low_rank_weight(
+                W,
+                rank=r,
+                config=_SVDLORA_PROJECTION_CONFIG,
+                logger=logger,
+            )
 
-            S_r_sqrt = torch.diag(S[:r]).sqrt()
-            lora_A_weight = (S_r_sqrt @ Vt[:r, :]).to(self.lora_A[adapter_name].weight.dtype)
-            lora_B_weight = (U[:, :r] @ S_r_sqrt).to(self.lora_B[adapter_name].weight.dtype)
+            lora_A_weight = projection.lora_A.to(self.lora_A[adapter_name].weight.dtype)
+            lora_B_weight = projection.lora_B.to(self.lora_B[adapter_name].weight.dtype)
             self.lora_A[adapter_name].weight.copy_(lora_A_weight)
             self.lora_B[adapter_name].weight.copy_(lora_B_weight)
 
             if self.lora_bias[adapter_name]:
                 self.lora_B[adapter_name].bias.copy_(self.lora_W[adapter_name].bias)
 
-            self.lora_W[adapter_name].weight.copy_(lora_B_weight @ lora_A_weight)
+            self.lora_W[adapter_name].weight.copy_(projection.projected_weight.to(self.lora_W[adapter_name].weight))
 
     @torch.no_grad()
     def project_back(self):
