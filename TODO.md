@@ -35,13 +35,13 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Include warmup iterations and fixed seeds so runtime comparisons are not dominated by startup noise.
   - [x] Make the benchmark script fail loudly when a method silently falls back to plain SGD/Adam because hooks or cached activations were missing.
 
-- [ ] Rename OPLoRA to PSI-LoRA, `oplora` to `psilora`, etc. PSI stands for Proximal Subspace Iteration.
+- [x] Rename OPLoRA to PSI-LoRA, `oplora` to `psilora`, etc. PSI stands for Proximal Subspace Iteration.
   - [x] Rename the Python package directory [`src/oplora`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora) and the training-args module [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py).
   - [x] Rename optimizer classes and config names consistently: `OPLoraOptimizer` -> `PSILoraOptimizer`, `ScaledOPLoraOptimizer` -> `ScaledPSILoraOptimizer`, `oplora_proj` -> `psilora_proj`, etc.
   - [x] Update Hydra config files under [`src/conf/optimizer`](/home/abdulla.almansoori/projects/OPLoRA/src/conf/optimizer) and any method/optimizer names embedded in sweep configs.
   - [x] Update CLI flags and HF training argument field names. This is currently a wide surface area: `use_oplora`, `use_oplora_scaled`, `oplora_lmbd`, `oplora_lookahead_iters`, `oplora_metric_power`, and related help text.
   - [x] Update shell scripts under [`scripts/`](/home/abdulla.almansoori/projects/OPLoRA/scripts) so experiment IDs, output paths, and method names all use the new naming.
-  - [ ] Update notebook labels / legends / analysis code where "OPLoRA" or `oplora` still appears. Some notebooks already show "PSI-LoRA" labels while still reading `oplora` config fields, so there is already mixed naming.
+  - [x] Update notebook labels / legends / analysis code where "OPLoRA" or `oplora` still appears. Notebook display labels now use PSI-LoRA naming consistently, with an explicit legacy `oplora` alias branch kept only for backwards compatibility when parsing older run names.
   - [x] Decide whether the repository root name `OPLoRA` should also change. If yes, plan the migration carefully because output directories, plots, and any external paths may assume the old name.
   - [x] Consider a temporary compatibility layer: legacy config aliases and import shims for one transition period, then remove them once experiments/scripts are updated.
 
@@ -54,7 +54,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Likely bottleneck 3: the SVD/projection path. `project_back()` in [`src/svdlora_for_hf.py`](/home/abdulla.almansoori/projects/OPLoRA/src/svdlora_for_hf.py) now supports configurable `full`/`randomized`/`lanczos` backends with fallback-to-full to avoid hard failures while reducing projection cost when approximate solvers are selected.
   - [x] Likely bottleneck 4: gradient clipping for hook-based optimizers. Replaced quadratic `input @ input.T` / `grad_output @ grad_output.T` clipping norm construction with the equivalent `grad_output.T @ input` formulation.
   - [x] Likely bottleneck 5: scaled PSI-LoRA metric updates. Optimized the production diagonal path in `compute_metrics_and_update()` by keeping EMA metric state in fp32, reusing transformed-metric work buffers, and removing avoidable dtype round-trips in `step()`.
-  - [ ] Likely bottleneck 6: frequent dtype promotion / demotion and state cloning (`to(torch.float32)`, `clone().detach()`, `copy_()`), especially in the scaled optimizer and the experimental momentum variants.
+  - [x] Likely bottleneck 6 (pass 1, production path): reduced dtype promotion/demotion and copy churn in `ScaledPSILoraOptimizer` (`scaled_momentum_mode=normal`, diagonal metrics) by adding reusable fp32 factor work buffers, enforcing fp32 persistent helper state (`metric`, `metric_work`, `momentum_factor`) on that path, and avoiding unnecessary fp32->param-dtype->fp32 round-trips via optional `output_dtype` in `low_rank_sum()` / `scaled_low_rank_sum()`.
   - Profile first, then optimize in this order:
     - remove unnecessary activation copies and stale-cache duplication
     - reduce quadratic batch-size operations in clipping / metric code
@@ -63,7 +63,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - fuse repeated small ops and avoid needless fp32 round-trips
   - [ ] Check whether hook registration itself is a measurable tax versus computing the needed low-rank statistics directly from LoRA gradients.
   - [ ] Revisit gradient accumulation. The current accumulation/compression path is marked experimental and may be adding memory traffic without a clear win.
-  - [ ] Add an explicit profiling report for toy tasks and at least one HF workload before and after each optimization pass so speedups are measurable rather than anecdotal.
+  - [x] Added an explicit before/after profiling report for this optimization pass (toy + HF GLUE, methods `psilora`/`scaled_psilora`) under `output/profile_benchmark/bottleneck6_before/` and `output/profile_benchmark/bottleneck6_after/`.
 
 - [ ] Consider renaming `lmbd` to something like `prox_reg`.
 - [ ] Try to resolve all `TODO` and `XXX` code.
