@@ -45,9 +45,8 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Decide whether the repository root name `OPLoRA` should also change. If yes, plan the migration carefully because output directories, plots, and any external paths may assume the old name.
   - [x] Consider a temporary compatibility layer: legacy config aliases and import shims for one transition period, then remove them once experiments/scripts are updated.
 
-- [ ] Add option for more efficient SVD (randomized SVD or Lanczos method) instead of naive SVD in SVDLoRA.
+- [x] Add option for more efficient SVD (randomized SVD or Lanczos method) instead of naive SVD in SVDLoRA.
   - [x] Added configurable SVDLoRA projection backends (`full`, `randomized`, `lanczos`) with `U S^pow` / `V S^(1-pow)` factor split and fallback-to-full behavior in both HF and toy paths. The profile benchmark matrix now includes `svdlora_randomized` and `svdlora_lanczos` entries for direct PSI-LoRA baseline comparisons.
-  - [ ] Try to improve this comparison. Propose a connection, an improvement, a generalization, or an analysis that would be a valuable addition to the paper.
 
 - [ ] Try to identify the biggest bottlenecks and improve the runtime performance and memory of PSI-LoRA / Scaled PSI-LoRA.
   - [x] Likely bottleneck 1: hook-side activation caching in [`src/oplora/optimizers/base.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora/optimizers/base.py). Removed eager `clone().detach()` from hook-cached activation/gradient factors and switched clipping to consume an explicit clip coefficient instead of mutating cached factors in place.
