@@ -84,6 +84,8 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
 - [ ] Remove legacy stuff.
 - [x] Remove python2 stuff like `from __future__ import annotations`.
 - [ ] Rename uppercase variables containing `OPLORA` to `PSILORA`. Similarly rename other variables such that they reflect the new variable names.
+- [ ] Rename all variables containing `lmbd` to appropriate names.
+- [ ] Remove older `lmbd` legacy variables from implementation, but keep the processing in the notebook for analyzing older results.
 - [ ] Improve structure of code files and directories.
 - [ ] Clean up code a bit, remove what's considered overkill, unnecessary, or production-grade code for a research paper. This includes tests. The main reason for this is to keep the repo relatively simple, correct, efficient, reproducible, and extensible by future researchers.
 - [ ] If you see item, consider adding new high-impact items to this this file. If no high-impact items exist, the note that in your answer and in this file clearly and consider adding medium-impact items, and so on.
