@@ -9,7 +9,7 @@ from src.psilora.optimizers import (
     PSILoraOptimizerProj,
     ScaledPSILoraOptimizer,
 )
-from src.psilora.utils import low_rank_sum
+from src.psilora.utils import low_rank_sum, scaled_low_rank_sum
 
 
 def _clone_lora_linear(model: LoRALinear) -> LoRALinear:
@@ -26,6 +26,25 @@ def _clone_lora_linear(model: LoRALinear) -> LoRALinear:
 def _legacy_clip_coef(input: torch.Tensor, grad_output: torch.Tensor, max_grad_norm: float) -> float:
     norm_sq = torch.sum((input @ input.T) * (grad_output @ grad_output.T)).item()
     return min(max_grad_norm / (norm_sq ** 0.5 + 1e-6), 1.0)
+
+
+class _LegacyScaledPSILoraOptimizer(ScaledPSILoraOptimizer):
+    @staticmethod
+    def _uses_production_fp32_path(group: dict) -> bool:
+        return False
+
+
+def _run_scaled_steps(
+    *,
+    model: LoRALinear,
+    optimizer: ScaledPSILoraOptimizer,
+    batches: list[tuple[torch.Tensor, torch.Tensor]],
+) -> None:
+    for inputs, targets in batches:
+        optimizer.zero_grad(set_to_none=True)
+        loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+        loss.backward()
+        optimizer.step()
 
 
 def test_psilora_step_matches_explicit_low_rank_sum_update() -> None:
@@ -143,6 +162,56 @@ def test_low_rank_sum_does_not_mutate_input_factors() -> None:
     assert torch.allclose(weight_out, before[1], atol=0.0, rtol=0.0)
     assert torch.allclose(grad_factor_in, before[2], atol=0.0, rtol=0.0)
     assert torch.allclose(grad_factor_out, before[3], atol=0.0, rtol=0.0)
+
+
+def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() -> None:
+    torch.manual_seed(71)
+    weight_in = torch.randn(3, 6, dtype=torch.float16)
+    weight_out = torch.randn(5, 3, dtype=torch.float16)
+    grad_factor_in = torch.randn(4, 6, dtype=torch.float16)
+    grad_factor_out = torch.randn(5, 4, dtype=torch.float16)
+
+    low_rank_default = low_rank_sum(
+        factors=((weight_in, weight_out), (grad_factor_in, grad_factor_out)),
+        coefficients=(1.0, -0.1),
+        num_iters=1,
+        lmbd=1e-2,
+    )
+    assert low_rank_default[0].dtype == torch.float16
+    assert low_rank_default[1].dtype == torch.float16
+
+    low_rank_fp32 = low_rank_sum(
+        factors=((weight_in, weight_out), (grad_factor_in, grad_factor_out)),
+        coefficients=(1.0, -0.1),
+        num_iters=1,
+        lmbd=1e-2,
+        output_dtype=torch.float32,
+    )
+    assert low_rank_fp32[0].dtype == torch.float32
+    assert low_rank_fp32[1].dtype == torch.float32
+
+    metric_in = torch.ones(weight_in.shape[1], dtype=torch.float32)
+    metric_out = torch.ones(weight_out.shape[0], dtype=torch.float32)
+    scaled_default = scaled_low_rank_sum(
+        factors=((weight_in, weight_out), (grad_factor_in, grad_factor_out)),
+        coefficients=(1.0, -0.1),
+        metrics=(metric_in, metric_out),
+        num_iters=1,
+        lmbd=1e-2,
+    )
+    assert scaled_default[0].dtype == torch.float16
+    assert scaled_default[1].dtype == torch.float16
+
+    scaled_fp32 = scaled_low_rank_sum(
+        factors=((weight_in, weight_out), (grad_factor_in, grad_factor_out)),
+        coefficients=(1.0, -0.1),
+        metrics=(metric_in, metric_out),
+        num_iters=1,
+        lmbd=1e-2,
+        output_dtype=torch.float32,
+    )
+    assert scaled_fp32[0].dtype == torch.float32
+    assert scaled_fp32[1].dtype == torch.float32
 
 
 def test_scaled_psilora_metric_update_uses_clipped_factors() -> None:
@@ -297,6 +366,118 @@ def test_scaled_psilora_diagonal_metric_workspace_is_reused_across_updates() -> 
 
     assert in_ptr_1 == in_ptr_2
     assert out_ptr_1 == out_ptr_2
+
+
+def test_scaled_psilora_production_fp32_state_is_persistent_across_steps() -> None:
+    torch.manual_seed(31337)
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        lmbd=1e-2,
+        betas=(0.9, 0.99),
+        damping=0.1,
+        metric_type="diagonal",
+        scaled_momentum_mode="normal",
+        max_grad_norm=0.2,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    state_in = optimizer.state[model.lora_A]
+    state_out = optimizer.state[model.lora_B]
+    # Simulate legacy / restored non-fp32 state to ensure the production path normalizes it once.
+    state_in["metric"] = state_in["metric"].to(dtype=torch.float16)
+    state_out["metric"] = state_out["metric"].to(dtype=torch.float16)
+    state_in["momentum_factor"] = state_in["momentum_factor"].to(dtype=torch.float16)
+    state_out["momentum_factor"] = state_out["momentum_factor"].to(dtype=torch.float16)
+    state_in.pop("metric_work", None)
+    state_out.pop("metric_work", None)
+
+    first_input_ptr = None
+    first_grad_ptr = None
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        inputs = torch.randn(8, 5)
+        targets = torch.randn(8, 4)
+        loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+        loss.backward()
+        optimizer.step()
+
+        state_in = optimizer.state[model.lora_A]
+        state_out = optimizer.state[model.lora_B]
+        assert state_in["metric"].dtype == torch.float32
+        assert state_out["metric"].dtype == torch.float32
+        assert state_in["metric_work"].dtype == torch.float32
+        assert state_out["metric_work"].dtype == torch.float32
+        assert state_in["momentum_factor"].dtype == torch.float32
+        assert state_out["momentum_factor"].dtype == torch.float32
+        assert "input_work_fp32" not in state_in
+        assert "grad_output_work_fp32" not in state_in
+        assert optimizer._input_work_fp32 is not None
+        assert optimizer._grad_output_work_fp32 is not None
+        assert optimizer._input_work_fp32.dtype == torch.float32
+        assert optimizer._grad_output_work_fp32.dtype == torch.float32
+
+        if first_input_ptr is None:
+            first_input_ptr = optimizer._input_work_fp32.data_ptr()
+            first_grad_ptr = optimizer._grad_output_work_fp32.data_ptr()
+        else:
+            assert optimizer._input_work_fp32.data_ptr() == first_input_ptr
+            assert optimizer._grad_output_work_fp32.data_ptr() == first_grad_ptr
+
+
+def test_scaled_psilora_production_path_matches_legacy_with_bounded_drift() -> None:
+    torch.manual_seed(4242)
+    baseline = LoRALinear(in_features=6, out_features=5, rank=3, bias=False)
+    model_new = _clone_lora_linear(baseline)
+    model_legacy = _clone_lora_linear(baseline)
+
+    common_kwargs = dict(
+        lr=0.03,
+        lookahead_iters=1,
+        lmbd=1e-2,
+        betas=(0.9, 0.95),
+        damping=0.1,
+        metric_type="diagonal",
+        scaled_momentum_mode="normal",
+        max_grad_norm=0.2,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+    optimizer_new = ScaledPSILoraOptimizer(
+        model_new.parameters(),
+        model_context=model_new,
+        **common_kwargs,
+    )
+    optimizer_legacy = _LegacyScaledPSILoraOptimizer(
+        model_legacy.parameters(),
+        model_context=model_legacy,
+        **common_kwargs,
+    )
+
+    generator = torch.Generator().manual_seed(20260413)
+    batches = [
+        (
+            torch.randn(8, 6, generator=generator),
+            torch.randn(8, 5, generator=generator),
+        )
+        for _ in range(4)
+    ]
+
+    _run_scaled_steps(model=model_new, optimizer=optimizer_new, batches=batches)
+    _run_scaled_steps(model=model_legacy, optimizer=optimizer_legacy, batches=batches)
+
+    delta_in = (model_new.lora_A - model_legacy.lora_A).norm()
+    delta_out = (model_new.lora_B - model_legacy.lora_B).norm()
+    ref_in = model_legacy.lora_A.norm().clamp_min(1e-12)
+    ref_out = model_legacy.lora_B.norm().clamp_min(1e-12)
+
+    rel_in = (delta_in / ref_in).item()
+    rel_out = (delta_out / ref_out).item()
+    assert rel_in < 2e-2
+    # lora_B can stay near zero for this tiny run, so also accept a small absolute delta bound.
+    assert rel_out < 2e-2 or delta_out.item() < 5e-3
 
 
 def test_psilora_and_psilora_proj_match_when_momentum_is_disabled() -> None:

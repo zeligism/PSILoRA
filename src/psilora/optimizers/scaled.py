@@ -104,6 +104,111 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         adam_args_for_other_parameters.setdefault("eps", 1e-8)
         adam_args_for_other_parameters.setdefault("weight_decay", 0.0)
         self.adam_args_for_other_parameters = adam_args_for_other_parameters
+        # Reusable fp32 scratch for factor staging in the production path.
+        # Keep this global (not per-module state) to reduce peak optimizer-state memory.
+        self._input_work_fp32: torch.Tensor | None = None
+        self._grad_output_work_fp32: torch.Tensor | None = None
+
+    @staticmethod
+    def _uses_production_fp32_path(group: dict) -> bool:
+        return (
+            group["metric_type"] == "diagonal"
+            and group["scaled_momentum_mode"] == "normal"
+        )
+
+    @staticmethod
+    def _ensure_state_tensor(
+        pstate: dict,
+        key: str,
+        *,
+        shape: tuple[int, ...],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        tensor = pstate.get(key)
+        if (
+            tensor is None
+            or tensor.shape != shape
+            or tensor.device != device
+            or tensor.dtype != dtype
+        ):
+            tensor = torch.empty(shape, device=device, dtype=dtype)
+            pstate[key] = tensor
+        return tensor
+
+    def _prepare_factor_work_buffer(
+        self,
+        *,
+        source: torch.Tensor,
+        target_device: torch.device,
+        buffer_name: str,
+        scale: float = 1.0,
+    ) -> torch.Tensor:
+        if source.device != target_device:
+            source = source.to(device=target_device)
+        work_flat = getattr(self, buffer_name, None)
+        if (
+            work_flat is None
+            or work_flat.device != target_device
+            or work_flat.dtype != torch.float32
+            or work_flat.numel() < source.numel()
+        ):
+            work_flat = torch.empty(
+                source.numel(),
+                device=target_device,
+                dtype=torch.float32,
+            )
+            setattr(self, buffer_name, work_flat)
+        work = work_flat[: source.numel()].view_as(source)
+        work.copy_(source)
+        if scale != 1.0:
+            work.mul_(scale)
+        return work
+
+    def _ensure_production_fp32_state(self, weight_in, weight_out) -> None:
+        pstate_in = self.state[weight_in]
+        pstate_out = self.state[weight_out]
+
+        metric_in = pstate_in["metric"]
+        metric_out = pstate_out["metric"]
+        if metric_in.dtype != torch.float32 or metric_in.device != weight_in.device:
+            metric_in = metric_in.to(device=weight_in.device, dtype=torch.float32)
+            pstate_in["metric"] = metric_in
+        if metric_out.dtype != torch.float32 or metric_out.device != weight_out.device:
+            metric_out = metric_out.to(device=weight_out.device, dtype=torch.float32)
+            pstate_out["metric"] = metric_out
+
+        self._ensure_state_tensor(
+            pstate_in,
+            "metric_work",
+            shape=tuple(metric_in.shape),
+            device=metric_in.device,
+            dtype=metric_in.dtype,
+        )
+        self._ensure_state_tensor(
+            pstate_out,
+            "metric_work",
+            shape=tuple(metric_out.shape),
+            device=metric_out.device,
+            dtype=metric_out.dtype,
+        )
+
+        momentum_in = pstate_in.get("momentum_factor")
+        if momentum_in is not None and (
+            momentum_in.dtype != torch.float32 or momentum_in.device != weight_in.device
+        ):
+            pstate_in["momentum_factor"] = momentum_in.to(
+                device=weight_in.device,
+                dtype=torch.float32,
+            )
+        momentum_out = pstate_out.get("momentum_factor")
+        if momentum_out is not None and (
+            momentum_out.dtype != torch.float32 or momentum_out.device != weight_out.device
+        ):
+            pstate_out["momentum_factor"] = momentum_out.to(
+                device=weight_out.device,
+                dtype=torch.float32,
+            )
 
     def _init_buffers(self, weight_in, weight_out):
         pstate_in = self.state[weight_in]
@@ -141,8 +246,23 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             base_rank=weight_in.shape[0],
             rank_multiplier=group["momentum_rank_multiplier"],
         )
-        pstate_in["momentum_factor"] = torch.randn(momentum_buffer_rank, weight_in.shape[1]).to(weight_in)
-        pstate_out["momentum_factor"] = torch.zeros(weight_out.shape[0], momentum_buffer_rank).to(weight_out)
+        momentum_dtype = (
+            torch.float32
+            if self._uses_production_fp32_path(group)
+            else weight_in.dtype
+        )
+        pstate_in["momentum_factor"] = torch.randn(
+            momentum_buffer_rank,
+            weight_in.shape[1],
+            device=weight_in.device,
+            dtype=momentum_dtype,
+        )
+        pstate_out["momentum_factor"] = torch.zeros(
+            weight_out.shape[0],
+            momentum_buffer_rank,
+            device=weight_out.device,
+            dtype=momentum_dtype,
+        )
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -178,6 +298,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             self.is_stale_grad_outputs[key] = True
 
             weight_in, weight_out = self.get_lora_weights(module)
+            pstate_in = self.state[weight_in]
+            use_production_fp32_path = self._uses_production_fp32_path(group)
 
             if input is None or grad_output is None:
                 if weight_in.grad is None or weight_out.grad is None:
@@ -188,13 +310,27 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 self.sgd_step_(weight_out, lr)
                 continue
 
-            input = input.to(device=weight_in.device)
-            grad_output = grad_output.to(device=weight_in.device)
-            if input.dtype != torch.float32:
-                input = input.to(dtype=torch.float32)
-            if grad_output.dtype != torch.float32:
-                grad_output = grad_output.to(dtype=torch.float32)
-            input = input if clip_coef == 1.0 else input.mul(clip_coef)
+            if use_production_fp32_path:
+                self._ensure_production_fp32_state(weight_in, weight_out)
+                input = self._prepare_factor_work_buffer(
+                    source=input,
+                    target_device=weight_in.device,
+                    buffer_name="_input_work_fp32",
+                    scale=clip_coef,
+                )
+                grad_output = self._prepare_factor_work_buffer(
+                    source=grad_output,
+                    target_device=weight_in.device,
+                    buffer_name="_grad_output_work_fp32",
+                )
+            else:
+                input = input.to(device=weight_in.device)
+                grad_output = grad_output.to(device=weight_in.device)
+                if input.dtype != torch.float32:
+                    input = input.to(dtype=torch.float32)
+                if grad_output.dtype != torch.float32:
+                    grad_output = grad_output.to(dtype=torch.float32)
+                input = input if clip_coef == 1.0 else input.mul(clip_coef)
             lr_step = group["lr"]
 
             metric_in, metric_out = self.compute_metrics_and_update(
@@ -214,7 +350,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             lmbd = max(lmbd, 1e-5)  # don't make it go too small
 
             if group["scaled_momentum_mode"] == "fista":
-                pstate_in = self.state[weight_in]
                 pstate_out = self.state[weight_out]
                 if "prev" not in pstate_in and "prev" not in pstate_out:
                     pstate_in["prev"] = weight_in.clone().detach()
@@ -364,31 +499,20 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             pstate_out = self.state[weight_out]
             metric_in = pstate_in["metric"]
             metric_out = pstate_out["metric"]
-            if metric_in.dtype != torch.float32 or metric_in.device != weight_in.device:
-                metric_in = metric_in.to(device=weight_in.device, dtype=torch.float32)
-                pstate_in["metric"] = metric_in
-            if metric_out.dtype != torch.float32 or metric_out.device != weight_out.device:
-                metric_out = metric_out.to(device=weight_out.device, dtype=torch.float32)
-                pstate_out["metric"] = metric_out
-
-            metric_in_work = pstate_in.get("metric_work")
-            metric_out_work = pstate_out.get("metric_work")
-            if (
-                metric_in_work is None
-                or metric_in_work.shape != metric_in.shape
-                or metric_in_work.dtype != metric_in.dtype
-                or metric_in_work.device != metric_in.device
-            ):
-                metric_in_work = torch.empty_like(metric_in)
-                pstate_in["metric_work"] = metric_in_work
-            if (
-                metric_out_work is None
-                or metric_out_work.shape != metric_out.shape
-                or metric_out_work.dtype != metric_out.dtype
-                or metric_out_work.device != metric_out.device
-            ):
-                metric_out_work = torch.empty_like(metric_out)
-                pstate_out["metric_work"] = metric_out_work
+            metric_in_work = self._ensure_state_tensor(
+                pstate_in,
+                "metric_work",
+                shape=tuple(metric_in.shape),
+                device=metric_in.device,
+                dtype=metric_in.dtype,
+            )
+            metric_out_work = self._ensure_state_tensor(
+                pstate_out,
+                "metric_work",
+                shape=tuple(metric_out.shape),
+                device=metric_out.device,
+                dtype=metric_out.dtype,
+            )
 
             # Diagonal metric: just use the diagonal of the outer product
             if group["kfac_metric"]:
@@ -497,6 +621,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             coefficients=[beta1, 1 - beta1],
             num_iters=group["lookahead_iters"],
             lmbd=group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
+            output_dtype=torch.float32 if self._uses_production_fp32_path(group) else None,
         )
         buf_factor_in.copy_(buf_factor_in_next)
         buf_factor_out.copy_(buf_factor_out_next)

@@ -132,6 +132,7 @@ def low_rank_sum(
     tol: float = 0.0,  # TODO: test
     is_prox: bool = True,
     normalize_coefficients: bool = False,
+    output_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
     # Handle choice of weight decay param
@@ -202,7 +203,9 @@ def low_rank_sum(
     if normalize_coefficients:
         weight_in_t, weight_out_t = weight_in_t * coeff_sum ** 0.5, weight_out_t * coeff_sum ** 0.5
 
-    return weight_in_t.to(dtype=weight_in_dtype), weight_out_t.to(dtype=weight_out_dtype)
+    if output_dtype is None:
+        return weight_in_t.to(dtype=weight_in_dtype), weight_out_t.to(dtype=weight_out_dtype)
+    return weight_in_t.to(dtype=output_dtype), weight_out_t.to(dtype=output_dtype)
 
 # @torch.jit.script
 def scaled_low_rank_sum(
@@ -212,6 +215,7 @@ def scaled_low_rank_sum(
     start_turn: str = "in",
     num_iters: int = 1,
     lmbd: float = 0.0,
+    output_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     factor_in: (r, n)
@@ -315,7 +319,9 @@ def scaled_low_rank_sum(
             ).T
             weight_out_t = weight_out_out
 
-    return weight_in_out.to(dtype=dtype), weight_out_out.to(dtype=dtype)
+    if output_dtype is None:
+        output_dtype = dtype
+    return weight_in_out.to(dtype=output_dtype), weight_out_out.to(dtype=output_dtype)
 
 
 # @torch.jit.script

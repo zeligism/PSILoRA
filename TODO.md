@@ -64,6 +64,19 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [ ] Check whether hook registration itself is a measurable tax versus computing the needed low-rank statistics directly from LoRA gradients.
   - [ ] Revisit gradient accumulation. The current accumulation/compression path is marked experimental and may be adding memory traffic without a clear win.
   - [x] Added an explicit before/after profiling report for this optimization pass (toy + HF GLUE, methods `psilora`/`scaled_psilora`) under `output/profile_benchmark/bottleneck6_before/` and `output/profile_benchmark/bottleneck6_after/`.
+  - [ ] Add a distributed Shampoo-like async overlap implementation for PSI-LoRA preconditioner/stat work.
+    - [ ] Add an explicit execution mode switch (keep current mode as default): `sync_shared_scratch` vs `async_layer_queue`.
+    - [ ] Add a thin staging abstraction (e.g., `_stage_factors(...)`) so both modes share the same step/update logic.
+    - [ ] Keep `sync_shared_scratch` as the low-memory baseline (global reusable scratch buffers).
+    - [ ] In `async_layer_queue`, avoid shared scratch reuse and allocate per-layer/ring-buffer-owned staging slots so concurrent work is race-free.
+    - [ ] Launch async work as soon as hook factors are available (layer-level overlap), using dedicated streams + CUDA events.
+    - [ ] Overlap metric/stat compute + communication (`all_reduce` / `reduce_scatter`) in async mode; keep parameter writes serialized in `optimizer.step()` after waiting on events.
+    - [ ] Add a configurable preconditioner refresh cadence (Shampoo-like idea) so expensive updates can run less frequently than every step.
+    - [ ] Add correctness tests that compare `sync_shared_scratch` vs `async_layer_queue` on fixed seeds with bounded drift tolerances.
+    - [ ] Add profiling comparisons for both modes: step time, overlap efficiency, fallback count, and peak memory.
+    - [ ] Add clear mode-selection notes in docs:
+      - use `sync_shared_scratch` when memory pressure is the primary constraint
+      - use `async_layer_queue` when extra memory is acceptable and throughput/overlap is the primary goal
 
 - [ ] Consider renaming `lmbd` to something like `prox_reg`.
 - [ ] Try to resolve all `TODO` and `XXX` code.
