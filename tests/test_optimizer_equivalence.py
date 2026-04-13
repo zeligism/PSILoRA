@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import torch
 
 from src.models import LoRALinear
@@ -57,7 +55,7 @@ def _freeze_non_lora_params(model: LoRALinear) -> None:
 def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
     group = optimizer.param_groups[0]
     lr = group["lr"]
-    beta1, beta2 = group["betas"]
+    beta1, _ = group["betas"]
     group["step"] = group.get("step", 0) + 1
     max_grad_norm = group["max_grad_norm"]
     clip_coef = 1.0
@@ -65,7 +63,6 @@ def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
     if max_grad_norm > 0.0:
         clip_coef = optimizer.clip_grads_(
             max_grad_norm,
-            dont_clip=False,
             use_metric=False,
             use_lora_norm=False,
         )
@@ -77,6 +74,7 @@ def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
         optimizer.is_stale_grad_outputs[key] = True
 
         weight_in, weight_out = optimizer.get_lora_weights(module)
+        optimizer._init_buffers(weight_in, weight_out)
         if input is None or grad_output is None:
             if weight_in.grad is None or weight_out.grad is None:
                 continue
@@ -99,15 +97,10 @@ def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
             weight_in, weight_out, input, grad_output
         )
 
-        if group["step"] < group["start_precondition_step"]:
-            optimizer.adam_step_(weight_in, lr_step, betas=(beta1, beta2))
-            optimizer.adam_step_(weight_out, lr_step, betas=(beta1, beta2))
-            continue
-
         lmbd = (
-            group["lr"] * optimizer.defaults["lmbd"]
+            group["lr"] * optimizer.defaults["prox_reg"]
             if optimizer.defaults["scale_lmbd_with_lr"]
-            else optimizer.defaults["lmbd"]
+            else optimizer.defaults["prox_reg"]
         )
         lmbd = max(lmbd, 1e-5)
 
@@ -177,7 +170,7 @@ def test_psilora_step_matches_explicit_low_rank_sum_update() -> None:
         ),
         coefficients=(1.0, -lr * (1.0 - dampening)),
         num_iters=optimizer.defaults["lookahead_iters"],
-        lmbd=lr * optimizer.defaults["lmbd"],
+        lmbd=lr * optimizer.defaults["prox_reg"],
     )
 
     optimizer.step()
@@ -225,7 +218,7 @@ def test_psilora_step_matches_expected_update_with_gradient_clipping() -> None:
         ),
         coefficients=(1.0, -lr * (1.0 - dampening) * clip_coef),
         num_iters=optimizer.defaults["lookahead_iters"],
-        lmbd=lr * optimizer.defaults["lmbd"],
+        lmbd=lr * optimizer.defaults["prox_reg"],
     )
 
     optimizer.step()
@@ -387,6 +380,7 @@ def test_scaled_psilora_diagonal_metric_state_stays_raw_and_returns_transformed_
     module_key = getattr(model, PSILORA_MODULE_KEY)
     cached_input = optimizer.inputs[module_key].detach().clone().to(torch.float32)
     cached_grad_output = optimizer.grad_outputs[module_key].detach().clone().to(torch.float32)
+    optimizer._init_buffers(model.lora_A, model.lora_B)
 
     raw_metric_in_before = optimizer.state[model.lora_A]["metric"].detach().clone()
     raw_metric_out_before = optimizer.state[model.lora_B]["metric"].detach().clone()
@@ -448,6 +442,7 @@ def test_scaled_psilora_diagonal_metric_workspace_is_reused_across_updates() -> 
     module_key = getattr(model, PSILORA_MODULE_KEY)
     cached_input = optimizer.inputs[module_key].detach().clone().to(torch.float32)
     cached_grad_output = optimizer.grad_outputs[module_key].detach().clone().to(torch.float32)
+    optimizer._init_buffers(model.lora_A, model.lora_B)
 
     transformed_metric_in_1, transformed_metric_out_1 = optimizer.compute_metrics_and_update(
         model.lora_A, model.lora_B, cached_input, cached_grad_output
@@ -482,6 +477,7 @@ def test_scaled_psilora_production_fp32_state_is_persistent_across_steps() -> No
         adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
     )
 
+    optimizer._init_buffers(model.lora_A, model.lora_B)
     state_in = optimizer.state[model.lora_A]
     state_out = optimizer.state[model.lora_B]
     # Simulate legacy / restored non-fp32 state to ensure the production path normalizes it once.
@@ -731,6 +727,11 @@ def test_psilora_momentum_rank_multiplier_controls_momentum_buffer_rank() -> Non
         momentum=0.0,
         momentum_rank_multiplier=4.0,
     )
+    _run_scaled_steps(
+        model=model,
+        optimizer=optimizer,
+        batches=[(torch.randn(4, 5), torch.randn(4, 4))],
+    )
 
     expected_rank = max(1, round(model.lora_A.shape[0] * 4.0))
     momentum_in = optimizer.state[model.lora_A]["momentum_factor"]
@@ -753,6 +754,11 @@ def test_scaled_psilora_momentum_rank_multiplier_controls_momentum_buffer_rank()
         momentum_rank_multiplier=2.0,
         max_grad_norm=0.0,
         adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+    _run_scaled_steps(
+        model=model,
+        optimizer=optimizer,
+        batches=[(torch.randn(4, 5), torch.randn(4, 4))],
     )
 
     expected_rank = max(1, round(model.lora_A.shape[0] * 2.0))
@@ -779,6 +785,11 @@ def test_scaled_psilora_metric_rank_multiplier_controls_lowrank_metric_rank() ->
         metric_rank_multiplier=2.0,
         max_grad_norm=0.0,
         adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+    _run_scaled_steps(
+        model=model,
+        optimizer=optimizer,
+        batches=[(torch.randn(4, 6), torch.randn(4, 5))],
     )
 
     expected_metric_rank = max(1, round(model.lora_A.shape[0] * 2.0))

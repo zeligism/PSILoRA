@@ -1,6 +1,7 @@
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import warnings
 
 from ..utils import distributed_mean_reduce_, low_rank_sum, scaled_low_rank_sum
 from .base import PSILoraOptimizerBase
@@ -9,6 +10,7 @@ from .common import (
     _apply_matrix_metric_power,
     copy_update_and_maybe_shrink_,
     logger,
+    resolve_prox_reg,
     resolve_rank_budget,
 )
 
@@ -28,7 +30,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
-        lmbd: float = 0.01,
+        prox_reg: float | None = None,
+        lmbd: float | None = None,
         betas: float = (0.9, 0.999),
         damping: float = 0.1,
         max_grad_norm: float = 0.0,
@@ -42,19 +45,29 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         rank_multiplier: float = 1.0,
         scale_lmbd_with_lr: bool = True,
         scaled_momentum_mode: str = "normal",
-        start_precondition_step: int = 0,
         adam_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "none",
         quartic_kernel_kwargs: dict | None = None,
         beta2_warmup: bool = False,
     ) -> None:
-        # sanity checks
+        resolved_prox_reg = resolve_prox_reg(
+            prox_reg=prox_reg,
+            lmbd=lmbd,
+            default=1e-2,
+            owner=self.__class__.__name__,
+        )
         assert lr > 0.0
         assert lookahead_iters >= 0
-        assert lmbd >= 0.0
+        assert resolved_prox_reg >= 0.0
         assert metric_type in self.METRIC_TYPES
         assert 0.0 <= metric_power <= 1.0
         assert scaled_momentum_mode in {"normal", "fista", "naive"}
+        if scaled_momentum_mode == "naive":
+            warnings.warn(
+                "Scaled PSI-LoRA `scaled_momentum_mode=naive` is deprecated and may be removed in a future release.",
+                category=DeprecationWarning,
+                stacklevel=2,
+            )
         resolved_momentum_rank_multiplier = (
             rank_multiplier
             if momentum_rank_multiplier is None
@@ -78,7 +91,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
-            lmbd=lmbd,
+            prox_reg=resolved_prox_reg,
             betas=betas,
             damping=damping,
             max_grad_norm=max_grad_norm,
@@ -92,7 +105,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             metric_rank_multiplier=resolved_metric_rank_multiplier,
             scale_lmbd_with_lr=scale_lmbd_with_lr,
             scaled_momentum_mode=scaled_momentum_mode,
-            start_precondition_step=start_precondition_step,
             quartic_kernel=quartic_kernel,
             quartic_kernel_kwargs=quartic_kernel_kwargs,
             beta2_warmup=beta2_warmup,
@@ -278,17 +290,9 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         max_grad_norm = group["max_grad_norm"]
         clip_coef = 1.0
 
-        # TODO: removing debug info later
-
         # Gradient clipping
         if max_grad_norm > 0.0:
-            clip_coef = self.clip_grads_(max_grad_norm, dont_clip=False, use_metric=False, use_lora_norm=False)
-            # XXX: experimental
-            # self.defaults["quartic_kernel"] = "scalar"
-            # self.defaults["quartic_kernel_kwargs"] = {
-            #     "sigma": 0.001,
-            #     "alpha": 0.0002,
-            # }
+            clip_coef = self.clip_grads_(max_grad_norm, use_metric=False, use_lora_norm=False)
 
         # PSI-LoRA
         for name, module in self.lora_modules.items():
@@ -337,17 +341,12 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 weight_in, weight_out, input, grad_output
             )
 
-            # TODO: remove, not used
-            if group["step"] < group["start_precondition_step"]:
-                self.adam_step_(weight_in, lr_step, betas=(beta1, beta2))
-                self.adam_step_(weight_out, lr_step, betas=(beta1, beta2))
-                if group["step"] == group["start_precondition_step"] - 1:
-                    pass  # TODO: delete stats?
-                continue
-
-            # How to compute lmbd? Make it scaled with lr
-            lmbd = group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"]
-            lmbd = max(lmbd, 1e-5)  # don't make it go too small
+            prox_reg = (
+                group["lr"] * self.defaults["prox_reg"]
+                if self.defaults["scale_lmbd_with_lr"]
+                else self.defaults["prox_reg"]
+            )
+            prox_reg = max(prox_reg, 1e-5)  # TODO: Make this clearer and configurable from CLI.
 
             if group["scaled_momentum_mode"] == "fista":
                 pstate_out = self.state[weight_out]
@@ -379,7 +378,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     coefficients=[1.0, -lr_step],
                     metrics=(metric_in, metric_out),
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=lmbd,
+                    lmbd=prox_reg,
                 )
 
                 weight_in_heavyball, weight_out_heavyball = low_rank_sum(
@@ -389,7 +388,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     ),
                     coefficients=(1.0 + beta1, -beta1),
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=lmbd,
+                    lmbd=prox_reg,
                 )
 
                 prev_in.copy_(weight_in_proj)
@@ -411,7 +410,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     # metrics=(metric_in, metric_out),
                     metrics=(torch.ones_like(metric_in), torch.ones_like(metric_out)),
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=lmbd,
+                    lmbd=prox_reg,
                     alternating=True,
                     return_grads=True,
                 )
@@ -442,10 +441,10 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     coefficients=[1.0, -lr_step * (1.0 - beta1), -lr_step * beta1],
                     metrics=(metric_in, metric_out),
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=lmbd,
+                    lmbd=prox_reg,
                 )
 
-                shrink = copy_update_and_maybe_shrink_(
+                copy_update_and_maybe_shrink_(
                     weight_in, weight_out, weight_in_t, weight_out_t,
                     metric_in=metric_in, metric_out=metric_out,
                     shrinkage_type=self.defaults["quartic_kernel"],
@@ -565,7 +564,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             metric_in_A, metric_in_B = self.state[weight_in]["metric_A"], self.state[weight_in]["metric_B"]
             metric_out_A, metric_out_B = self.state[weight_out]["metric_A"], self.state[weight_out]["metric_B"]
 
-            # XXX: work in progress:
             try:
                 metric_in_A_next, metric_in_B_next = low_rank_sum(
                     factors=[
@@ -574,7 +572,11 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     ],
                     coefficients=[beta2, (1 - beta2)],
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
+                    lmbd=(
+                        group["lr"] * self.defaults["prox_reg"]
+                        if self.defaults["scale_lmbd_with_lr"]
+                        else self.defaults["prox_reg"]
+                    ),
                 )
                 metric_out_A_next, metric_out_B_next = low_rank_sum(
                     factors=[
@@ -583,7 +585,11 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                     ],
                     coefficients=[beta2, (1 - beta2)],
                     num_iters=self.defaults["lookahead_iters"],
-                    lmbd=group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
+                    lmbd=(
+                        group["lr"] * self.defaults["prox_reg"]
+                        if self.defaults["scale_lmbd_with_lr"]
+                        else self.defaults["prox_reg"]
+                    ),
                 )
 
             except Exception:
@@ -636,7 +642,11 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             ],
             coefficients=[beta1, 1 - beta1],
             num_iters=group["lookahead_iters"],
-            lmbd=group["lr"] * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
+            lmbd=(
+                group["lr"] * self.defaults["prox_reg"]
+                if self.defaults["scale_lmbd_with_lr"]
+                else self.defaults["prox_reg"]
+            ),
             output_dtype=torch.float32 if self._uses_production_fp32_path(group) else None,
         )
         buf_factor_in.copy_(buf_factor_in_next)

@@ -73,7 +73,7 @@ for seed in "${SEEDS[@]}"; do
             --lora_rank 8
             --lora_alpha 8
             --psilora_lookahead_iters "${OPLORA_ITERS}"
-            --psilora_lmbd "${OPLORA_LMBD}"
+            --psilora_prox_reg "${OPLORA_LMBD}"
             --psilora_damping "${OPLORA_DAMPING}"
             --psilora_beta1 "${OPLORA_BETA1}"
             --psilora_beta2 "${OPLORA_BETA2}"

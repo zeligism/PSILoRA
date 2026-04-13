@@ -16,7 +16,6 @@ LORA_RANKS=(8)
 # - no saving models, an interrupted run has to restart from scratch
 # - constant lr scheduler in order not to mess up tuning
 # - num_train_epochs is 0.5 for big datasets, 3 for small datasets (mnli vs. mrpc)
-# TODO: lr_scheduler_type should be linear!
 cmd=(
   ${RUN_CMD} \
     --model_name_or_path roberta-base \
@@ -28,7 +27,7 @@ cmd=(
     --eval_steps 500 \
     --logging_steps 10 \
     --bf16 \
-    --lr_scheduler_type "constant" \
+    --lr_scheduler_type "linear" \
     --warmup_ratio 0.00 \
     --eval_strategy steps \
     --save_strategy no \
@@ -140,11 +139,11 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --adapter_optimizer precond_lora \
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
-              --psilora_lmbd 1e-2
+              --psilora_prox_reg 1e-2
             )
             ;;
           "psilora")
-            lrs=()  # XXX
+            lrs=(5e-3)
             method_args=(
               "${sgd_args[@]}"
               --adapter_method lora \
@@ -152,7 +151,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_lookahead_iters "0" \
-              --psilora_lmbd "1e-2" \
+              --psilora_prox_reg "1e-2" \
               --learning_rate_for_non_lora "5e-3"
             )
             ;;
@@ -165,7 +164,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_lookahead_iters "0" \
-              --psilora_lmbd "1e-2"
+              --psilora_prox_reg "1e-2"
             )
             ;;
           "scaled_psilora")
@@ -177,7 +176,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_lookahead_iters "0" \
-              --psilora_lmbd "1e-2" \
+              --psilora_prox_reg "1e-2" \
               --psilora_beta1 "0.9" \
               --psilora_beta2 "0.99" \
               --psilora_damping "1e-5" \

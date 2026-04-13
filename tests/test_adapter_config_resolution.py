@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from types import SimpleNamespace
 
 import pytest
@@ -31,9 +29,10 @@ def _make_training_args(**overrides):
         target_modules="q_proj,v_proj",
         lora_rank=8,
         lora_alpha=16.0,
+        psilora_prox_reg=1e-2,
+        psilora_lmbd=None,
         psilora_lookahead_iters=1,
         psilora_rank_multiplier=1.0,
-        psilora_rank_mult=None,
         psilora_momentum_rank_multiplier=None,
         psilora_metric_rank_multiplier=None,
         psilora_scale_lmbd_with_lr=True,
@@ -147,25 +146,24 @@ def test_resolve_adapter_config_rejects_legacy_optimizer_alias() -> None:
 
 
 def test_resolve_psilora_hyperparams_uses_canonical_fields_only() -> None:
-    args = _make_training_args(psilora_lmbd=3e-2, psilora_lookahead_iters=4, psilora_metric_power=0.25)
+    args = _make_training_args(psilora_prox_reg=3e-2, psilora_lookahead_iters=4, psilora_metric_power=0.25)
     resolved = resolve_psilora_hyperparams(args)
-    assert resolved.lmbd == pytest.approx(3e-2)
+    assert resolved.prox_reg == pytest.approx(3e-2)
     assert resolved.lookahead_iters == 4
     assert resolved.metric_power == pytest.approx(0.25)
 
 
-def test_resolve_psilora_hyperparams_maps_rank_alias_and_new_runtime_knobs() -> None:
+def test_resolve_psilora_hyperparams_maps_rank_and_new_runtime_knobs() -> None:
     args = _make_training_args(
         psilora_rank_multiplier=2.0,
-        psilora_rank_mult=3.0,
         psilora_scale_lmbd_with_lr=False,
         scaled_psilora_momentum_mode="FISTA",
         lora_pro_eps=1e-6,
     )
     resolved = resolve_psilora_hyperparams(args)
-    assert resolved.rank_multiplier == pytest.approx(3.0)
-    assert resolved.momentum_rank_multiplier == pytest.approx(3.0)
-    assert resolved.metric_rank_multiplier == pytest.approx(3.0)
+    assert resolved.rank_multiplier == pytest.approx(2.0)
+    assert resolved.momentum_rank_multiplier == pytest.approx(2.0)
+    assert resolved.metric_rank_multiplier == pytest.approx(2.0)
     assert resolved.scale_lmbd_with_lr is False
     assert resolved.scaled_momentum_mode == "fista"
     assert resolved.lora_pro_eps == pytest.approx(1e-6)
@@ -174,14 +172,27 @@ def test_resolve_psilora_hyperparams_maps_rank_alias_and_new_runtime_knobs() -> 
 def test_resolve_psilora_hyperparams_allows_dedicated_rank_multiplier_overrides() -> None:
     args = _make_training_args(
         psilora_rank_multiplier=2.0,
-        psilora_rank_mult=4.0,
         psilora_momentum_rank_multiplier=6.0,
         psilora_metric_rank_multiplier=7.0,
     )
     resolved = resolve_psilora_hyperparams(args)
-    assert resolved.rank_multiplier == pytest.approx(4.0)
+    assert resolved.rank_multiplier == pytest.approx(2.0)
     assert resolved.momentum_rank_multiplier == pytest.approx(6.0)
     assert resolved.metric_rank_multiplier == pytest.approx(7.0)
+
+
+def test_resolve_psilora_hyperparams_accepts_deprecated_lmbd_alias_with_warning() -> None:
+    args = _make_training_args(psilora_prox_reg=None, psilora_lmbd=2e-2)
+    with pytest.warns(DeprecationWarning, match="psilora_lmbd"):
+        resolved = resolve_psilora_hyperparams(args)
+    assert resolved.prox_reg == pytest.approx(2e-2)
+
+
+def test_resolve_psilora_hyperparams_prefers_prox_reg_over_lmbd_alias_with_warning() -> None:
+    args = _make_training_args(psilora_prox_reg=3e-2, psilora_lmbd=2e-2)
+    with pytest.warns(DeprecationWarning, match="Both `--psilora_prox_reg`"):
+        resolved = resolve_psilora_hyperparams(args)
+    assert resolved.prox_reg == pytest.approx(3e-2)
 
 
 def test_validate_adapter_flags_rejects_invalid_runtime_knobs() -> None:
@@ -270,9 +281,12 @@ def test_validate_adapter_flags_rejects_invalid_svdlora_runtime_knobs() -> None:
 
 def test_reject_legacy_adapter_cli_flags_reports_removed_runtime_flags() -> None:
     with pytest.raises(ValueError) as err:
-        reject_legacy_adapter_cli_flags(["--psilora_inv_free", "--psilora_momentum_rank=8"])
+        reject_legacy_adapter_cli_flags(
+            ["--psilora_inv_free", "--psilora_momentum_rank=8", "--psilora_rank_mult=2.0"]
+        )
 
     message = str(err.value)
     assert "Removed runtime flags detected" in message
     assert "--psilora_inv_free" in message
     assert "--psilora_momentum_rank" in message
+    assert "--psilora_rank_mult" in message

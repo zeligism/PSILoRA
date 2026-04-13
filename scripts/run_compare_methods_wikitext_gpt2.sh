@@ -113,7 +113,7 @@ for seed in "${SEEDS[@]}"; do
           --lora_rank "$lora_rank" \
           --lora_alpha "$lora_rank" \
           --psilora_lookahead_iters "0" \
-          --psilora_lmbd "1e-2" \
+          --psilora_prox_reg "1e-2" \
           --psilora_beta1 "0.9" \
           --psilora_beta2 "0.99" \
           --psilora_damping "1e-5" \

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
+import warnings
 
 from transformers import Seq2SeqTrainingArguments, TrainingArguments
 
@@ -19,7 +20,7 @@ ADAPTER_OPTIMIZER_CHOICES = (
 PSILORA_OPTIMIZER_CHOICES = ("psilora", "psilora_proj", "psilora_fista", "scaled_psilora")
 
 PSILORA_HPARAM_DEFAULTS = {
-    "psilora_lmbd": 1e-2,
+    "psilora_prox_reg": 1e-2,
     "psilora_lookahead_iters": 1,
     "psilora_damping": 0.1,
     "psilora_beta1": 0.9,
@@ -65,6 +66,9 @@ REMOVED_ADAPTER_RUNTIME_FLAGS = {
     "psilora_momentum_rank": (
         "`--psilora_momentum_rank` was removed; use `--psilora_momentum_rank_multiplier` "
         "(or shared `--psilora_rank_multiplier`) instead."
+    ),
+    "psilora_rank_mult": (
+        "`--psilora_rank_mult` was removed; use `--psilora_rank_multiplier`."
     ),
 }
 
@@ -119,7 +123,7 @@ class ResolvedAdapterConfig:
 
 @dataclass(frozen=True)
 class ResolvedPSILoRAHyperparams:
-    lmbd: float
+    prox_reg: float
     lookahead_iters: int
     damping: float
     beta1: float
@@ -165,12 +169,7 @@ def normalize_adapter_optimizer_name(raw_optimizer: str, *, warn_legacy: bool = 
 
 
 def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
-    rank_multiplier = float(
-        getattr(training_args, "psilora_rank_multiplier", getattr(training_args, "psilora_rank_mult", 1.0))
-    )
-    legacy_rank_mult = getattr(training_args, "psilora_rank_mult", None)
-    if legacy_rank_mult is not None:
-        rank_multiplier = float(legacy_rank_mult)
+    rank_multiplier = float(getattr(training_args, "psilora_rank_multiplier", 1.0))
     raw_momentum_rank_multiplier = getattr(training_args, "psilora_momentum_rank_multiplier", None)
     raw_metric_rank_multiplier = getattr(training_args, "psilora_metric_rank_multiplier", None)
     momentum_rank_multiplier = (
@@ -183,8 +182,29 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         if raw_metric_rank_multiplier is None
         else float(raw_metric_rank_multiplier)
     )
+    raw_prox_reg = getattr(training_args, "psilora_prox_reg", None)
+    raw_lmbd = getattr(training_args, "psilora_lmbd", None)
+    if raw_prox_reg is None and raw_lmbd is None:
+        prox_reg = PSILORA_HPARAM_DEFAULTS["psilora_prox_reg"]
+    elif raw_prox_reg is None:
+        warnings.warn(
+            "`--psilora_lmbd` is deprecated and will be removed in a future release. "
+            "Use `--psilora_prox_reg` instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        prox_reg = float(raw_lmbd)
+    else:
+        prox_reg = float(raw_prox_reg)
+        if raw_lmbd is not None:
+            warnings.warn(
+                "Both `--psilora_prox_reg` and deprecated `--psilora_lmbd` were provided. "
+                "Using `--psilora_prox_reg`.",
+                category=DeprecationWarning,
+                stacklevel=2,
+            )
     return ResolvedPSILoRAHyperparams(
-        lmbd=float(getattr(training_args, "psilora_lmbd", PSILORA_HPARAM_DEFAULTS["psilora_lmbd"])),
+        prox_reg=float(prox_reg),
         lookahead_iters=int(
             getattr(training_args, "psilora_lookahead_iters", PSILORA_HPARAM_DEFAULTS["psilora_lookahead_iters"])
         ),
@@ -524,8 +544,13 @@ class PSILoRATrainingArguments(TrainingArguments):
         default=SVDLORA_HPARAM_DEFAULTS["svdlora_projection_fallback_to_full"],
         metadata={"help": "Fallback to exact full SVD when randomized/Lanczos projection fails."},
     )
-    psilora_lmbd: float = field(
-        default=1e-2, metadata={"help": "PSI-LoRA lmbd"}
+    psilora_prox_reg: Optional[float] = field(
+        default=None,
+        metadata={"help": "PSI-LoRA proximal regularization weight (defaults to 1e-2 when omitted)."},
+    )
+    psilora_lmbd: Optional[float] = field(
+        default=None,
+        metadata={"help": "Deprecated alias for `--psilora_prox_reg`."},
     )
     psilora_lookahead_iters: int = field(
         default=1, metadata={"help": "PSI-LoRA lookahead_iters (>= 0)"}
@@ -548,10 +573,6 @@ class PSILoRATrainingArguments(TrainingArguments):
     psilora_rank_multiplier: float = field(
         default=1.0,
         metadata={"help": "Shared multiplier used to derive low-rank momentum/metric buffers when dedicated multipliers are not set."},
-    )
-    psilora_rank_mult: Optional[float] = field(
-        default=None,
-        metadata={"help": "Legacy alias for `--psilora_rank_multiplier`."},
     )
     psilora_momentum_rank_multiplier: Optional[float] = field(
         default=None,

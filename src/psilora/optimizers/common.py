@@ -1,4 +1,5 @@
 import logging
+import warnings
 
 import torch
 
@@ -77,3 +78,28 @@ def copy_update_and_maybe_shrink_(
         )
     else:
         raise ValueError(f"Unknown update type: {shrinkage_type}")
+
+
+def resolve_prox_reg(
+    *,
+    prox_reg: float | None,
+    lmbd: float | None,
+    default: float,
+    owner: str,
+) -> float:
+    if prox_reg is None and lmbd is None:
+        return float(default)
+    if prox_reg is None:
+        warnings.warn(
+            f"`{owner}` received deprecated `lmbd`; use `prox_reg` instead.",
+            category=DeprecationWarning,
+            stacklevel=3,
+        )
+        return float(lmbd)
+    if lmbd is not None:
+        warnings.warn(
+            f"`{owner}` received both `prox_reg` and deprecated `lmbd`; using `prox_reg`.",
+            category=DeprecationWarning,
+            stacklevel=3,
+        )
+    return float(prox_reg)

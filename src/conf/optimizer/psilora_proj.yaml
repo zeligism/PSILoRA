@@ -5,6 +5,6 @@ optimizer:
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}
-  lmbd: ${psilora_lmbd}
+  prox_reg: ${psilora_prox_reg}
   lookahead_iters: ${psilora_iters}
   scale_lmbd_with_lr: ${psilora_scale_lmbd_with_lr}

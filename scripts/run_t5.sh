@@ -32,7 +32,7 @@ lora_one_init_iters=8
 lora_one_gamma=128
 # PSI-LoRA params
 psilora_iters=0
-psilora_lmbd=1e-2
+psilora_prox_reg=1e-2
 # Scaled PSI-LoRA params
 # lr=0.05
 psilora_damping=1e-5
@@ -167,9 +167,9 @@ elif [[ $lora == "psilora" ]]; then
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
     --psilora_lookahead_iters $psilora_iters \
-    --psilora_lmbd $psilora_lmbd
+    --psilora_prox_reg $psilora_prox_reg
   )
-  lora_id="psilora(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_lmbd})"
+  lora_id="psilora(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_prox_reg})"
 
 elif [[ $lora == "psilora_proj" ]]; then
   cmd+=(
@@ -178,9 +178,9 @@ elif [[ $lora == "psilora_proj" ]]; then
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
     --psilora_lookahead_iters $psilora_iters \
-    --psilora_lmbd $psilora_lmbd
+    --psilora_prox_reg $psilora_prox_reg
   )
-  lora_id="psilora_proj(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_lmbd})"
+  lora_id="psilora_proj(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_prox_reg})"
 
 elif [[ $lora == "psilora_fista" ]]; then
   cmd+=(
@@ -189,9 +189,9 @@ elif [[ $lora == "psilora_fista" ]]; then
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
     --psilora_lookahead_iters $psilora_iters \
-    --psilora_lmbd $psilora_lmbd
+    --psilora_prox_reg $psilora_prox_reg
   )
-  lora_id="psilora_fista(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_lmbd})"
+  lora_id="psilora_fista(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_prox_reg})"
 
 elif [[ $lora == "scaled_psilora" ]]; then
   cmd+=(
@@ -200,7 +200,7 @@ elif [[ $lora == "scaled_psilora" ]]; then
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
     --psilora_lookahead_iters $psilora_iters \
-    --psilora_lmbd $psilora_lmbd \
+    --psilora_prox_reg $psilora_prox_reg \
     --psilora_damping $psilora_damping \
     --psilora_beta1 $psilora_beta1 \
     --psilora_beta2 $psilora_beta2 \
@@ -210,7 +210,7 @@ elif [[ $lora == "scaled_psilora" ]]; then
   if [[ $psilora_kfac_metric == "true" ]]; then
     cmd+=(--psilora_kfac_metric)
   fi
-  lora_id="scaled_psilora(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_lmbd}_damping=${psilora_damping}_beta1=${psilora_beta1}_beta2=${psilora_beta2}_metricpow=${psilora_metric_power}_kfac=${psilora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
+  lora_id="scaled_psilora(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_prox_reg}_damping=${psilora_damping}_beta1=${psilora_beta1}_beta2=${psilora_beta2}_metricpow=${psilora_metric_power}_kfac=${psilora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(
@@ -218,9 +218,9 @@ elif [[ $lora == "precond_lora" ]]; then
     --adapter_optimizer precond_lora \
     --lora_rank $lora_rank \
     --lora_alpha $lora_rank \
-    --psilora_lmbd $psilora_lmbd
+    --psilora_prox_reg $psilora_prox_reg
   )
-  lora_id="precond_lora(rank=${lora_rank}_lmbd=${psilora_lmbd})"
+  lora_id="precond_lora(rank=${lora_rank}_lmbd=${psilora_prox_reg})"
 
 elif [[ $lora == "full" ]]; then
   cmd+=(

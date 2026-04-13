@@ -11,15 +11,15 @@ EXTRA_ARGS="$*"
 
 # Baseline method arguments
 SVDLORA_ARGS="method=svdlora optimizer=sgd lr=0.1"
-OPLORA_1_RANKMULT_1_ARGS="method=lora optimizer=psilora psilora_iters=1 psilora_rank_mult=1 lr=0.1"
-OPLORA_1_RANKMULT_2_ARGS="method=lora optimizer=psilora psilora_iters=1 psilora_rank_mult=2 lr=0.1"
-OPLORA_1_RANKMULT_4_ARGS="method=lora optimizer=psilora psilora_iters=1 psilora_rank_mult=4 lr=0.1"
-OPLORA_2_RANKMULT_1_ARGS="method=lora optimizer=psilora psilora_iters=2 psilora_rank_mult=1 lr=0.1"
-OPLORA_2_RANKMULT_2_ARGS="method=lora optimizer=psilora psilora_iters=2 psilora_rank_mult=2 lr=0.1"
-OPLORA_2_RANKMULT_4_ARGS="method=lora optimizer=psilora psilora_iters=2 psilora_rank_mult=4 lr=0.1"
-OPLORA_8_RANKMULT_1_ARGS="method=lora optimizer=psilora psilora_iters=8 psilora_rank_mult=1 lr=0.1"
-OPLORA_8_RANKMULT_2_ARGS="method=lora optimizer=psilora psilora_iters=8 psilora_rank_mult=2 lr=0.1"
-OPLORA_8_RANKMULT_4_ARGS="method=lora optimizer=psilora psilora_iters=8 psilora_rank_mult=4 lr=0.1"
+OPLORA_1_RANKMULT_1_ARGS="method=lora optimizer=psilora psilora_iters=1 psilora_rank_multiplier=1 lr=0.1"
+OPLORA_1_RANKMULT_2_ARGS="method=lora optimizer=psilora psilora_iters=1 psilora_rank_multiplier=2 lr=0.1"
+OPLORA_1_RANKMULT_4_ARGS="method=lora optimizer=psilora psilora_iters=1 psilora_rank_multiplier=4 lr=0.1"
+OPLORA_2_RANKMULT_1_ARGS="method=lora optimizer=psilora psilora_iters=2 psilora_rank_multiplier=1 lr=0.1"
+OPLORA_2_RANKMULT_2_ARGS="method=lora optimizer=psilora psilora_iters=2 psilora_rank_multiplier=2 lr=0.1"
+OPLORA_2_RANKMULT_4_ARGS="method=lora optimizer=psilora psilora_iters=2 psilora_rank_multiplier=4 lr=0.1"
+OPLORA_8_RANKMULT_1_ARGS="method=lora optimizer=psilora psilora_iters=8 psilora_rank_multiplier=1 lr=0.1"
+OPLORA_8_RANKMULT_2_ARGS="method=lora optimizer=psilora psilora_iters=8 psilora_rank_multiplier=2 lr=0.1"
+OPLORA_8_RANKMULT_4_ARGS="method=lora optimizer=psilora psilora_iters=8 psilora_rank_multiplier=4 lr=0.1"
 
 # Loops
 SEEDS=(0 1 2 3 4)

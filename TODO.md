@@ -34,6 +34,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Start with a small, reproducible benchmark matrix: `full`, `lora`, `svdlora`, `precond_lora`, `psilora`, `psilora_proj`, `scaled_psilora`, plus any retained accelerated SVDLoRA variants.
   - [x] Include warmup iterations and fixed seeds so runtime comparisons are not dominated by startup noise.
   - [x] Make the benchmark script fail loudly when a method silently falls back to plain SGD/Adam because hooks or cached activations were missing.
+  - [ ] High-impact follow-up: extend [`src/runtime_profiler.py`](/home/abdulla.almansoori/projects/OPLoRA/src/runtime_profiler.py) schema with per-step phase timing fields (forward/backward/optimizer/projection+metric sections) instead of wall-time-only aggregation.
 
 - [x] Rename OPLoRA to PSI-LoRA, `oplora` to `psilora`, etc. PSI stands for Proximal Subspace Iteration.
   - [x] Rename the Python package directory [`src/oplora`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora) and the training-args module [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py).
@@ -78,10 +79,11 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
       - use `sync_shared_scratch` when memory pressure is the primary constraint
       - use `async_layer_queue` when extra memory is acceptable and throughput/overlap is the primary goal
 
-- [ ] Consider renaming `lmbd` to something like `prox_reg`.
+- [x] Rename `lmbd` to canonical `prox_reg` across training-args/config/HF wiring while keeping `lmbd` as a deprecated transition alias where needed.
 - [ ] Try to resolve all `TODO` and `XXX` code.
 - [ ] Remove legacy stuff.
-- [ ] Remove python2 stuff like `from __future__ import annotations`.
+- [x] Remove python2 stuff like `from __future__ import annotations`.
+- [ ] Rename uppercase variables containing `OPLORA` to `PSILORA`. Similarly rename other variables such that they reflect the new variable names.
 - [ ] Improve structure of code files and directories.
 - [ ] Clean up code a bit, remove what's considered overkill, unnecessary, or production-grade code for a research paper. This includes tests. The main reason for this is to keep the repo relatively simple, correct, efficient, reproducible, and extensible by future researchers.
 - [ ] If you see item, consider adding new high-impact items to this this file. If no high-impact items exist, the note that in your answer and in this file clearly and consider adding medium-impact items, and so on.

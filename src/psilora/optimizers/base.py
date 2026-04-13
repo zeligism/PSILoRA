@@ -44,12 +44,11 @@ class PSILoraOptimizerBase(optim.Optimizer):
         # Handle gradient accumulation internally
         # NOTE: gradient accumulation and compression are experimental and have not yet
         # shown improvements (though lorsum seems to be the least bad compression, yay).
-        # The beautiful technique "sketch_centered" is only better than "sketch", unfortunately.
         # I'm keeping the implementation intact for the interested reader.
         self.num_grad_accumulated = 0
         self.accumulated_vectors_limit = 2 ** 14  # to limit memory usage
         self.loss_reduction = "mean"
-        self.grad_compression_ratio = 0.5
+        self.grad_compression_ratio = 0.5  # TODO: add min compression size to avoid compressing small batches (e.g., last batch). Use `self._cached_batch_size`, for example.
         self.grad_compression_method = "none"  # "none", "lorsum", "sample_idx", "sketch", "sketch_centered"
         self._cached_batch_size = None
         self.fallback_step_count = 0
@@ -180,21 +179,20 @@ class PSILoraOptimizerBase(optim.Optimizer):
 
             # Compress vectors after accumulation
             if self.num_grad_accumulated > 1:
+                lookahead_iters = int(self.defaults.get("lookahead_iters", 1))
+                prox_reg = float(self.defaults.get("prox_reg", self.defaults.get("lmbd", 0.0)))
+                scale_with_lr = bool(self.defaults.get("scale_lmbd_with_lr", True))
+                current_lr = float(self.defaults.get("lr", 1.0))
+                compression_reg = current_lr * prox_reg if scale_with_lr else prox_reg
                 with self._hook_lock:
                     self.inputs[key], self.grad_outputs[key] = (
                         self._compress_grad_factors(
                             self.inputs[key],
                             self.grad_outputs[key],
-                            # Assuming a budget of batch_size TODO: What should we use here?
-                            ratio=self._cached_batch_size,
-                            # ratio=self.grad_compression_ratio,
+                            ratio=self.grad_compression_ratio,
                             lorsum_args={
-                                "num_iters": self.defaults["lookahead_iters"],
-                                "lmbd": (
-                                    self.defaults["lr"] * self.defaults["lmbd"]
-                                    if self.defaults.get("scale_lmbd_with_lr", True)
-                                    else self.defaults["lmbd"]
-                                ),
+                                "num_iters": lookahead_iters,
+                                "lmbd": compression_reg,
                             },
                             method=self.grad_compression_method,
                         )
@@ -271,8 +269,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
             raise ValueError(f"Unknown compression method: {method}")
 
     @torch.no_grad()
-    def clip_grads_(self, max_grad_norm, use_lora_norm=False, dont_clip=False, use_metric=False):
-        # XXX: `dont_clip` is an experimental argument to get the clip scale without applying it.
+    def clip_grads_(self, max_grad_norm, use_lora_norm=False, use_metric=False):
         total_norm_square = 0.0
         lora_total_norm_square = 0.0
 
@@ -288,7 +285,6 @@ class PSILoraOptimizerBase(optim.Optimizer):
             group = self.param_groups[0]
             weight_in, weight_out = self.get_lora_weights(module)
             if use_metric:
-                # XXX: experimental
                 assert group["metric_type"] == "diagonal"
                 metric_in = self.state[weight_in]["metric"]
                 metric_out = self.state[weight_out]["metric"]
@@ -332,9 +328,6 @@ class PSILoraOptimizerBase(optim.Optimizer):
 
         if use_lora_norm:
             clip_coef = lora_clip_coef
-
-        if dont_clip:
-            return clip_coef
 
         # Clip non-LoRA grads in place; LoRA low-rank factors consume `clip_coef` explicitly.
         for name, param in self.other_parameters.items():

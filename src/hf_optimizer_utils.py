@@ -17,7 +17,7 @@ from psilora_training_args import (
 )
 
 # Lazy HACK: keep HF grad-norm logging on while effectively disabling HF clipping.
-HF_INTERNAL_GRAD_CLIP_DISABLE_HACK = 1e10
+HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE = 1e10
 
 
 def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger | None = None):
@@ -29,10 +29,10 @@ def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger 
         if log is not None:
             log.info("-----> Using LoRA-Pro")
         optimizer_cls_and_kwargs = _build_lora_pro_optimizer(training_args, model, psilora_hparams)
-        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_HACK
+        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE
     elif adapter_config.optimizer_mode == "precond_lora":
         optimizer_cls_and_kwargs = _build_precond_lora_optimizer(training_args, model, psilora_hparams)
-        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_HACK
+        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE
     elif adapter_config.optimizer_mode == "psilora":
         optimizer_cls_and_kwargs = _build_psilora_optimizer(
             training_args,
@@ -40,7 +40,7 @@ def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger 
             adapter_config.psilora_variant,
             psilora_hparams,
         )
-        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_HACK
+        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE
 
     return optimizer_cls_and_kwargs
 
@@ -98,7 +98,7 @@ def _build_precond_lora_optimizer(training_args, model, psilora_hparams):
                 "params": model.parameters(),
                 "model_context": model,
                 "lr": training_args.learning_rate,
-                "lmbd": psilora_hparams.lmbd,
+                "prox_reg": psilora_hparams.prox_reg,
                 "momentum": training_args.momentum,
                 "max_grad_norm": training_args.max_grad_norm,
             },
@@ -110,7 +110,7 @@ def _build_precond_lora_optimizer(training_args, model, psilora_hparams):
             "params": model.parameters(),
             "model_context": model,
             "lr": training_args.learning_rate,
-            "lmbd": psilora_hparams.lmbd,
+            "prox_reg": psilora_hparams.prox_reg,
             "betas": (training_args.adam_beta1, training_args.adam_beta2),
             "weight_decay": training_args.weight_decay,
             "max_grad_norm": training_args.max_grad_norm,
@@ -134,11 +134,10 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         "model_context": model,
         "lr": training_args.learning_rate,
         "lookahead_iters": psilora_hparams.lookahead_iters,
-        "lmbd": psilora_hparams.lmbd,
+        "prox_reg": psilora_hparams.prox_reg,
         "momentum": training_args.momentum,
         "max_grad_norm": training_args.max_grad_norm,
         "momentum_rank_multiplier": psilora_hparams.momentum_rank_multiplier,
-        "rank_multiplier": psilora_hparams.rank_multiplier,  # compatibility fallback for direct constructors
         "scale_lmbd_with_lr": psilora_hparams.scale_lmbd_with_lr,
     }
 

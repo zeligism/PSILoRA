@@ -128,11 +128,11 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             --adapter_optimizer precond_lora \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
-            --psilora_lmbd 1e-2
+            --psilora_prox_reg 1e-2
           )
           ;;
         "psilora")
-          lrs=()  # XXX
+          lrs=(5e-3)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
@@ -140,7 +140,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --psilora_lookahead_iters "0" \
-            --psilora_lmbd "1e-2" \
+            --psilora_prox_reg "1e-2" \
             --learning_rate_for_non_lora "5e-3"
           )
           ;;
@@ -153,7 +153,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --psilora_lookahead_iters "0" \
-            --psilora_lmbd "1e-2"
+            --psilora_prox_reg "1e-2"
           )
           ;;
         "scaled_psilora")
@@ -165,7 +165,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --psilora_lookahead_iters "0" \
-            --psilora_lmbd "1e-2" \
+            --psilora_prox_reg "1e-2" \
             --psilora_beta1 "0.9" \
             --psilora_beta2 "0.99" \
             --psilora_damping "1e-5" \

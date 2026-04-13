@@ -98,8 +98,8 @@ def precond_lora_grad_(
     weight_in: torch.Tensor,
     weight_out: torch.Tensor,
     lmbd: float = 0.0,
-    lmbd_in: float = 0.0,  # TODO: remove
-    lmbd_out: float = 0.0,  # TODO: remove
+    lmbd_in: float = 0.0,
+    lmbd_out: float = 0.0,
 ) -> None:
 
     # Handle choice of weight decay param
@@ -127,9 +127,9 @@ def low_rank_sum(
     start_turn: str = "in",
     num_iters: int = 1,
     lmbd: float = 0.0,
-    lmbd_in: float = 0.0,  # TODO: remove
-    lmbd_out: float = 0.0,  # TODO: remove
-    tol: float = 0.0,  # TODO: test
+    lmbd_in: float = 0.0,
+    lmbd_out: float = 0.0,
+    tol: float = 0.0,
     is_prox: bool = True,
     normalize_coefficients: bool = False,
     output_dtype: torch.dtype | None = None,
@@ -156,7 +156,6 @@ def low_rank_sum(
     else:
         alternating = True
 
-    # XXX: questionable addition
     if normalize_coefficients:
         coeff_sum = sum(abs(c) for c in coefficients)
         coefficients = [c / coeff_sum for c in coefficients]
@@ -333,7 +332,7 @@ def _scaled_low_rank_sum_debug(
     start_turn: str = "in",
     num_iters: int = 1,
     lmbd: float = 0.0,
-    min_lmbd: float = 1e-3,  # TODO: make this choice explicitly passed from scaled PSI-LoRA
+    min_lmbd: float = 1e-3,
     sqrt: bool = False,
     return_grads: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:

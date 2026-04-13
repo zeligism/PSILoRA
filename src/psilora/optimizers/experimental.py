@@ -1,11 +1,13 @@
 import torch
 import torch.nn as nn
+import warnings
 
 from ..utils import low_rank_sum
 from .base import PSILoraOptimizerBase
 from .common import (
     PSILORA_MODULE_KEY,
     logger,
+    resolve_prox_reg,
 )
 
 
@@ -22,10 +24,11 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
-        lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # TODO: remove this?
+        prox_reg: float | None = None,
+        lmbd: float | None = None,
+        lmbd_momentum: float | None = None,
         momentum: float = 0.0,
-        dampening: float = 0.0,  # TODO: might not be necessary
+        dampening: float = 0.0,
         use_momentum_residual: bool = False,
         momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
@@ -35,16 +38,21 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         sgd_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "scalar",
     ) -> None:
-        # sanity checks
+        resolved_prox_reg = resolve_prox_reg(
+            prox_reg=prox_reg,
+            lmbd=lmbd,
+            default=1e-2,
+            owner=self.__class__.__name__,
+        )
         assert lr > 0.0
         assert lookahead_iters >= 0
-        assert lmbd >= 0.0
+        assert resolved_prox_reg >= 0.0
 
         del use_momentum_residual, momentum_rank_multiplier, rank_multiplier
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
-            lmbd=lmbd,
+            prox_reg=resolved_prox_reg,
             momentum=momentum,
             scale_lmbd_with_lr=scale_lmbd_with_lr,
             start_turn=start_turn,
@@ -117,7 +125,11 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
 
         lorsum_args = {
             "num_iters": self.defaults["lookahead_iters"],
-            "lmbd": lr * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
+            "lmbd": (
+                lr * self.defaults["prox_reg"]
+                if self.defaults["scale_lmbd_with_lr"]
+                else self.defaults["prox_reg"]
+            ),
         }
 
         if "prev" not in pstate_in and "prev" not in pstate_out:
@@ -159,10 +171,11 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
-        lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # TODO: remove this?
+        prox_reg: float | None = None,
+        lmbd: float | None = None,
+        lmbd_momentum: float | None = None,
         momentum: float = 0.0,
-        dampening: float = 0.0,  # TODO: might not be necessary
+        dampening: float = 0.0,
         use_momentum_residual: bool = False,
         momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
@@ -173,10 +186,20 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         which_vr: str = "mars",  # "storm" or "mars"
         correction_strength: float = 0.5,
     ) -> None:
-        # sanity checks
+        warnings.warn(
+            "PSILoraOptimizerVR is experimental and deprecated. It may be removed in a future release.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        resolved_prox_reg = resolve_prox_reg(
+            prox_reg=prox_reg,
+            lmbd=lmbd,
+            default=1e-2,
+            owner=self.__class__.__name__,
+        )
         assert lr > 0.0
         assert lookahead_iters >= 0
-        assert lmbd >= 0.0
+        assert resolved_prox_reg >= 0.0
         resolved_momentum_rank_multiplier = (
             rank_multiplier
             if momentum_rank_multiplier is None
@@ -190,7 +213,7 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
-            lmbd=lmbd,
+            prox_reg=resolved_prox_reg,
             momentum=momentum,
             scale_lmbd_with_lr=scale_lmbd_with_lr,
             start_turn=start_turn,
@@ -224,7 +247,11 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         max_grad_norm = group["max_grad_norm"]
         lorsum_args = {
             "num_iters": self.defaults["lookahead_iters"],
-            "lmbd": lr * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
+            "lmbd": (
+                lr * self.defaults["prox_reg"]
+                if self.defaults["scale_lmbd_with_lr"]
+                else self.defaults["prox_reg"]
+            ),
         }
 
         # Evaluate grad at current params

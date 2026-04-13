@@ -1,10 +1,10 @@
-from __future__ import annotations
-
 from transformers import HfArgumentParser
+import pytest
 
 from src.psilora_training_args import (
     PSILoRASeq2SeqTrainingArguments,
     PSILoRATrainingArguments,
+    reject_legacy_adapter_cli_flags,
     resolve_psilora_hyperparams,
     resolve_svdlora_hyperparams,
 )
@@ -34,6 +34,8 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
         args=[
             "--output_dir",
             "/tmp/psilora-test",
+            "--psilora_prox_reg",
+            "2.5e-2",
             "--psilora_rank_multiplier",
             "2.5",
             "--psilora_momentum_rank_multiplier",
@@ -49,6 +51,7 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
         ]
     )
 
+    assert args.psilora_prox_reg == 2.5e-2
     assert args.psilora_rank_multiplier == 2.5
     assert args.psilora_momentum_rank_multiplier == 3.5
     assert args.psilora_metric_rank_multiplier == 4.5
@@ -57,22 +60,18 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
     assert args.lora_pro_eps == 1e-7
 
 
-def test_resolve_psilora_hyperparams_prefers_legacy_rank_alias_when_present() -> None:
+def test_resolve_psilora_hyperparams_reads_canonical_prox_reg() -> None:
     parser = HfArgumentParser((PSILoRATrainingArguments,))
     (args,) = parser.parse_args_into_dataclasses(
         args=[
             "--output_dir",
             "/tmp/psilora-test",
-            "--psilora_rank_multiplier",
-            "2.0",
-            "--psilora_rank_mult",
+            "--psilora_prox_reg",
             "4.0",
         ]
     )
     resolved = resolve_psilora_hyperparams(args)
-    assert resolved.rank_multiplier == 4.0
-    assert resolved.momentum_rank_multiplier == 4.0
-    assert resolved.metric_rank_multiplier == 4.0
+    assert resolved.prox_reg == 4.0
 
 
 def test_resolve_psilora_hyperparams_prefers_dedicated_rank_multiplier_overrides() -> None:
@@ -83,8 +82,6 @@ def test_resolve_psilora_hyperparams_prefers_dedicated_rank_multiplier_overrides
             "/tmp/psilora-test",
             "--psilora_rank_multiplier",
             "2.0",
-            "--psilora_rank_mult",
-            "4.0",
             "--psilora_momentum_rank_multiplier",
             "6.0",
             "--psilora_metric_rank_multiplier",
@@ -92,9 +89,46 @@ def test_resolve_psilora_hyperparams_prefers_dedicated_rank_multiplier_overrides
         ]
     )
     resolved = resolve_psilora_hyperparams(args)
-    assert resolved.rank_multiplier == 4.0
+    assert resolved.rank_multiplier == 2.0
     assert resolved.momentum_rank_multiplier == 6.0
     assert resolved.metric_rank_multiplier == 7.0
+
+
+def test_resolve_psilora_hyperparams_accepts_deprecated_lmbd_alias_with_warning() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+            "--psilora_lmbd",
+            "0.03",
+        ]
+    )
+    with pytest.warns(DeprecationWarning, match="psilora_lmbd"):
+        resolved = resolve_psilora_hyperparams(args)
+    assert resolved.prox_reg == 0.03
+
+
+def test_resolve_psilora_hyperparams_prefers_prox_reg_over_lmbd_alias_with_warning() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+            "--psilora_prox_reg",
+            "0.04",
+            "--psilora_lmbd",
+            "0.03",
+        ]
+    )
+    with pytest.warns(DeprecationWarning, match="Both `--psilora_prox_reg`"):
+        resolved = resolve_psilora_hyperparams(args)
+    assert resolved.prox_reg == 0.04
+
+
+def test_psilora_training_args_reject_removed_rank_mult_alias() -> None:
+    with pytest.raises(ValueError, match="psilora_rank_mult"):
+        reject_legacy_adapter_cli_flags(["--psilora_rank_mult=3.0"])
 
 
 def test_psilora_training_args_accept_svdlora_projection_runtime_knobs() -> None:

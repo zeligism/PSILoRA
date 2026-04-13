@@ -7,6 +7,7 @@ from .common import (
     PSILORA_MODULE_KEY,
     copy_update_and_maybe_shrink_,
     logger,
+    resolve_prox_reg,
     resolve_rank_budget,
 )
 
@@ -24,10 +25,11 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
-        lmbd: float = 1e-2,
-        lmbd_momentum: float | None = None,  # TODO: remove this?
+        prox_reg: float | None = None,
+        lmbd: float | None = None,
+        lmbd_momentum: float | None = None,
         momentum: float = 0.0,
-        dampening: float = 0.0,  # TODO: might not be necessary
+        dampening: float = 0.0,
         use_momentum_residual: bool = False,
         momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
@@ -37,10 +39,15 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         sgd_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "none",  # "none", "scalar_quartic", "gram_quartic"
     ) -> None:
-        # sanity checks
+        resolved_prox_reg = resolve_prox_reg(
+            prox_reg=prox_reg,
+            lmbd=lmbd,
+            default=1e-2,
+            owner=self.__class__.__name__,
+        )
         assert lr > 0.0
         assert lookahead_iters >= 0
-        assert lmbd >= 0.0
+        assert resolved_prox_reg >= 0.0
 
         resolved_momentum_rank_multiplier = (
             rank_multiplier
@@ -51,8 +58,8 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             lr=lr,
             base_lr=lr,
             lookahead_iters=lookahead_iters,
-            lmbd=lmbd,
-            lmbd_momentum=lmbd if lmbd_momentum is None else lmbd_momentum,
+            prox_reg=resolved_prox_reg,
+            lmbd_momentum=resolved_prox_reg if lmbd_momentum is None else lmbd_momentum,
             momentum=momentum,
             dampening=dampening,
             use_momentum_residual=use_momentum_residual,
@@ -131,6 +138,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             
             input = input.to(device=weight_in.device, dtype=weight_in.dtype)
             grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
+            self._init_buffers(weight_in, weight_out)
 
             # Combined subspace-iteration update is the only supported path.
             self.subspace_iteration_step(
@@ -153,36 +161,26 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         pstate_out = self.state[weight_out]
         buf_factor_in = pstate_in["momentum_factor"]
         buf_factor_out = pstate_out["momentum_factor"]
-        lmbd = lr * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"]
+        prox_reg = (
+            lr * self.defaults["prox_reg"]
+            if self.defaults["scale_lmbd_with_lr"]
+            else self.defaults["prox_reg"]
+        )
 
-        # M = grad_output.T @ input + momentum * (buf_factor_out @ buf_factor_in)
-        # U, Vt = naive_orthogonalize(M)
-
-        # Preconditioned low-rank momentum
         weight_in_t, weight_out_t = low_rank_sum(
             factors=(
                 (weight_in, weight_out),  # weight = weight_out @ weight_in
                 (input, grad_output.T),  # grad_weight = grad_output^T @ input
                 (buf_factor_in, buf_factor_out),  # buf = buf_factor_in @ buf_factor_out
-                # (Vt, U),
             ),
             coefficients=(1.0, -lr * (1 - dampening) * grad_scale, -lr * momentum),
-            # coefficients=(1.0, -lr),
             num_iters=self.defaults["lookahead_iters"],
-            lmbd=lmbd,
+            lmbd=prox_reg,
         )
 
         copy_update_and_maybe_shrink_(
             weight_in, weight_out, weight_in_t, weight_out_t, self.defaults["quartic_kernel"]
         )
-
-        # # XXX: DEBUG
-        # G = grad_output.T @ input
-        # M = G.add(buf_factor_out @ buf_factor_in, alpha=momentum)
-        # U, S, Vt = torch.linalg.svd((weight_out @ weight_in).sub(M, alpha=lr))
-        # r = weight_in.shape[0]
-        # weight_in.copy_(torch.diag(S[:r]) @ Vt[:r, :])
-        # weight_out.copy_(U[:, :r])
 
     def update_lowrank_momentum(self, weight_in, weight_out, input, grad_output, lr, momentum, dampening=0.0, grad_scale=1.0):
         pstate_in = self.state[weight_in]
@@ -208,15 +206,6 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             )
             buf_factor_in.copy_(buf_factor_in_next)
             buf_factor_out.copy_(buf_factor_out_next)
-
-            # # XXX: DEBUG
-            # M = (grad_output.T @ input).add(buf_factor_out @ buf_factor_in, alpha=momentum)
-            # # U, S, Vt = torch.linalg.svd(M)
-            # # r = buf_factor_in.shape[0]
-            # # buf_factor_in.copy_(torch.diag(S[:r] ** 0.5) @ Vt[:r, :])
-            # # buf_factor_out.copy_(U[:, :r] @ torch.diag(S[:r] ** 0.5))
-            # pstate_in["momentum_factor"] = M
-            # pstate_out["momentum_factor"] = torch.eye(M.shape[0]).to(M)
 
         else:
             res_factor_in = pstate_in["momentum_residual_factor"]
@@ -263,7 +252,8 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         model_context: nn.Module,
         lr: float = 0.001,
         lookahead_iters: int = 1,
-        lmbd: float = 1e-2,
+        prox_reg: float | None = None,
+        lmbd: float | None = None,
         lmbd_momentum: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
@@ -274,16 +264,21 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         sgd_args_for_other_parameters: dict | None = None,
         rank_multiplier: float = 1.0,
     ) -> None:
-        # sanity checks
+        resolved_prox_reg = resolve_prox_reg(
+            prox_reg=prox_reg,
+            lmbd=lmbd,
+            default=1e-2,
+            owner=self.__class__.__name__,
+        )
         assert lr > 0.0
         assert lookahead_iters >= 0
-        assert lmbd >= 0.0
+        assert resolved_prox_reg >= 0.0
         del momentum_rank_multiplier, rank_multiplier
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
-            lmbd=lmbd,
-            lmbd_momentum=lmbd_momentum or lmbd,
+            prox_reg=resolved_prox_reg,
+            lmbd_momentum=lmbd_momentum or resolved_prox_reg,
             momentum=momentum,
             dampening=dampening,
             scale_lmbd_with_lr=scale_lmbd_with_lr,
@@ -349,7 +344,11 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
                 ),
                 coefficients=(1.0, -lr * (1 - dampening) * clip_coef),
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=lr * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"],
+                lmbd=(
+                    lr * self.defaults["prox_reg"]
+                    if self.defaults["scale_lmbd_with_lr"]
+                    else self.defaults["prox_reg"]
+                ),
             )
             weight_in.copy_(weight_in_t)
             weight_out.copy_(weight_out_t)
@@ -369,8 +368,12 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         pstate_out = self.state[weight_out]
 
         # Compute preconditioned gradients
-        lmbd = lr * self.defaults["lmbd"] if self.defaults["scale_lmbd_with_lr"] else self.defaults["lmbd"]
-        eye = torch.eye(weight_in.shape[0]).mul(lmbd).to(weight_in)
+        prox_reg = (
+            lr * self.defaults["prox_reg"]
+            if self.defaults["scale_lmbd_with_lr"]
+            else self.defaults["prox_reg"]
+        )
+        eye = torch.eye(weight_in.shape[0]).mul(prox_reg).to(weight_in)
         precond_in = _solve(weight_out.T @ weight_out + eye, weight_out.T)
         precond_out = _solve(weight_in @ weight_in.T + eye, weight_in).T
         grad_weight_in = (precond_in @ grad_output.T) @ input

@@ -3,7 +3,7 @@ import torch.nn as nn
 
 from ..utils import precond_lora_grad_
 from .base import PSILoraOptimizerBase
-from .common import PSILORA_MODULE_KEY
+from .common import PSILORA_MODULE_KEY, resolve_prox_reg
 
 
 # ================================================================
@@ -18,16 +18,23 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
         *,
         model_context: nn.Module,
         lr: float = 0.001,
-        lmbd: float = 1e-2,
+        prox_reg: float | None = None,
+        lmbd: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
         weight_decay: float = 0.0,
         max_grad_norm: float = 0.0,
     ) -> None:
+        resolved_prox_reg = resolve_prox_reg(
+            prox_reg=prox_reg,
+            lmbd=lmbd,
+            default=1e-2,
+            owner=self.__class__.__name__,
+        )
 
         defaults = dict(
             lr=lr,
-            lmbd=lmbd,
+            prox_reg=resolved_prox_reg,
             momentum=momentum,
             dampening=dampening,
             weight_decay=weight_decay,
@@ -47,12 +54,6 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
         momentum = group["momentum"]
         dampening = group["dampening"]
         weight_decay = group["weight_decay"]
-        max_grad_norm = group["max_grad_norm"]
-
-        # XXX: experimental (gradnorm based on full model or lora model?)
-        # # Gradient clipping
-        # if max_grad_norm > 0.0:
-        #     self.clip_grads_(max_grad_norm)
 
         # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
@@ -64,7 +65,7 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
 
             # Precondition then step
             weight_in, weight_out = self.get_lora_weights(module)
-            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"])
+            precond_lora_grad_(weight_in, weight_out, lmbd=group["prox_reg"])
             self.sgd_step_(weight_in, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
             self.sgd_step_(weight_out, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
 
@@ -82,14 +83,21 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         *,
         model_context: nn.Module,
         lr: float = 0.001,
-        lmbd: float = 1e-2,
+        prox_reg: float | None = None,
+        lmbd: float | None = None,
         betas: tuple[float, float] = (0.9, 0.999),
         weight_decay: float = 1e-4,
     ) -> None:
+        resolved_prox_reg = resolve_prox_reg(
+            prox_reg=prox_reg,
+            lmbd=lmbd,
+            default=1e-2,
+            owner=self.__class__.__name__,
+        )
 
         defaults = dict(
             lr=lr,
-            lmbd=lmbd,
+            prox_reg=resolved_prox_reg,
             betas=betas,
             weight_decay=weight_decay,
         )
@@ -110,7 +118,7 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self.get_lora_weights(module)
-            precond_lora_grad_(weight_in, weight_out, lmbd=group["lmbd"])
+            precond_lora_grad_(weight_in, weight_out, lmbd=group["prox_reg"])
             self.adam_step_(weight_in, lr, betas=betas, weight_decay=weight_decay)
             self.adam_step_(weight_out, lr, betas=betas, weight_decay=weight_decay)
 

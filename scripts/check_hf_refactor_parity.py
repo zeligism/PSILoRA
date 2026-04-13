@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-from __future__ import annotations
 
 import argparse
 import json
@@ -180,7 +179,7 @@ CASE_SPECS: dict[str, CaseSpec] = {
             "4",
             "--lora_alpha",
             "4",
-            "--psilora_lmbd",
+            "--psilora_prox_reg",
             "1e-2",
         ),
     ),
@@ -242,7 +241,7 @@ CASE_SPECS: dict[str, CaseSpec] = {
             "4",
             "--psilora_lookahead_iters",
             "0",
-            "--psilora_lmbd",
+            "--psilora_prox_reg",
             "1e-2",
             "--learning_rate_for_non_lora",
             "1e-3",
@@ -272,7 +271,7 @@ CASE_SPECS: dict[str, CaseSpec] = {
             "4",
             "--psilora_lookahead_iters",
             "0",
-            "--psilora_lmbd",
+            "--psilora_prox_reg",
             "1e-2",
             "--psilora_damping",
             "1e-5",

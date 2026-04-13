@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-from __future__ import annotations
 
 import argparse
 import csv
@@ -300,7 +299,7 @@ def _hf_method_args(method: str) -> list[str]:
             "4",
             "--psilora_lookahead_iters",
             "0",
-            "--psilora_lmbd",
+            "--psilora_prox_reg",
             "1e-2",
             "--learning_rate_for_non_lora",
             "1e-3",
@@ -327,7 +326,7 @@ def _hf_method_args(method: str) -> list[str]:
             "4",
             "--psilora_lookahead_iters",
             "0",
-            "--psilora_lmbd",
+            "--psilora_prox_reg",
             "1e-2",
             "--learning_rate_for_non_lora",
             "1e-3",

@@ -421,7 +421,7 @@ def main():
         model,
         training_args,
         task_type="SEQ_CLS",
-        fan_in_fan_out=True,  # XXX: kept for RoBERTa backward compatibility
+        fan_in_fan_out=False,
         modules_to_save=["classifier", "score"],
         log=logger,
     )

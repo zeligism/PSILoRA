@@ -1,4 +1,3 @@
-from __future__ import annotations
 
 import os
 import subprocess
@@ -377,7 +376,7 @@ def test_hf_clm_scaled_psilora_ddp_smoke(tmp_path: Path) -> None:
         "4",
         "--psilora_lookahead_iters",
         "0",
-        "--psilora_lmbd",
+        "--psilora_prox_reg",
         "1e-2",
         "--psilora_damping",
         "1e-5",
