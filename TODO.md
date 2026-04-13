@@ -71,3 +71,4 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
 - [ ] Remove legacy stuff.
 - [ ] Remove python2 stuff like `from __future__ import annotations`.
 - [ ] Improve structure of code files and directories.
+- [ ] If you see item, consider adding new high-impact items to this this file. If no high-impact items exist, the note that in your answer and in this file clearly and consider adding medium-impact items, and so on.
