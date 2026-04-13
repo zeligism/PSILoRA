@@ -47,6 +47,103 @@ def _run_scaled_steps(
         optimizer.step()
 
 
+def _freeze_non_lora_params(model: LoRALinear) -> None:
+    for name, param in model.named_parameters():
+        if name not in {"lora_A", "lora_B"}:
+            param.requires_grad_(False)
+
+
+@torch.no_grad()
+def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
+    group = optimizer.param_groups[0]
+    lr = group["lr"]
+    beta1, beta2 = group["betas"]
+    group["step"] = group.get("step", 0) + 1
+    max_grad_norm = group["max_grad_norm"]
+    clip_coef = 1.0
+
+    if max_grad_norm > 0.0:
+        clip_coef = optimizer.clip_grads_(
+            max_grad_norm,
+            dont_clip=False,
+            use_metric=False,
+            use_lora_norm=False,
+        )
+
+    for name, module in optimizer.lora_modules.items():
+        key = getattr(module, PSILORA_MODULE_KEY, name)
+        input = optimizer.inputs.pop(key, None)
+        grad_output = optimizer.grad_outputs.pop(key, None)
+        optimizer.is_stale_grad_outputs[key] = True
+
+        weight_in, weight_out = optimizer.get_lora_weights(module)
+        if input is None or grad_output is None:
+            if weight_in.grad is None or weight_out.grad is None:
+                continue
+            optimizer._record_fallback_step()
+            optimizer.sgd_step_(weight_in, lr)
+            optimizer.sgd_step_(weight_out, lr)
+            continue
+
+        input = input.to(device=weight_in.device)
+        grad_output = grad_output.to(device=weight_in.device)
+        if input.dtype != torch.float32:
+            input = input.to(dtype=torch.float32)
+        if grad_output.dtype != torch.float32:
+            grad_output = grad_output.to(dtype=torch.float32)
+        if clip_coef != 1.0:
+            input = input.mul(clip_coef)
+        lr_step = group["lr"]
+
+        metric_in, metric_out = optimizer.compute_metrics_and_update(
+            weight_in, weight_out, input, grad_output
+        )
+
+        if group["step"] < group["start_precondition_step"]:
+            optimizer.adam_step_(weight_in, lr_step, betas=(beta1, beta2))
+            optimizer.adam_step_(weight_out, lr_step, betas=(beta1, beta2))
+            continue
+
+        lmbd = (
+            group["lr"] * optimizer.defaults["lmbd"]
+            if optimizer.defaults["scale_lmbd_with_lr"]
+            else optimizer.defaults["lmbd"]
+        )
+        lmbd = max(lmbd, 1e-5)
+
+        pstate_in = optimizer.state[weight_in]
+        pstate_out = optimizer.state[weight_out]
+        if "prev" not in pstate_in and "prev" not in pstate_out:
+            pstate_in["prev"] = weight_in.clone().detach()
+            pstate_out["prev"] = weight_out.clone().detach()
+
+        weight_in_proj, weight_out_proj = scaled_low_rank_sum(
+            factors=[
+                (weight_in, weight_out),
+                (input, grad_output.T),
+            ],
+            coefficients=[1.0, -lr_step],
+            metrics=(metric_in, metric_out),
+            num_iters=optimizer.defaults["lookahead_iters"],
+            lmbd=lmbd,
+        )
+
+        weight_in_heavyball, weight_out_heavyball = low_rank_sum(
+            factors=(
+                (weight_in_proj, weight_out_proj),
+                (pstate_in["prev"], pstate_out["prev"]),
+            ),
+            coefficients=(1.0 + beta1, -beta1),
+            num_iters=optimizer.defaults["lookahead_iters"],
+            lmbd=lmbd,
+        )
+
+        pstate_in["prev"] = weight_in_proj.clone().detach()
+        pstate_out["prev"] = weight_out_proj.clone().detach()
+        weight_in.copy_(weight_in_heavyball)
+        weight_out.copy_(weight_out_heavyball)
+
+
 def test_psilora_step_matches_explicit_low_rank_sum_update() -> None:
     torch.manual_seed(13)
     model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
@@ -478,6 +575,102 @@ def test_scaled_psilora_production_path_matches_legacy_with_bounded_drift() -> N
     assert rel_in < 2e-2
     # lora_B can stay near zero for this tiny run, so also accept a small absolute delta bound.
     assert rel_out < 2e-2 or delta_out.item() < 5e-3
+
+
+def test_scaled_psilora_fista_prev_buffers_are_reused_across_steps() -> None:
+    torch.manual_seed(5150)
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    _freeze_non_lora_params(model)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=1,
+        lmbd=1e-2,
+        betas=(0.7, 0.9),
+        damping=0.1,
+        metric_type="diagonal",
+        scaled_momentum_mode="fista",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    prev_in_ptr = None
+    prev_out_ptr = None
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        inputs = torch.randn(8, 5)
+        targets = torch.randn(8, 4)
+        loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+        loss.backward()
+        optimizer.step()
+
+        pstate_in = optimizer.state[model.lora_A]
+        pstate_out = optimizer.state[model.lora_B]
+        assert pstate_in.get("prev_initialized") is True
+        assert pstate_in["prev"].shape == model.lora_A.shape
+        assert pstate_out["prev"].shape == model.lora_B.shape
+
+        if prev_in_ptr is None:
+            prev_in_ptr = pstate_in["prev"].data_ptr()
+            prev_out_ptr = pstate_out["prev"].data_ptr()
+        else:
+            assert pstate_in["prev"].data_ptr() == prev_in_ptr
+            assert pstate_out["prev"].data_ptr() == prev_out_ptr
+
+
+def test_scaled_psilora_fista_matches_legacy_clone_reference() -> None:
+    torch.manual_seed(9001)
+    baseline = LoRALinear(in_features=6, out_features=5, rank=3, bias=False)
+    model_new = _clone_lora_linear(baseline)
+    model_legacy = _clone_lora_linear(baseline)
+    _freeze_non_lora_params(model_new)
+    _freeze_non_lora_params(model_legacy)
+
+    common_kwargs = dict(
+        lr=0.03,
+        lookahead_iters=1,
+        lmbd=1e-2,
+        betas=(0.8, 0.95),
+        damping=0.1,
+        metric_type="diagonal",
+        scaled_momentum_mode="fista",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+    optimizer_new = ScaledPSILoraOptimizer(
+        model_new.parameters(),
+        model_context=model_new,
+        **common_kwargs,
+    )
+    optimizer_legacy = ScaledPSILoraOptimizer(
+        model_legacy.parameters(),
+        model_context=model_legacy,
+        **common_kwargs,
+    )
+
+    generator = torch.Generator().manual_seed(20260413)
+    batches = [
+        (
+            torch.randn(8, 6, generator=generator),
+            torch.randn(8, 5, generator=generator),
+        )
+        for _ in range(3)
+    ]
+
+    for inputs, targets in batches:
+        optimizer_new.zero_grad(set_to_none=True)
+        loss_new = torch.nn.functional.mse_loss(model_new(inputs), targets, reduction="mean")
+        loss_new.backward()
+        optimizer_new.step()
+
+        optimizer_legacy.zero_grad(set_to_none=True)
+        loss_legacy = torch.nn.functional.mse_loss(model_legacy(inputs), targets, reduction="mean")
+        loss_legacy.backward()
+        _manual_legacy_scaled_fista_step(optimizer_legacy)
+
+    assert torch.allclose(model_new.lora_A, model_legacy.lora_A, atol=1e-6, rtol=0.0)
+    assert torch.allclose(model_new.lora_B, model_legacy.lora_B, atol=1e-6, rtol=0.0)
 
 
 def test_psilora_and_psilora_proj_match_when_momentum_is_disabled() -> None:

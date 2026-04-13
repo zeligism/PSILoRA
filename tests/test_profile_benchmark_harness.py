@@ -4,6 +4,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -150,3 +151,115 @@ def test_profile_benchmark_dry_run_accepts_method_filter_and_custom_pattern() ->
         "[hf_glue:psilora]",
         "[hf_glue:scaled_psilora]",
     }
+
+
+def test_validate_hf_cache_env_paths_reports_invalid_directory_binding(tmp_path: Path) -> None:
+    benchmark = _load_profile_benchmark_module()
+    not_a_directory = tmp_path / "hf_cache_file"
+    not_a_directory.write_text("x", encoding="utf-8")
+
+    env = {
+        "HF_HOME": str(not_a_directory),
+        "HF_DATASETS_CACHE": str(tmp_path / "datasets_cache"),
+        "TRANSFORMERS_CACHE": str(tmp_path / "transformers_cache"),
+    }
+    errors = benchmark.validate_hf_cache_env_paths(env)
+
+    assert len(errors) == 1
+    assert "HF_HOME=" in errors[0]
+    assert "not a directory" in errors[0]
+
+
+def test_main_fails_fast_when_hf_cache_preflight_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    benchmark = _load_profile_benchmark_module()
+
+    args = types.SimpleNamespace(
+        fallback_pattern=benchmark.DEFAULT_FALLBACK_PATTERN,
+        dry_run=False,
+        baseline_root=None,
+    )
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    monkeypatch.setattr(
+        benchmark,
+        "validate_hf_cache_env_paths",
+        lambda env=None: ["HF_HOME=/read-only/cache (directory is not writable)"],
+    )
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    exit_code = benchmark.main()
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "HF cache preflight failed:" in captured.err
+    assert "HF_HOME=/read-only/cache (directory is not writable)" in captured.err
+    assert "does not override inherited HF cache env vars" in captured.err
+
+
+def test_write_aggregate_reports_emits_markdown_with_baseline_deltas(tmp_path: Path) -> None:
+    benchmark = _load_profile_benchmark_module()
+    output_root = tmp_path / "after"
+    baseline_root = tmp_path / "before"
+
+    case_reports = [
+        {
+            "suite": "toy",
+            "method": "psilora",
+            "device": "cpu",
+            "status": "ok",
+            "failures": [],
+            "returncode": 0,
+            "stdout": "toy/psilora/stdout.log",
+            "stderr": "toy/psilora/stderr.log",
+            "profile_json": "toy/psilora/profile.json",
+            "profile_csv": "toy/psilora/profile.csv",
+            "fallback_regex_count": 0,
+            "mean_step_time_s": 1.5,
+            "max_cuda_peak_allocated_bytes": 192,
+            "max_cuda_peak_reserved_bytes": 320,
+            "command": "python -m src.run method=lora optimizer=psilora",
+        }
+    ]
+    baseline_report = {
+        "cases": [
+            {
+                "suite": "toy",
+                "method": "psilora",
+                "status": "ok",
+                "mean_step_time_s": 1.0,
+                "max_cuda_peak_allocated_bytes": 128,
+                "max_cuda_peak_reserved_bytes": 240,
+            }
+        ]
+    }
+    run_metadata = {
+        "seed": 1234,
+        "warmup_steps": 0,
+        "measured_steps": 1,
+        "trace_steps": 0,
+        "methods": ["psilora", "scaled_psilora"],
+        "fallback_pattern": benchmark.DEFAULT_FALLBACK_PATTERN,
+        "invocation": "python scripts/run_profile_benchmark.py --methods psilora,scaled_psilora",
+    }
+
+    benchmark.write_aggregate_reports(
+        output_root,
+        case_reports,
+        run_metadata=run_metadata,
+        baseline_root=baseline_root,
+        baseline_report=baseline_report,
+    )
+
+    report_path = output_root / "report.md"
+    assert report_path.exists()
+    report_text = report_path.read_text(encoding="utf-8")
+
+    assert "# Runtime Profile Benchmark Report" in report_text
+    assert "## Run Metadata" in report_text
+    assert "## Baseline Comparison" in report_text
+    assert "| toy | psilora | ok -> ok | +0.500000 | +50.00% | +64 | +80 |" in report_text
+    assert "`toy:psilora`" in report_text

@@ -351,9 +351,25 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
 
             if group["scaled_momentum_mode"] == "fista":
                 pstate_out = self.state[weight_out]
-                if "prev" not in pstate_in and "prev" not in pstate_out:
-                    pstate_in["prev"] = weight_in.clone().detach()
-                    pstate_out["prev"] = weight_out.clone().detach()
+                prev_initialized = bool(pstate_in.get("prev_initialized", False))
+                prev_in = self._ensure_state_tensor(
+                    pstate_in,
+                    "prev",
+                    shape=tuple(weight_in.shape),
+                    device=weight_in.device,
+                    dtype=weight_in.dtype,
+                )
+                prev_out = self._ensure_state_tensor(
+                    pstate_out,
+                    "prev",
+                    shape=tuple(weight_out.shape),
+                    device=weight_out.device,
+                    dtype=weight_out.dtype,
+                )
+                if not prev_initialized:
+                    prev_in.copy_(weight_in)
+                    prev_out.copy_(weight_out)
+                    pstate_in["prev_initialized"] = True
 
                 weight_in_proj, weight_out_proj = scaled_low_rank_sum(
                     factors=[
@@ -369,15 +385,15 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 weight_in_heavyball, weight_out_heavyball = low_rank_sum(
                     factors=(
                         (weight_in_proj, weight_out_proj),
-                        (pstate_in["prev"], pstate_out["prev"]),
+                        (prev_in, prev_out),
                     ),
                     coefficients=(1.0 + beta1, -beta1),
                     num_iters=self.defaults["lookahead_iters"],
                     lmbd=lmbd,
                 )
 
-                pstate_in["prev"] = weight_in_proj.clone().detach()
-                pstate_out["prev"] = weight_out_proj.clone().detach()
+                prev_in.copy_(weight_in_proj)
+                prev_out.copy_(weight_out_proj)
                 weight_in.copy_(weight_in_heavyball)
                 weight_out.copy_(weight_out_heavyball)
             elif group["scaled_momentum_mode"] == "naive":

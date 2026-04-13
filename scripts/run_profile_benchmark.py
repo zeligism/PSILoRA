@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -33,6 +34,11 @@ DEFAULT_METHODS = (
     "scaled_psilora",
 )
 DEFAULT_FALLBACK_PATTERN = r"Fallback .* step"
+HF_CACHE_ENV_VARS = (
+    "HF_HOME",
+    "HF_DATASETS_CACHE",
+    "TRANSFORMERS_CACHE",
+)
 
 
 def count_fallback_step_messages(text: str, fallback_pattern: re.Pattern[str]) -> int:
@@ -99,6 +105,12 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_FALLBACK_PATTERN,
         help="Regex used to detect fallback-step warnings in command stdout/stderr.",
     )
+    parser.add_argument(
+        "--baseline-root",
+        type=Path,
+        default=None,
+        help="Optional baseline benchmark output root for before/after delta reporting.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print generated commands without executing them.")
     args = parser.parse_args()
     try:
@@ -120,6 +132,51 @@ def _set_or_append_arg(command: list[str], flag: str, value: str) -> list[str]:
 
 def _profile_paths(case_dir: Path) -> tuple[Path, Path, Path]:
     return case_dir / "profile.json", case_dir / "profile.csv", case_dir / "trace"
+
+
+def _is_effectively_writable_dir(path: Path) -> tuple[bool, str]:
+    resolved = path.expanduser()
+    if resolved.exists():
+        if not resolved.is_dir():
+            return False, "path exists but is not a directory"
+        if os.access(resolved, os.W_OK | os.X_OK):
+            return True, ""
+        return False, "directory is not writable"
+
+    parent = resolved
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if not parent.exists():
+        return False, "no existing parent directory found"
+    if not parent.is_dir():
+        return False, f"parent '{parent}' is not a directory"
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return False, f"parent directory '{parent}' is not writable"
+    return True, ""
+
+
+def validate_hf_cache_env_paths(env: dict[str, str] | None = None) -> list[str]:
+    env_map = os.environ if env is None else env
+    errors: list[str] = []
+    for env_var in HF_CACHE_ENV_VARS:
+        raw_path = env_map.get(env_var)
+        if not raw_path:
+            continue
+        path = Path(raw_path).expanduser()
+        is_writable, reason = _is_effectively_writable_dir(path)
+        if not is_writable:
+            errors.append(f"{env_var}={path} ({reason})")
+    return errors
+
+
+def print_hf_cache_preflight_errors(errors: list[str]) -> None:
+    if not errors:
+        return
+    print("HF cache preflight failed:", file=sys.stderr)
+    for error in errors:
+        print(f"  - {error}", file=sys.stderr)
+    print("Update these env vars to writable directories and rerun.", file=sys.stderr)
+    print("This harness does not override inherited HF cache env vars.", file=sys.stderr)
 
 
 def _toy_method_args(method: str) -> list[str]:
@@ -430,10 +487,129 @@ def run_case(case: BenchmarkCase, *, fallback_pattern: re.Pattern[str]) -> dict[
         "mean_step_time_s": float(timings.get("wall_time_s", {}).get("mean", 0.0)),
         "max_cuda_peak_allocated_bytes": int(memory.get("max_cuda_peak_allocated_bytes", 0)),
         "max_cuda_peak_reserved_bytes": int(memory.get("max_cuda_peak_reserved_bytes", 0)),
+        "command": " ".join(str(token) for token in case.command),
     }
 
 
-def write_aggregate_reports(output_root: Path, case_reports: list[dict[str, Any]]) -> None:
+def _format_percent(delta: float, base: float) -> str:
+    if base == 0.0:
+        return "n/a"
+    return f"{(delta / base) * 100.0:+.2f}%"
+
+
+def _load_baseline_report(baseline_root: Path) -> dict[str, Any]:
+    baseline_profile_path = baseline_root / "profile.json"
+    if not baseline_profile_path.exists():
+        raise ValueError(f"Baseline profile file not found: {baseline_profile_path}")
+    try:
+        payload = json.loads(baseline_profile_path.read_text(encoding="utf-8"))
+    except Exception as err:  # pragma: no cover - defensive
+        raise ValueError(f"Failed to parse baseline profile JSON: {err}") from err
+    if not isinstance(payload, dict) or not isinstance(payload.get("cases"), list):
+        raise ValueError(f"Invalid baseline profile format: {baseline_profile_path}")
+    return payload
+
+
+def write_markdown_report(
+    output_root: Path,
+    *,
+    case_reports: list[dict[str, Any]],
+    run_metadata: dict[str, Any],
+    baseline_root: Path | None,
+    baseline_report: dict[str, Any] | None,
+) -> None:
+    lines: list[str] = []
+    lines.append("# Runtime Profile Benchmark Report")
+    lines.append("")
+    lines.append("## Run Metadata")
+    lines.append("")
+    lines.append(f"- Invocation: `{run_metadata['invocation']}`")
+    lines.append(f"- Seed: `{run_metadata['seed']}`")
+    lines.append(f"- Warmup Steps: `{run_metadata['warmup_steps']}`")
+    lines.append(f"- Measured Steps: `{run_metadata['measured_steps']}`")
+    lines.append(f"- Trace Steps: `{run_metadata['trace_steps']}`")
+    lines.append(f"- Methods: `{', '.join(run_metadata['methods'])}`")
+    lines.append(f"- Fallback Pattern: `{run_metadata['fallback_pattern']}`")
+    if baseline_root is not None:
+        lines.append(f"- Baseline Root: `{baseline_root}`")
+    lines.append("")
+
+    num_failed = sum(1 for report in case_reports if report["status"] != "ok")
+    lines.append("## Summary")
+    lines.append("")
+    lines.append(f"- Cases: `{len(case_reports)}`")
+    lines.append(f"- Failed: `{num_failed}`")
+    lines.append("")
+
+    lines.append("## Case Results")
+    lines.append("")
+    lines.append(
+        "| Suite | Method | Status | Mean Step (s) | Peak Alloc (B) | Peak Reserved (B) | Fallback Regex |"
+    )
+    lines.append("|---|---|---|---:|---:|---:|---:|")
+    for report in case_reports:
+        lines.append(
+            f"| {report['suite']} | {report['method']} | {report['status']} | "
+            f"{report['mean_step_time_s']:.6f} | {report['max_cuda_peak_allocated_bytes']} | "
+            f"{report['max_cuda_peak_reserved_bytes']} | {report['fallback_regex_count']} |"
+        )
+    lines.append("")
+
+    if baseline_report is not None:
+        baseline_map: dict[tuple[str, str], dict[str, Any]] = {}
+        for case in baseline_report.get("cases", []):
+            suite = str(case.get("suite", ""))
+            method = str(case.get("method", ""))
+            baseline_map[(suite, method)] = case
+
+        lines.append("## Baseline Comparison")
+        lines.append("")
+        lines.append(
+            "| Suite | Method | Baseline -> Current | Step Delta (s) | Step Delta (%) | "
+            "Peak Alloc Delta (B) | Peak Reserved Delta (B) |"
+        )
+        lines.append("|---|---|---|---:|---:|---:|---:|")
+        for report in case_reports:
+            baseline_case = baseline_map.get((report["suite"], report["method"]))
+            if baseline_case is None:
+                lines.append(
+                    f"| {report['suite']} | {report['method']} | missing -> {report['status']} | n/a | n/a | n/a | n/a |"
+                )
+                continue
+            baseline_step = float(baseline_case.get("mean_step_time_s", 0.0))
+            current_step = float(report["mean_step_time_s"])
+            step_delta = current_step - baseline_step
+            alloc_delta = int(report["max_cuda_peak_allocated_bytes"]) - int(
+                baseline_case.get("max_cuda_peak_allocated_bytes", 0)
+            )
+            reserved_delta = int(report["max_cuda_peak_reserved_bytes"]) - int(
+                baseline_case.get("max_cuda_peak_reserved_bytes", 0)
+            )
+            lines.append(
+                f"| {report['suite']} | {report['method']} | "
+                f"{baseline_case.get('status', 'unknown')} -> {report['status']} | "
+                f"{step_delta:+.6f} | {_format_percent(step_delta, baseline_step)} | "
+                f"{alloc_delta:+d} | {reserved_delta:+d} |"
+            )
+        lines.append("")
+
+    lines.append("## Case Commands")
+    lines.append("")
+    for report in case_reports:
+        lines.append(f"- `{report['suite']}:{report['method']}`: `{report['command']}`")
+    lines.append("")
+
+    (output_root / "report.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def write_aggregate_reports(
+    output_root: Path,
+    case_reports: list[dict[str, Any]],
+    *,
+    run_metadata: dict[str, Any],
+    baseline_root: Path | None = None,
+    baseline_report: dict[str, Any] | None = None,
+) -> None:
     output_root.mkdir(parents=True, exist_ok=True)
 
     aggregate_json = {
@@ -441,6 +617,8 @@ def write_aggregate_reports(output_root: Path, case_reports: list[dict[str, Any]
         "output_root": str(output_root),
         "num_cases": len(case_reports),
         "num_failed": sum(1 for report in case_reports if report["status"] != "ok"),
+        "run_metadata": run_metadata,
+        "baseline_root": str(baseline_root) if baseline_root is not None else None,
         "cases": case_reports,
     }
     (output_root / "profile.json").write_text(json.dumps(aggregate_json, indent=2), encoding="utf-8")
@@ -460,6 +638,7 @@ def write_aggregate_reports(output_root: Path, case_reports: list[dict[str, Any]
         "profile_csv",
         "stdout",
         "stderr",
+        "command",
     ]
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -467,6 +646,14 @@ def write_aggregate_reports(output_root: Path, case_reports: list[dict[str, Any]
         for report in case_reports:
             row = {key: report.get(key) for key in fieldnames}
             writer.writerow(row)
+
+    write_markdown_report(
+        output_root,
+        case_reports=case_reports,
+        run_metadata=run_metadata,
+        baseline_root=baseline_root,
+        baseline_report=baseline_report,
+    )
 
 
 def main() -> int:
@@ -485,6 +672,18 @@ def main() -> int:
             return 2
         if not torch.cuda.is_available():
             print("CUDA is not available; running benchmark on CPU.", file=sys.stderr)
+        cache_errors = validate_hf_cache_env_paths()
+        if cache_errors:
+            print_hf_cache_preflight_errors(cache_errors)
+            return 2
+
+    baseline_report = None
+    if args.baseline_root is not None:
+        try:
+            baseline_report = _load_baseline_report(args.baseline_root)
+        except ValueError as err:
+            print(str(err), file=sys.stderr)
+            return 2
 
     cases = [*build_toy_cases(args), *build_hf_glue_cases(args)]
 
@@ -503,7 +702,22 @@ def main() -> int:
         if report["failures"]:
             print("  failures=" + ", ".join(report["failures"]))
 
-    write_aggregate_reports(args.output_root, reports)
+    run_metadata = {
+        "seed": int(args.seed),
+        "warmup_steps": int(args.warmup_steps),
+        "measured_steps": int(args.measured_steps),
+        "trace_steps": int(args.trace_steps),
+        "methods": list(args.methods),
+        "fallback_pattern": str(args.fallback_pattern),
+        "invocation": " ".join(shlex.quote(token) for token in [sys.executable, *sys.argv]),
+    }
+    write_aggregate_reports(
+        args.output_root,
+        reports,
+        run_metadata=run_metadata,
+        baseline_root=args.baseline_root,
+        baseline_report=baseline_report,
+    )
 
     has_failures = any(report["status"] != "ok" for report in reports)
     return 1 if has_failures else 0

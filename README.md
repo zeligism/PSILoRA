@@ -132,6 +132,27 @@ Use [`scripts/run_profile_benchmark.py`](scripts/run_profile_benchmark.py) to pr
 python scripts/run_profile_benchmark.py --dry-run
 ```
 
+The harness now also emits `report.md` (in addition to `profile.json` and `profile.csv`) and supports before/after deltas:
+
+```bash
+conda run -n oplora python scripts/run_profile_benchmark.py \
+  --methods psilora,scaled_psilora \
+  --seed 1234 \
+  --warmup-steps 0 \
+  --measured-steps 1 \
+  --output-root output/profile_benchmark/bottleneck6_before
+
+conda run -n oplora python scripts/run_profile_benchmark.py \
+  --methods psilora,scaled_psilora \
+  --seed 1234 \
+  --warmup-steps 0 \
+  --measured-steps 1 \
+  --baseline-root output/profile_benchmark/bottleneck6_before \
+  --output-root output/profile_benchmark/bottleneck6_after
+```
+
+For HF cases, cache env paths are validated before execution (`HF_HOME`, `HF_DATASETS_CACHE`, `TRANSFORMERS_CACHE`). If a configured path is not writable, the harness fails fast with a clear diagnostic instead of overriding your environment.
+
 Use [`scripts/run_lm_eval.sh`](scripts/run_lm_eval.sh) to evaluate saved GPT-2 checkpoints or adapters with `lm_eval`.
 
 ```bash
