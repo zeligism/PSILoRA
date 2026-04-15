@@ -71,27 +71,17 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - Added toy Hydra configs: `psilora_async.yaml` and `scaled_psilora_async.yaml`.
     - Updated benchmark matrix to run async variants on toy path and skip HF async variants for now.
   - [x] High-impact follow-up: HF/PEFT async integration for `psilora_async` and `scaled_psilora_async`, including strict single-active-adapter enforcement for PEFT adapter containers, async HF benchmark coverage, and fail-fast checks for unsupported `scaled_psilora_async` runtime modes.
-  - [ ] High-impact follow-up: optionally reintroduce async metric communication in sync `ScaledPSILoraOptimizer` (`scaled.py`) after validating complexity/perf tradeoffs.
-  - [ ] High-impact follow-up: add reduce-scatter/sharded metric comm for `ScaledPSILoraAsyncOptimizer`.
-  - [ ] High-impact follow-up: add checkpoint/restart semantics for in-flight async packets.
-  - [ ] High-impact follow-up: add fused kernels for packet metric/stat computation + updates.
   - [ ] High-impact follow-up: implement true no-LoRA-autograd-grad path (custom autograd/module path) so async optimizers avoid computing LoRA parameter grads entirely.
   - [ ] High-impact follow-up: benchmark/report sync vs async parity and throughput on multi-GPU runs.
   - [ ] Refactor follow-up: adopt base `_iter_layer_records(...)` helper in `psilora_family`/`psilora_proj` and other optimizers for consistent fallback/cache handling.
 
-- [ ] Try to resolve most `TODO` and `XXX` code. For the remaining ones, put them here as explicit items so I can later edit them and give more detailed instructions.
 - [x] Remove most legacy adapter naming surfaces (`--use_*`, `oplora`, and `lmbd` aliases) from implementation/test/config paths; keep notebook-side handling only for historical result parsing.
 - [x] Remove python2 stuff like `from __future__ import annotations`.
 - [x] Rename uppercase variables containing `OPLORA` to `PSILORA`.
 - [x] Rename all variables containing `lmbd` to appropriate `prox_reg` naming across implementation/config/tests/scripts.
 - [x] Remove older `lmbd` legacy variables from implementation while keeping notebook processing for older results.
 - [ ] Clean up this TODO file a bit. Completed TODO lists can either be completely removed or put at the bottom as history.
-- [ ] Improve structure of code files and directories.
-- [ ] Clean up argument handling and variable resolve. Keep the interface simple. Enforce harder standards on the user to reduce confusion.
-- [ ] Clean up code a bit, remove what's considered overkill, unnecessary, or production-grade code for a research paper. This includes tests. The main reason for this is to keep the repo relatively simple, correct, efficient, reproducible, and extensible by future researchers.
-- [ ] If you see item, consider adding new high-impact items to this this file. If no high-impact items exist, the note that in your answer and in this file clearly and consider adding medium-impact items, and so on.
-
-## History (Recently Completed)
+- [ ] Improve structure of code files and directories. Clean up argument handling and variable resolve. Keep the interface simple. Enforce harder standards on the user to reduce confusion. Try to resolve most `TODO` and `XXX` code. For the remaining ones, put them here as explicit items so I can later edit them and give more detailed instructions. Overall, clean up code a bit, remove what's considered overkill, unnecessary, or production-grade code for a research paper. This includes tests. The main reason for this is to keep the repo relatively simple, correct, efficient, reproducible, and extensible by future researchers.
 
 - [x] Hard-break legacy naming migration (`lmbd`/`OPLORA` removal) across core code, HF wiring, configs, scripts, and tests.
 - [x] Rename `lmbd` to canonical `prox_reg` in implementation interfaces (including optimizer signatures and runtime knobs) and remove transition aliases.
