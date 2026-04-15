@@ -200,6 +200,37 @@ def test_validate_adapter_flags_rejects_non_positive_lora_pro_eps() -> None:
         )
 
 
+def test_validate_adapter_flags_enforces_scaled_psilora_async_runtime_constraints() -> None:
+    with pytest.raises(ValueError, match="psilora_kfac_metric"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="scaled_psilora_async",
+                psilora_kfac_metric=False,
+            )
+        )
+
+    with pytest.raises(ValueError, match="scaled_psilora_momentum_mode"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="scaled_psilora_async",
+                psilora_kfac_metric=True,
+                scaled_psilora_momentum_mode="fista",
+            )
+        )
+
+    with pytest.raises(ValueError, match="psilora_metric_comm_mode"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="scaled_psilora_async",
+                psilora_kfac_metric=True,
+                psilora_metric_comm_mode="reduce_scatter",
+            )
+        )
+
+
 def test_validate_adapter_flags_rejects_invalid_svdlora_runtime_knobs() -> None:
     with pytest.raises(ValueError, match="svdlora_singular_value_power"):
         validate_adapter_flags(

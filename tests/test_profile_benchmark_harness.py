@@ -48,7 +48,7 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
     )
 
     lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-    assert len(lines) == 16
+    assert len(lines) == 18
 
     expected_labels = {
         "[toy:full]",
@@ -66,7 +66,9 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
         "[hf_glue:svdlora_randomized]",
         "[hf_glue:svdlora_lanczos]",
         "[hf_glue:psilora]",
+        "[hf_glue:psilora_async]",
         "[hf_glue:scaled_psilora]",
+        "[hf_glue:scaled_psilora_async]",
     }
 
     found_labels = {line.split(" ", 1)[0] for line in lines}
@@ -89,6 +91,11 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
             assert "--svdlora_projection_backend randomized" in line
         if line.startswith("[hf_glue:svdlora_lanczos]"):
             assert "--svdlora_projection_backend lanczos" in line
+        if line.startswith("[hf_glue:psilora_async]"):
+            assert "--adapter_optimizer psilora_async" in line
+        if line.startswith("[hf_glue:scaled_psilora_async]"):
+            assert "--adapter_optimizer scaled_psilora_async" in line
+            assert "--psilora_kfac_metric true" in line
 
 
 def test_run_case_falls_back_to_regex_when_profile_has_no_structured_fallback(

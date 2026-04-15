@@ -315,6 +315,33 @@ def _hf_method_args(method: str) -> list[str]:
             "--learning_rate_for_non_lora",
             "1e-3",
         ]
+    if method == "psilora_async":
+        return [
+            "--optim",
+            "sgd",
+            "--learning_rate",
+            "5e-2",
+            "--momentum",
+            "0.9",
+            "--weight_decay",
+            "0.0",
+            "--max_grad_norm",
+            "1.0",
+            "--adapter_method",
+            "lora",
+            "--adapter_optimizer",
+            "psilora_async",
+            "--lora_rank",
+            "4",
+            "--lora_alpha",
+            "4",
+            "--psilora_lookahead_iters",
+            "0",
+            "--psilora_prox_reg",
+            "1e-2",
+            "--learning_rate_for_non_lora",
+            "1e-3",
+        ]
     if method == "scaled_psilora":
         return [
             "--optim",
@@ -343,7 +370,34 @@ def _hf_method_args(method: str) -> list[str]:
             "1e-3",
         ]
     if method == "scaled_psilora_async":
-        raise NotImplementedError("HF async PSI-LoRA benchmark cases are not supported yet.")
+        return [
+            "--optim",
+            "sgd",
+            "--learning_rate",
+            "5e-2",
+            "--momentum",
+            "0.9",
+            "--weight_decay",
+            "0.0",
+            "--max_grad_norm",
+            "1.0",
+            "--adapter_method",
+            "lora",
+            "--adapter_optimizer",
+            "scaled_psilora_async",
+            "--lora_rank",
+            "4",
+            "--lora_alpha",
+            "4",
+            "--psilora_lookahead_iters",
+            "0",
+            "--psilora_prox_reg",
+            "1e-2",
+            "--psilora_kfac_metric",
+            "true",
+            "--learning_rate_for_non_lora",
+            "1e-3",
+        ]
     raise ValueError(f"Unsupported HF method '{method}'.")
 
 
@@ -395,8 +449,7 @@ def build_hf_glue_cases(args: argparse.Namespace) -> list[BenchmarkCase]:
         assets = prepare_assets(args.output_root)
 
     cases: list[BenchmarkCase] = []
-    hf_methods = [method for method in args.methods if not method.endswith("_async")]
-    for method in hf_methods:
+    for method in args.methods:
         case_dir = args.output_root / "hf_glue" / method
         profile_json, profile_csv, trace_dir = _profile_paths(case_dir)
 

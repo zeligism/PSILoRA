@@ -133,12 +133,6 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         "scaled_psilora_async": ScaledPSILoraAsyncOptimizer,
     }[psilora_variant]
 
-    if psilora_variant in {"psilora_async", "scaled_psilora_async"}:
-        raise NotImplementedError(
-            "HF adapter wiring for async PSI-LoRA optimizers is not supported yet. "
-            "Use toy/Hydra path for async variants in this release."
-        )
-
     optimizer_kwargs = {
         "params": model.parameters(),
         "model_context": model,
@@ -151,13 +145,13 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         "scale_prox_reg_with_lr": psilora_hparams.scale_prox_reg_with_lr,
     }
 
-    if optimizer_cls == PSILoraOptimizer:
+    if psilora_variant in {"psilora", "psilora_async"}:
         optimizer_kwargs["sgd_args_for_other_parameters"] = {
             "lr": training_args.learning_rate_for_non_lora,
             "momentum": training_args.momentum,
         }
 
-    if psilora_variant == "scaled_psilora":
+    if psilora_variant in {"scaled_psilora", "scaled_psilora_async"}:
         optimizer_kwargs.pop("momentum")
         optimizer_kwargs.update(
             {

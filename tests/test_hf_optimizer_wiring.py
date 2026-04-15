@@ -12,8 +12,10 @@ from hf_optimizer_utils import (
 from psilora_training_args import is_sgd_optimizer, resolve_adapter_config
 from psilora.optimizers import (
     AdamWWithLoRAPro,
+    PSILoraAsyncOptimizer,
     PSILoraOptimizer,
     SGDWithPreconditionedLora,
+    ScaledPSILoraAsyncOptimizer,
     ScaledPSILoraOptimizer,
 )
 
@@ -238,14 +240,42 @@ def test_dedicated_rank_multipliers_override_shared_rank_multiplier() -> None:
     assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(5.0)
 
 
-@pytest.mark.parametrize("optimizer_name", ["psilora_async", "scaled_psilora_async"])
-def test_hf_async_psilora_variants_fail_fast_for_now(optimizer_name: str) -> None:
+@pytest.mark.parametrize(
+    ("optimizer_name", "expected_cls", "extra_overrides"),
+    [
+        ("psilora_async", PSILoraAsyncOptimizer, {}),
+        ("scaled_psilora_async", ScaledPSILoraAsyncOptimizer, {"psilora_kfac_metric": True}),
+    ],
+)
+def test_hf_async_psilora_variants_build_supported_optimizer_kwargs(
+    optimizer_name: str,
+    expected_cls,
+    extra_overrides: dict,
+) -> None:
     args = _make_training_args(
         adapter_method="lora",
         adapter_optimizer=optimizer_name,
         optim="sgd",
+        **extra_overrides,
     )
     model = torch.nn.Linear(4, 3)
 
-    with pytest.raises(NotImplementedError, match="not supported yet"):
-        build_hf_optimizer_cls_and_kwargs(args, model)
+    optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
+
+    assert optimizer_cls is expected_cls
+    assert tuple(optimizer_kwargs["params"]) == tuple(model.parameters())
+    assert optimizer_kwargs["model_context"] is model
+    assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
+    assert optimizer_kwargs["prox_reg"] == pytest.approx(args.psilora_prox_reg)
+    assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
+
+    if optimizer_name == "psilora_async":
+        assert optimizer_kwargs["sgd_args_for_other_parameters"]["lr"] == pytest.approx(
+            args.learning_rate_for_non_lora
+        )
+        assert optimizer_kwargs["sgd_args_for_other_parameters"]["momentum"] == pytest.approx(args.momentum)
+        assert "metric_type" not in optimizer_kwargs
+    else:
+        assert optimizer_kwargs["metric_type"] == "diagonal"
+        assert optimizer_kwargs["kfac_metric"] is True
+        assert optimizer_kwargs["scaled_momentum_mode"] == "normal"

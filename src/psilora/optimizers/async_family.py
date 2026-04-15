@@ -5,7 +5,7 @@ import time
 import torch
 import torch.distributed as dist
 
-from ..lora_access import list_adapter_names
+from ..lora_access import list_adapter_names, resolve_adapter_name
 from .common import PSILORA_MODULE_KEY
 from .psilora_family import PSILoraOptimizer
 from .scaled import ScaledPSILoraOptimizer
@@ -28,6 +28,8 @@ class _AsyncLoRABase:
         self._async_packets: dict[str, list[_AsyncFactorPacket]] = defaultdict(list)
         self._async_streams: dict[torch.device, torch.cuda.Stream] = {}
         self._use_cuda_worker_stream = bool(use_cuda_worker_stream)
+        self._pinned_adapter_by_key: dict[str, str | None] = {}
+        self._pin_module_adapters()
         self._lora_grad_cleanup_handles: list[torch.utils.hooks.RemovableHandle] = []
         self._freeze_lora_factors_for_autograd()
 
@@ -35,14 +37,74 @@ class _AsyncLoRABase:
     def _clear_lora_grad_after_accum(param: torch.nn.Parameter) -> None:
         param.grad = None
 
+    @staticmethod
+    def _iter_active_adapter_names(module) -> list[str]:
+        active_adapters = getattr(module, "active_adapters", None)
+        if active_adapters is None:
+            return []
+        if isinstance(active_adapters, str):
+            return [active_adapters]
+        return list(active_adapters)
+
+    @classmethod
+    def _resolve_single_active_adapter_or_raise(
+        cls,
+        *,
+        module,
+        module_name: str,
+    ) -> str | None:
+        adapter_names = list_adapter_names(module)
+        if not adapter_names:
+            return None
+
+        active_known_adapters = list(
+            dict.fromkeys(name for name in cls._iter_active_adapter_names(module) if name in adapter_names)
+        )
+        if len(active_known_adapters) > 1:
+            raise NotImplementedError(
+                f"{cls.__name__} currently supports one active adapter per module. "
+                f"Module '{module_name}' has multiple active adapters: {active_known_adapters}."
+            )
+        adapter_name = resolve_adapter_name(module)
+        if adapter_name is None:
+            raise RuntimeError(f"Failed to resolve active adapter for module '{module_name}'.")
+        return adapter_name
+
+    def _pin_module_adapters(self) -> None:
+        for name, module in self.lora_modules.items():
+            key = getattr(module, PSILORA_MODULE_KEY, name)
+            self._pinned_adapter_by_key[key] = self._resolve_single_active_adapter_or_raise(
+                module=module,
+                module_name=name,
+            )
+
+    def _get_pinned_adapter_name(self, *, module, module_name: str) -> str | None:
+        key = getattr(module, PSILORA_MODULE_KEY, module_name)
+        if key not in self._pinned_adapter_by_key:
+            self._pinned_adapter_by_key[key] = self._resolve_single_active_adapter_or_raise(
+                module=module,
+                module_name=module_name,
+            )
+        expected_adapter = self._pinned_adapter_by_key[key]
+        resolved_adapter = self._resolve_single_active_adapter_or_raise(
+            module=module,
+            module_name=module_name,
+        )
+        if resolved_adapter != expected_adapter:
+            raise RuntimeError(
+                f"{self.__class__.__name__} detected adapter switch for module '{module_name}'. "
+                f"Expected adapter '{expected_adapter}', but got '{resolved_adapter}'. "
+                "Recreate the optimizer after changing active adapters."
+            )
+        return expected_adapter
+
+    def _get_pinned_lora_weights(self, *, module, module_name: str) -> tuple[torch.Tensor, torch.Tensor]:
+        adapter_name = self._get_pinned_adapter_name(module=module, module_name=module_name)
+        return self.get_lora_weights(module, adapter_name=adapter_name)
+
     def _freeze_lora_factors_for_autograd(self) -> None:
         for name, module in self.lora_modules.items():
-            if list_adapter_names(module):
-                raise NotImplementedError(
-                    f"{self.__class__.__name__} currently supports only tensor-style toy LoRA modules. "
-                    f"Adapter container path is unsupported (module: {name})."
-                )
-            weight_in, weight_out = self.get_lora_weights(module)
+            weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=name)
             if hasattr(weight_in, "register_post_accumulate_grad_hook"):
                 self._lora_grad_cleanup_handles.append(
                     weight_in.register_post_accumulate_grad_hook(self._clear_lora_grad_after_accum)
@@ -90,7 +152,7 @@ class _AsyncLoRABase:
         packet = self._build_async_packet(module=module, key=key, input_tensor=input_tensor, grad_output_tensor=grad_output_tensor)
         with self._hook_lock:
             self._async_packets[key].append(packet)
-        weight_in, weight_out = self.get_lora_weights(module)
+        weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=key)
         weight_in.grad = None
         weight_out.grad = None
 
@@ -142,7 +204,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
 
     def _build_async_packet(self, *, module, key: str, input_tensor: torch.Tensor, grad_output_tensor: torch.Tensor) -> _AsyncFactorPacket:
         del key
-        weight_in, _ = self.get_lora_weights(module)
+        weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=self._get_module_key(module))
         target_device = weight_in.device
         stream = self._get_worker_stream(target_device)
 
@@ -195,7 +257,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             packets = self._async_packets.pop(key, [])
             if not packets:
                 continue
-            weight_in, _ = self.get_lora_weights(module)
+            weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=name)
             for packet in packets:
                 self._finalize_packet(packet, device=weight_in.device)
             packets_by_key[key] = packets
@@ -232,7 +294,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             input_tensor = torch.cat([packet.input for packet in packets], dim=0)
             grad_output_tensor = torch.cat([packet.grad_output for packet in packets], dim=0)
 
-            weight_in, weight_out = self.get_lora_weights(module)
+            weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=name)
             input_factor = input_tensor.to(device=weight_in.device, dtype=weight_in.dtype)
             grad_output_factor = grad_output_tensor.to(device=weight_in.device, dtype=weight_in.dtype)
             if clip_coef != 1.0:
@@ -344,7 +406,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
 
     def _build_async_packet(self, *, module, key: str, input_tensor: torch.Tensor, grad_output_tensor: torch.Tensor) -> _AsyncFactorPacket:
         del key
-        weight_in, _ = self.get_lora_weights(module)
+        weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=self._get_module_key(module))
         target_device = weight_in.device
         comm_mode = self.param_groups[0].get("metric_comm_mode", "auto")
         stream = self._get_worker_stream(target_device)
@@ -399,7 +461,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             packets = self._async_packets.pop(key, [])
             if not packets:
                 continue
-            weight_in, _ = self.get_lora_weights(module)
+            weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=name)
             for packet in packets:
                 self._finalize_packet(packet, device=weight_in.device)
             packets_by_key[key] = packets
@@ -500,7 +562,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             if not packets:
                 continue
 
-            weight_in, weight_out = self.get_lora_weights(module)
+            weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=name)
             self._init_buffers(weight_in, weight_out)
             self._ensure_production_fp32_state(weight_in, weight_out)
             metric_start = time.perf_counter()

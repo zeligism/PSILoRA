@@ -442,6 +442,21 @@ def validate_adapter_flags(training_args):
         0.0 <= psilora_hparams.metric_power <= 1.0
     ):
         raise ValueError("`--psilora_metric_power` must be between 0 and 1 for scaled PSI-LoRA.")
+    if adapter_config.optimizer == "scaled_psilora_async":
+        if not psilora_hparams.kfac_metric:
+            raise ValueError(
+                "`--adapter_optimizer scaled_psilora_async` currently requires `--psilora_kfac_metric true`."
+            )
+        if psilora_hparams.scaled_momentum_mode != "normal":
+            raise ValueError(
+                "`--adapter_optimizer scaled_psilora_async` currently requires "
+                "`--scaled_psilora_momentum_mode normal`."
+            )
+        if psilora_hparams.metric_comm_mode == "reduce_scatter":
+            raise ValueError(
+                "`--adapter_optimizer scaled_psilora_async` does not yet support "
+                "`--psilora_metric_comm_mode reduce_scatter`."
+            )
 
     if adapter_config.method == "svdlora":
         if not (0.0 <= svdlora_hparams.singular_value_power <= 1.0):

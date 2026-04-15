@@ -1,6 +1,7 @@
 
 import pytest
 import torch
+import torch.nn as nn
 
 from src.models import LoRALinear
 from src.psilora.optimizers import (
@@ -11,6 +12,36 @@ from src.psilora.optimizers import (
     ScaledPSILoraAsyncOptimizer,
     ScaledPSILoraOptimizer,
 )
+
+
+class _PeftStyleLoRALinear(nn.Module):
+    def __init__(self, *, in_features: int = 4, out_features: int = 3, rank: int = 2, active_adapters: list[str] | None = None):
+        super().__init__()
+        self.base_layer = nn.Linear(in_features, out_features, bias=False)
+        self.lora_A = nn.ModuleDict(
+            {
+                "default": nn.Linear(in_features, rank, bias=False),
+                "alt": nn.Linear(in_features, rank, bias=False),
+            }
+        )
+        self.lora_B = nn.ModuleDict(
+            {
+                "default": nn.Linear(rank, out_features, bias=False),
+                "alt": nn.Linear(rank, out_features, bias=False),
+            }
+        )
+        self.r = {"default": rank, "alt": rank}
+        self.active_adapters = list(active_adapters or ["default"])
+
+    def _active_adapter(self) -> str:
+        for adapter_name in self.active_adapters:
+            if adapter_name in self.lora_A and adapter_name in self.lora_B:
+                return adapter_name
+        return "default"
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        adapter = self._active_adapter()
+        return self.base_layer(x) + self.lora_B[adapter](self.lora_A[adapter](x))
 
 
 def _build_optimizer() -> tuple[LoRALinear, PSILoraOptimizer, str]:
@@ -251,3 +282,76 @@ def test_scaled_psilora_async_does_not_persist_grad_output_cache() -> None:
 
     optimizer.step()
     assert module_key not in optimizer.grad_outputs
+
+
+def test_psilora_async_supports_single_active_peft_adapter_container() -> None:
+    torch.manual_seed(123)
+    model = _PeftStyleLoRALinear(active_adapters=["default"])
+    optimizer = PSILoraAsyncOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        prox_reg=0.0,
+        momentum=0.0,
+    )
+
+    loss = model(torch.randn(5, 4)).pow(2).mean()
+    loss.backward()
+    optimizer.step()
+
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+    assert optimizer._pinned_adapter_by_key[module_key] == "default"
+
+
+def test_psilora_async_rejects_multiple_active_peft_adapters() -> None:
+    model = _PeftStyleLoRALinear(active_adapters=["default", "alt"])
+
+    with pytest.raises(NotImplementedError, match="one active adapter per module"):
+        PSILoraAsyncOptimizer(
+            model.parameters(),
+            model_context=model,
+            lr=0.1,
+            lookahead_iters=0,
+            prox_reg=0.0,
+            momentum=0.0,
+        )
+
+
+def test_psilora_async_rejects_adapter_switch_after_init() -> None:
+    model = _PeftStyleLoRALinear(active_adapters=["default"])
+    optimizer = PSILoraAsyncOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        prox_reg=0.0,
+        momentum=0.0,
+    )
+    model.active_adapters = ["alt"]
+
+    with pytest.raises(RuntimeError, match="detected adapter switch"):
+        loss = model(torch.randn(4, 4)).pow(2).mean()
+        loss.backward()
+
+    del optimizer
+
+
+def test_scaled_psilora_async_rejects_multiple_active_peft_adapters() -> None:
+    model = _PeftStyleLoRALinear(active_adapters=["default", "alt"])
+
+    with pytest.raises(NotImplementedError, match="one active adapter per module"):
+        ScaledPSILoraAsyncOptimizer(
+            model.parameters(),
+            model_context=model,
+            lr=0.1,
+            lookahead_iters=0,
+            prox_reg=1e-2,
+            betas=(0.9, 0.99),
+            damping=1e-5,
+            metric_type="diagonal",
+            kfac_metric=True,
+            metric_power=0.5,
+            max_grad_norm=0.0,
+            adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+        )

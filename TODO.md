@@ -70,7 +70,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - Reverted `ScaledPSILoraOptimizer` to sync-only baseline (removed embedded async execution knobs/slots/tickets).
     - Added toy Hydra configs: `psilora_async.yaml` and `scaled_psilora_async.yaml`.
     - Updated benchmark matrix to run async variants on toy path and skip HF async variants for now.
-  - [ ] High-impact follow-up: HF/PEFT async integration for `psilora_async` and `scaled_psilora_async` (currently explicit `NotImplementedError`).
+  - [x] High-impact follow-up: HF/PEFT async integration for `psilora_async` and `scaled_psilora_async`, including strict single-active-adapter enforcement for PEFT adapter containers, async HF benchmark coverage, and fail-fast checks for unsupported `scaled_psilora_async` runtime modes.
   - [ ] High-impact follow-up: optionally reintroduce async metric communication in sync `ScaledPSILoraOptimizer` (`scaled.py`) after validating complexity/perf tradeoffs.
   - [ ] High-impact follow-up: add reduce-scatter/sharded metric comm for `ScaledPSILoraAsyncOptimizer`.
   - [ ] High-impact follow-up: add checkpoint/restart semantics for in-flight async packets.
