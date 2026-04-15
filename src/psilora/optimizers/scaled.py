@@ -1,3 +1,4 @@
+import time
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -173,6 +174,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         self._runtime_stats = {
             "metric_refresh": 0,
             "metric_skipped": 0,
+            "metric_time_s": 0.0,
+            "projection_time_s": 0.0,
         }
 
     def get_runtime_metrics(self) -> dict[str, float]:
@@ -696,6 +699,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         input = staged_factors.input
         grad_output = staged_factors.grad_output
 
+        metric_start = time.perf_counter()
         self._accumulate_raw_metric_stats(
             weight_in,
             weight_out,
@@ -715,7 +719,9 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 weight_out,
                 perform_amortized=perform_amortized,
             )
+        self._runtime_stats["metric_time_s"] += float(time.perf_counter() - metric_start)
 
+        projection_start = time.perf_counter()
         self._apply_scaled_update(
             weight_in=weight_in,
             weight_out=weight_out,
@@ -726,6 +732,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             beta1=group["betas"][0],
             lr_step=group["lr"],
         )
+        self._runtime_stats["projection_time_s"] += float(time.perf_counter() - projection_start)
 
     def _apply_scaled_update(
         self,

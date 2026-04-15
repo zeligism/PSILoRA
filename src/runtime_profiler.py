@@ -2,6 +2,7 @@
 import csv
 import json
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,13 @@ class RuntimeProfilerConfig:
 
 
 class RuntimeProfiler:
+    PHASE_FIELD_BY_NAME = {
+        "forward": "forward_time_s",
+        "backward": "backward_time_s",
+        "optimizer": "optimizer_time_s",
+        "projection_metric": "projection_metric_time_s",
+    }
+
     def __init__(self, config: RuntimeProfilerConfig):
         self.config = config
         self.enabled = bool(config.enabled)
@@ -42,6 +50,10 @@ class RuntimeProfiler:
 
         self._trace_profiler = None
         self._trace_output_file: Path | None = None
+
+    @staticmethod
+    def _normalize_phase_name(phase: str) -> str:
+        return str(phase).strip().lower().replace("-", "_")
 
     @classmethod
     def from_dict(cls, config: dict[str, Any], profile_name: str = "runtime") -> "RuntimeProfiler":
@@ -134,6 +146,8 @@ class RuntimeProfiler:
             "global_step": int(global_step) if global_step is not None else len(self.step_records),
             "start_time": time.perf_counter(),
             "metrics": {},
+            "phase_times_s": {},
+            "phase_starts": {},
         }
 
     def record_step_metrics(self, metrics: dict[str, float | int]) -> None:
@@ -142,6 +156,38 @@ class RuntimeProfiler:
         current_metrics = self._current_step.setdefault("metrics", {})
         for key, value in metrics.items():
             current_metrics[key] = float(value)
+
+    def record_phase_time(self, phase: str, duration_s: float) -> None:
+        if not self.enabled or self._current_step is None:
+            return
+        normalized_phase = self._normalize_phase_name(phase)
+        phase_times = self._current_step.setdefault("phase_times_s", {})
+        phase_times[normalized_phase] = float(phase_times.get(normalized_phase, 0.0) + max(float(duration_s), 0.0))
+
+    def start_phase(self, phase: str) -> None:
+        if not self.enabled or self._current_step is None:
+            return
+        normalized_phase = self._normalize_phase_name(phase)
+        phase_starts = self._current_step.setdefault("phase_starts", {})
+        phase_starts[normalized_phase] = time.perf_counter()
+
+    def end_phase(self, phase: str) -> None:
+        if not self.enabled or self._current_step is None:
+            return
+        normalized_phase = self._normalize_phase_name(phase)
+        phase_starts = self._current_step.setdefault("phase_starts", {})
+        start_time = phase_starts.pop(normalized_phase, None)
+        if start_time is None:
+            return
+        self.record_phase_time(normalized_phase, time.perf_counter() - start_time)
+
+    @contextmanager
+    def phase(self, phase: str):
+        self.start_phase(phase)
+        try:
+            yield
+        finally:
+            self.end_phase(phase)
 
     def end_step(self) -> None:
         if not self.enabled:
@@ -157,18 +203,31 @@ class RuntimeProfiler:
 
         step_index = len(self.step_records)
         wall_time_s = time.perf_counter() - self._current_step["start_time"]
+        step_metrics = dict(self._current_step.get("metrics") or {})
+        phase_times = dict(self._current_step.get("phase_times_s") or {})
 
-        self.step_records.append(
-            {
-                "step_index": step_index,
-                "global_step": self._current_step["global_step"],
-                "is_warmup": step_index < self.warmup_steps,
-                "wall_time_s": float(wall_time_s),
-                "cuda_peak_allocated_bytes": int(cuda_peak_allocated_bytes),
-                "cuda_peak_reserved_bytes": int(cuda_peak_reserved_bytes),
-                "metrics": dict(self._current_step.get("metrics") or {}),
-            }
-        )
+        projection_metric_time_s = float(step_metrics.get("projection_metric_time_s", 0.0))
+        if projection_metric_time_s <= 0.0:
+            projection_metric_time_s = float(step_metrics.get("projection_time_s", 0.0))
+            projection_metric_time_s += float(step_metrics.get("metric_time_s", 0.0))
+        if projection_metric_time_s > 0.0:
+            phase_times["projection_metric"] = float(
+                phase_times.get("projection_metric", 0.0) + projection_metric_time_s
+            )
+
+        step_record = {
+            "step_index": step_index,
+            "global_step": self._current_step["global_step"],
+            "is_warmup": step_index < self.warmup_steps,
+            "wall_time_s": float(wall_time_s),
+            "cuda_peak_allocated_bytes": int(cuda_peak_allocated_bytes),
+            "cuda_peak_reserved_bytes": int(cuda_peak_reserved_bytes),
+            "phase_times_s": phase_times,
+            "metrics": step_metrics,
+        }
+        for phase_name, field_name in self.PHASE_FIELD_BY_NAME.items():
+            step_record[field_name] = float(phase_times.get(phase_name, 0.0))
+        self.step_records.append(step_record)
         self._current_step = None
 
         if self._trace_profiler is not None:
@@ -217,8 +276,17 @@ class RuntimeProfiler:
             for key, value in metrics.items():
                 metric_samples.setdefault(key, []).append(float(value))
 
+        timings = {
+            "wall_time_s": self._summarize([float(record["wall_time_s"]) for record in measured_steps]),
+        }
+        phase_timings: dict[str, dict[str, float]] = {}
+        for phase_name, field_name in self.PHASE_FIELD_BY_NAME.items():
+            phase_summary = self._summarize([float(record.get(field_name, 0.0)) for record in measured_steps])
+            timings[field_name] = phase_summary
+            phase_timings[phase_name] = phase_summary
+
         report = {
-            "schema_version": 1,
+            "schema_version": 2,
             "enabled": True,
             "profile_name": self.profile_name,
             "device": "cuda" if torch.cuda.is_available() else "cpu",
@@ -227,9 +295,8 @@ class RuntimeProfiler:
             "num_steps": int(len(all_steps)),
             "num_measured_steps": int(len(measured_steps)),
             "total_runtime_s": float(total_runtime_s),
-            "timings": {
-                "wall_time_s": self._summarize([float(record["wall_time_s"]) for record in measured_steps]),
-            },
+            "timings": timings,
+            "phase_timings_s": phase_timings,
             "metrics": {key: self._summarize(values) for key, values in metric_samples.items()},
             "memory": {
                 "max_cuda_peak_allocated_bytes": int(
@@ -253,13 +320,18 @@ class RuntimeProfiler:
                 "global_step",
                 "is_warmup",
                 "wall_time_s",
+                "forward_time_s",
+                "backward_time_s",
+                "optimizer_time_s",
+                "projection_metric_time_s",
                 "cuda_peak_allocated_bytes",
                 "cuda_peak_reserved_bytes",
             ]
             with self.csv_output_file.open("w", encoding="utf-8", newline="") as f:
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                 writer.writeheader()
-                writer.writerows(all_steps)
+                for record in all_steps:
+                    writer.writerow({key: record.get(key) for key in fieldnames})
 
         return report
 

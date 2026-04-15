@@ -1,5 +1,6 @@
 from collections import defaultdict
 from dataclasses import dataclass
+import time
 
 import torch
 import torch.distributed as dist
@@ -502,6 +503,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             weight_in, weight_out = self.get_lora_weights(module)
             self._init_buffers(weight_in, weight_out)
             self._ensure_production_fp32_state(weight_in, weight_out)
+            metric_start = time.perf_counter()
             self._apply_diagonal_metric_packet(
                 weight_in=weight_in,
                 weight_out=weight_out,
@@ -523,7 +525,9 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
                 )
             else:
                 metric_in, metric_out = self._grafted_metrics(weight_in, weight_out)
+            self._runtime_stats["metric_time_s"] += float(time.perf_counter() - metric_start)
 
+            projection_start = time.perf_counter()
             self._apply_scaled_update(
                 weight_in=weight_in,
                 weight_out=weight_out,
@@ -534,6 +538,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
                 beta1=beta1,
                 lr_step=lr,
             )
+            self._runtime_stats["projection_time_s"] += float(time.perf_counter() - projection_start)
 
         self._apply_other_parameter_updates(group=group)
         return loss

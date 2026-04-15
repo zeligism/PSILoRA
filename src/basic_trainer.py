@@ -118,7 +118,7 @@ class BasicTrainer:
             if profiler is not None:
                 profiler.start_step(global_step=len(profiler.step_records))
 
-            start_time = time.time()
+            start_time = time.perf_counter()
             is_last_batch = (i + 1) == len(self.train_loader)
             should_accumulate = (i + 1) % self.grad_accumulation_steps != 0
             should_step = not should_accumulate or is_last_batch
@@ -128,15 +128,23 @@ class BasicTrainer:
                 self.optimizer.zero_grad()
                 should_zero_grad = False
 
+            forward_start = time.perf_counter()
             outputs = self.model(inputs)
             loss = self.train_criterion(outputs, labels)
+            if profiler is not None:
+                profiler.record_phase_time("forward", time.perf_counter() - forward_start)
+
+            backward_start = time.perf_counter()
             if should_rescale_grad:
                 (loss * inputs.size(0)).backward()  # scale up to sum for grad accumulation
             else:
                 loss.backward()
+            if profiler is not None:
+                profiler.record_phase_time("backward", time.perf_counter() - backward_start)
             accum_batch_size += inputs.size(0)
 
             if should_step:
+                optimizer_start = time.perf_counter()
                 if should_rescale_grad:
                     for param in self.model.parameters():
                         if param.grad is not None:
@@ -144,11 +152,13 @@ class BasicTrainer:
 
                 self.optimizer.step()
                 run_post_optimizer_step_hooks(self.model)
+                if profiler is not None:
+                    profiler.record_phase_time("optimizer", time.perf_counter() - optimizer_start)
 
                 should_zero_grad = True
                 accum_batch_size = 0
 
-            step_time = time.time() - start_time
+            step_time = time.perf_counter() - start_time
 
             if profiler is not None:
                 get_metrics = getattr(self.optimizer, "get_runtime_metrics", None)

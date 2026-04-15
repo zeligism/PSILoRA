@@ -34,7 +34,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] Start with a small, reproducible benchmark matrix: `full`, `lora`, `svdlora`, `precond_lora`, `psilora`, `psilora_proj`, `scaled_psilora`, plus any retained accelerated SVDLoRA variants.
   - [x] Include warmup iterations and fixed seeds so runtime comparisons are not dominated by startup noise.
   - [x] Make the benchmark script fail loudly when a method silently falls back to plain SGD/Adam because hooks or cached activations were missing.
-  - [ ] High-impact follow-up: extend [`src/runtime_profiler.py`](/home/abdulla.almansoori/projects/OPLoRA/src/runtime_profiler.py) schema with per-step phase timing fields (forward/backward/optimizer/projection+metric sections) instead of wall-time-only aggregation.
+  - [x] High-impact follow-up: extend [`src/runtime_profiler.py`](/home/abdulla.almansoori/projects/OPLoRA/src/runtime_profiler.py) schema with per-step phase timing fields (forward/backward/optimizer/projection+metric sections) instead of wall-time-only aggregation. (Implemented via explicit phase timers in toy/HF training paths, per-step phase fields in JSON/CSV outputs, and optimizer-side projection/metric timing metrics.)
 
 - [x] Rename OPLoRA to PSI-LoRA, `oplora` to `psilora`, etc. PSI stands for Proximal Subspace Iteration.
   - [x] Rename the Python package directory [`src/oplora`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora) and the training-args module [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py).

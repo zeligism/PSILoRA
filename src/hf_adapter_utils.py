@@ -1,5 +1,7 @@
+import functools
 import logging
 from pathlib import Path
+import time
 
 from peft import LoraConfig, get_peft_model
 from transformers import TrainerCallback
@@ -135,6 +137,9 @@ class HFProfilerCallback(TrainerCallback):
         self.profiler.start()
 
     def on_step_begin(self, args, state, control, **kwargs):
+        optimizer = kwargs.get("optimizer")
+        if optimizer is not None:
+            _wrap_optimizer_step_for_runtime_profiler(optimizer, self.profiler)
         self.profiler.start_step(global_step=state.global_step)
 
     def on_step_end(self, args, state, control, **kwargs):
@@ -155,7 +160,89 @@ def instrument_hf_trainer_with_runtime_profiler(trainer, profiler: RuntimeProfil
     if profiler is None:
         return
 
+    _wrap_trainer_compute_loss_for_runtime_profiler(trainer, profiler)
+    _wrap_trainer_backward_for_runtime_profiler(trainer, profiler)
+    if getattr(trainer, "optimizer", None) is not None:
+        _wrap_optimizer_step_for_runtime_profiler(trainer.optimizer, profiler)
     trainer.add_callback(HFProfilerCallback(profiler=profiler))
+
+
+def _wrap_trainer_compute_loss_for_runtime_profiler(trainer, profiler: RuntimeProfiler) -> None:
+    if getattr(trainer, "_runtime_profiler_compute_loss_wrapped", False):
+        return
+    original_compute_loss = getattr(trainer, "compute_loss", None)
+    if not callable(original_compute_loss):
+        return
+    if getattr(original_compute_loss, "_runtime_profiler_wrapped", False):
+        return
+
+    @functools.wraps(original_compute_loss)
+    def wrapped_compute_loss(*args, **kwargs):
+        start_time = time.perf_counter()
+        try:
+            return original_compute_loss(*args, **kwargs)
+        finally:
+            profiler.record_phase_time("forward", time.perf_counter() - start_time)
+
+    wrapped_compute_loss._runtime_profiler_wrapped = True
+    try:
+        trainer.compute_loss = wrapped_compute_loss
+        trainer._runtime_profiler_compute_loss_wrapped = True
+    except Exception:
+        return
+
+
+def _wrap_trainer_backward_for_runtime_profiler(trainer, profiler: RuntimeProfiler) -> None:
+    accelerator = getattr(trainer, "accelerator", None)
+    if accelerator is None:
+        return
+    if getattr(accelerator, "_runtime_profiler_backward_wrapped", False):
+        return
+    original_backward = getattr(accelerator, "backward", None)
+    if not callable(original_backward):
+        return
+    if getattr(original_backward, "_runtime_profiler_wrapped", False):
+        return
+
+    @functools.wraps(original_backward)
+    def wrapped_backward(*args, **kwargs):
+        start_time = time.perf_counter()
+        try:
+            return original_backward(*args, **kwargs)
+        finally:
+            profiler.record_phase_time("backward", time.perf_counter() - start_time)
+
+    wrapped_backward._runtime_profiler_wrapped = True
+    try:
+        accelerator.backward = wrapped_backward
+        accelerator._runtime_profiler_backward_wrapped = True
+    except Exception:
+        return
+
+
+def _wrap_optimizer_step_for_runtime_profiler(optimizer, profiler: RuntimeProfiler) -> None:
+    if getattr(optimizer, "_runtime_profiler_step_wrapped", False):
+        return
+    original_step = getattr(optimizer, "step", None)
+    if not callable(original_step):
+        return
+    if getattr(original_step, "_runtime_profiler_wrapped", False):
+        return
+
+    @functools.wraps(original_step)
+    def wrapped_step(*args, **kwargs):
+        start_time = time.perf_counter()
+        try:
+            return original_step(*args, **kwargs)
+        finally:
+            profiler.record_phase_time("optimizer", time.perf_counter() - start_time)
+
+    wrapped_step._runtime_profiler_wrapped = True
+    try:
+        optimizer.step = wrapped_step
+        optimizer._runtime_profiler_step_wrapped = True
+    except Exception:
+        return
 
 
 def build_hf_callbacks(training_args, log: logging.Logger) -> list:
