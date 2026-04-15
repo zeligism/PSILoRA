@@ -1,5 +1,4 @@
 import logging
-import warnings
 from dataclasses import dataclass
 
 import torch
@@ -240,23 +239,10 @@ def copy_update_and_maybe_shrink_(
 def resolve_prox_reg(
     *,
     prox_reg: float | None,
-    lmbd: float | None,
     default: float,
-    owner: str,
+    owner: str | None = None,
 ) -> float:
-    if prox_reg is None and lmbd is None:
-        return float(default)
+    del owner
     if prox_reg is None:
-        warnings.warn(
-            f"`{owner}` received deprecated `lmbd`; use `prox_reg` instead.",
-            category=DeprecationWarning,
-            stacklevel=3,
-        )
-        return float(lmbd)
-    if lmbd is not None:
-        warnings.warn(
-            f"`{owner}` received both `prox_reg` and deprecated `lmbd`; using `prox_reg`.",
-            category=DeprecationWarning,
-            stacklevel=3,
-        )
+        return float(default)
     return float(prox_reg)

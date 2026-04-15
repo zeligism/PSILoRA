@@ -20,7 +20,7 @@ def _build_optimizer() -> tuple[LoRALinear, PSILoraOptimizer, str]:
         model_context=model,
         lr=0.1,
         lookahead_iters=0,
-        lmbd=0.0,
+        prox_reg=0.0,
         momentum=0.0,
     )
     module_key = getattr(model, PSILORA_MODULE_KEY)
@@ -34,7 +34,7 @@ def _build_scaled_optimizer() -> tuple[LoRALinear, ScaledPSILoraOptimizer, str]:
         model_context=model,
         lr=0.1,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.99),
         damping=1e-5,
         metric_type="diagonal",
@@ -165,7 +165,7 @@ def test_params_first_constructor_with_model_context_is_supported() -> None:
         model_context=model,
         lr=0.1,
         lookahead_iters=0,
-        lmbd=0.0,
+        prox_reg=0.0,
         momentum=0.0,
     )
 
@@ -182,7 +182,7 @@ def test_from_model_constructor_is_supported() -> None:
         model,
         lr=0.1,
         lookahead_iters=0,
-        lmbd=0.0,
+        prox_reg=0.0,
         momentum=0.0,
     )
 
@@ -196,7 +196,7 @@ def test_missing_model_context_raises_clear_error() -> None:
             model.parameters(),
             lr=0.1,
             lookahead_iters=0,
-            lmbd=0.0,
+            prox_reg=0.0,
             momentum=0.0,
         )
 
@@ -208,7 +208,7 @@ def test_psilora_async_does_not_persist_grad_output_cache_and_keeps_lora_grads_n
         model_context=model,
         lr=0.1,
         lookahead_iters=0,
-        lmbd=0.0,
+        prox_reg=0.0,
         momentum=0.0,
     )
 
@@ -231,7 +231,7 @@ def test_scaled_psilora_async_does_not_persist_grad_output_cache() -> None:
         model_context=model,
         lr=0.1,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.99),
         damping=1e-5,
         metric_type="diagonal",

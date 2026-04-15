@@ -30,12 +30,11 @@ def _make_training_args(**overrides):
         lora_rank=8,
         lora_alpha=16.0,
         psilora_prox_reg=1e-2,
-        psilora_lmbd=None,
         psilora_lookahead_iters=1,
         psilora_rank_multiplier=1.0,
         psilora_momentum_rank_multiplier=None,
         psilora_metric_rank_multiplier=None,
-        psilora_scale_lmbd_with_lr=True,
+        psilora_scale_prox_reg_with_lr=True,
         scaled_psilora_momentum_mode="normal",
         lora_pro_eps=1e-8,
         learning_rate_for_non_lora=1e-4,
@@ -113,38 +112,10 @@ def test_validate_adapter_flags_requires_target_modules_for_adapter() -> None:
         validate_adapter_flags(args)
 
 
-def test_reject_legacy_adapter_cli_flags_reports_replacements() -> None:
-    with pytest.raises(ValueError) as err:
-        reject_legacy_adapter_cli_flags(["--use_lora", "--use_oplora_scaled=true"])
-
-    message = str(err.value)
-    assert "--use_lora" in message
-    assert "--use_oplora_scaled" in message
-    assert "--adapter_method lora --adapter_optimizer default" in message
-    assert "--adapter_method lora --adapter_optimizer scaled_psilora" in message
-
-
 def test_reject_legacy_adapter_cli_flags_allows_new_interface() -> None:
     reject_legacy_adapter_cli_flags(
         ["--adapter_method", "lora", "--adapter_optimizer", "scaled_psilora"]
     )
-
-
-def test_run_clm_rejects_legacy_flags_before_parse(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("datasets")
-    pytest.importorskip("evaluate")
-    run_clm = pytest.importorskip("run_clm", exc_type=ImportError)
-
-    monkeypatch.setattr(run_clm.sys, "argv", ["run_clm.py", "--use_lora"])
-
-    with pytest.raises(ValueError, match="Legacy adapter CLI flags are no longer supported"):
-        run_clm.main()
-
-
-def test_resolve_adapter_config_rejects_legacy_optimizer_alias() -> None:
-    args = _make_training_args(adapter_method="lora", adapter_optimizer="oplora_scaled")
-    with pytest.raises(ValueError, match="adapter_optimizer"):
-        resolve_adapter_config(args)
 
 
 def test_resolve_psilora_hyperparams_uses_canonical_fields_only() -> None:
@@ -158,7 +129,7 @@ def test_resolve_psilora_hyperparams_uses_canonical_fields_only() -> None:
 def test_resolve_psilora_hyperparams_maps_rank_and_new_runtime_knobs() -> None:
     args = _make_training_args(
         psilora_rank_multiplier=2.0,
-        psilora_scale_lmbd_with_lr=False,
+        psilora_scale_prox_reg_with_lr=False,
         scaled_psilora_momentum_mode="FISTA",
         lora_pro_eps=1e-6,
     )
@@ -166,7 +137,7 @@ def test_resolve_psilora_hyperparams_maps_rank_and_new_runtime_knobs() -> None:
     assert resolved.rank_multiplier == pytest.approx(2.0)
     assert resolved.momentum_rank_multiplier == pytest.approx(2.0)
     assert resolved.metric_rank_multiplier == pytest.approx(2.0)
-    assert resolved.scale_lmbd_with_lr is False
+    assert resolved.scale_prox_reg_with_lr is False
     assert resolved.scaled_momentum_mode == "fista"
     assert resolved.lora_pro_eps == pytest.approx(1e-6)
 
@@ -181,20 +152,6 @@ def test_resolve_psilora_hyperparams_allows_dedicated_rank_multiplier_overrides(
     assert resolved.rank_multiplier == pytest.approx(2.0)
     assert resolved.momentum_rank_multiplier == pytest.approx(6.0)
     assert resolved.metric_rank_multiplier == pytest.approx(7.0)
-
-
-def test_resolve_psilora_hyperparams_accepts_deprecated_lmbd_alias_with_warning() -> None:
-    args = _make_training_args(psilora_prox_reg=None, psilora_lmbd=2e-2)
-    with pytest.warns(DeprecationWarning, match="psilora_lmbd"):
-        resolved = resolve_psilora_hyperparams(args)
-    assert resolved.prox_reg == pytest.approx(2e-2)
-
-
-def test_resolve_psilora_hyperparams_prefers_prox_reg_over_lmbd_alias_with_warning() -> None:
-    args = _make_training_args(psilora_prox_reg=3e-2, psilora_lmbd=2e-2)
-    with pytest.warns(DeprecationWarning, match="Both `--psilora_prox_reg`"):
-        resolved = resolve_psilora_hyperparams(args)
-    assert resolved.prox_reg == pytest.approx(3e-2)
 
 
 def test_validate_adapter_flags_rejects_invalid_runtime_knobs() -> None:

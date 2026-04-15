@@ -16,12 +16,12 @@ LORA_SGD_ARGS="method=lora optimizer=sgd lr=0.002"
 PRECOND_LORA_SGD_ARGS="method=lora optimizer=sgd_precond_lora lr=0.1"
 LORA_ADAM_ARGS="method=lora optimizer=adamw lr=0.05"
 PRECOND_LORA_ADAM_ARGS="method=lora optimizer=adamw_precond_lora lr=0.05"
-OPLORA_1_ARGS="method=lora optimizer=psilora psilora_iters=1 lr=0.1"
-OPLORA_2_ARGS="method=lora optimizer=psilora psilora_iters=2 lr=0.1"
-OPLORA_8_ARGS="method=lora optimizer=psilora psilora_iters=8 lr=0.1"
-OPLORA_PROJ_1_ARGS="method=lora optimizer=psilora_proj psilora_iters=1 lr=0.1"
-OPLORA_PROJ_2_ARGS="method=lora optimizer=psilora_proj psilora_iters=2 lr=0.1"
-OPLORA_PROJ_8_ARGS="method=lora optimizer=psilora_proj psilora_iters=8 lr=0.1"
+PSILORA_1_ARGS="method=lora optimizer=psilora psilora_iters=1 lr=0.1"
+PSILORA_2_ARGS="method=lora optimizer=psilora psilora_iters=2 lr=0.1"
+PSILORA_8_ARGS="method=lora optimizer=psilora psilora_iters=8 lr=0.1"
+PSILORA_PROJ_1_ARGS="method=lora optimizer=psilora_proj psilora_iters=1 lr=0.1"
+PSILORA_PROJ_2_ARGS="method=lora optimizer=psilora_proj psilora_iters=2 lr=0.1"
+PSILORA_PROJ_8_ARGS="method=lora optimizer=psilora_proj psilora_iters=8 lr=0.1"
 
 # Loops
 SEEDS=(0 1 2 3 4)
@@ -32,12 +32,12 @@ METHODS=(
   "${LORA_ADAM_ARGS}"
   "${PRECOND_LORA_SGD_ARGS}"
   "${PRECOND_LORA_ADAM_ARGS}"
-  "${OPLORA_1_ARGS}"
-  "${OPLORA_2_ARGS}"
-  "${OPLORA_8_ARGS}"
-  "${OPLORA_PROJ_1_ARGS}"
-  "${OPLORA_PROJ_2_ARGS}"
-  "${OPLORA_PROJ_8_ARGS}"
+  "${PSILORA_1_ARGS}"
+  "${PSILORA_2_ARGS}"
+  "${PSILORA_8_ARGS}"
+  "${PSILORA_PROJ_1_ARGS}"
+  "${PSILORA_PROJ_2_ARGS}"
+  "${PSILORA_PROJ_8_ARGS}"
 )
 
 # Run experiments

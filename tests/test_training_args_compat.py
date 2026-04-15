@@ -44,7 +44,7 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
             "4.5",
             "--scaled_psilora_momentum_mode",
             "fista",
-            "--psilora_scale_lmbd_with_lr",
+            "--psilora_scale_prox_reg_with_lr",
             "false",
             "--lora_pro_eps",
             "1e-7",
@@ -56,7 +56,7 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
     assert args.psilora_momentum_rank_multiplier == 3.5
     assert args.psilora_metric_rank_multiplier == 4.5
     assert args.scaled_psilora_momentum_mode == "fista"
-    assert args.psilora_scale_lmbd_with_lr is False
+    assert args.psilora_scale_prox_reg_with_lr is False
     assert args.lora_pro_eps == 1e-7
 
 
@@ -94,36 +94,18 @@ def test_resolve_psilora_hyperparams_prefers_dedicated_rank_multiplier_overrides
     assert resolved.metric_rank_multiplier == 7.0
 
 
-def test_resolve_psilora_hyperparams_accepts_deprecated_lmbd_alias_with_warning() -> None:
+def test_psilora_training_args_reject_removed_prox_alias() -> None:
     parser = HfArgumentParser((PSILoRATrainingArguments,))
-    (args,) = parser.parse_args_into_dataclasses(
-        args=[
-            "--output_dir",
-            "/tmp/psilora-test",
-            "--psilora_lmbd",
-            "0.03",
-        ]
-    )
-    with pytest.warns(DeprecationWarning, match="psilora_lmbd"):
-        resolved = resolve_psilora_hyperparams(args)
-    assert resolved.prox_reg == 0.03
-
-
-def test_resolve_psilora_hyperparams_prefers_prox_reg_over_lmbd_alias_with_warning() -> None:
-    parser = HfArgumentParser((PSILoRATrainingArguments,))
-    (args,) = parser.parse_args_into_dataclasses(
-        args=[
-            "--output_dir",
-            "/tmp/psilora-test",
-            "--psilora_prox_reg",
-            "0.04",
-            "--psilora_lmbd",
-            "0.03",
-        ]
-    )
-    with pytest.warns(DeprecationWarning, match="Both `--psilora_prox_reg`"):
-        resolved = resolve_psilora_hyperparams(args)
-    assert resolved.prox_reg == 0.04
+    removed_alias_flag = "--psilora_" + "lm" + "bd"
+    with pytest.raises(ValueError, match="not used by the HfArgumentParser"):
+        parser.parse_args_into_dataclasses(
+            args=[
+                "--output_dir",
+                "/tmp/psilora-test",
+                removed_alias_flag,
+                "0.03",
+            ]
+        )
 
 
 def test_psilora_training_args_reject_removed_rank_mult_alias() -> None:

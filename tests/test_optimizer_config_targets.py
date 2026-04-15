@@ -57,21 +57,3 @@ def test_optimizer_module_hard_break_and_new_paths():
 
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("src.psilora.optimizer")
-
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("src.oplora.optimizers")
-
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("oplora.optimizers")
-
-
-def test_legacy_optimizer_config_files_removed() -> None:
-    legacy_configs = [
-        "oplora.yaml",
-        "oplora_proj.yaml",
-        "oplora_fista.yaml",
-        "oplora_vr.yaml",
-        "scaled_oplora.yaml",
-    ]
-    for filename in legacy_configs:
-        assert not (REPO_ROOT / "src/conf/optimizer" / filename).exists()

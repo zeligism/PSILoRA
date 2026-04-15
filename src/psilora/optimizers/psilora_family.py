@@ -26,14 +26,13 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
-        lmbd: float | None = None,
-        lmbd_momentum: float | None = None,
+        prox_reg_momentum: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
         use_momentum_residual: bool = False,
         momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
-        scale_lmbd_with_lr: bool = True,
+        scale_prox_reg_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict | None = None,
@@ -41,7 +40,6 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
     ) -> None:
         resolved_prox_reg = resolve_prox_reg(
             prox_reg=prox_reg,
-            lmbd=lmbd,
             default=1e-2,
             owner=self.__class__.__name__,
         )
@@ -59,13 +57,13 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             base_lr=lr,
             lookahead_iters=lookahead_iters,
             prox_reg=resolved_prox_reg,
-            lmbd_momentum=resolved_prox_reg if lmbd_momentum is None else lmbd_momentum,
+            prox_reg_momentum=resolved_prox_reg if prox_reg_momentum is None else prox_reg_momentum,
             momentum=momentum,
             dampening=dampening,
             use_momentum_residual=use_momentum_residual,
             rank_multiplier=rank_multiplier,
             momentum_rank_multiplier=resolved_momentum_rank_multiplier,
-            scale_lmbd_with_lr=scale_lmbd_with_lr,
+            scale_prox_reg_with_lr=scale_prox_reg_with_lr,
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
             quartic_kernel=quartic_kernel,
@@ -163,7 +161,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         buf_factor_out = pstate_out["momentum_factor"]
         prox_reg = (
             lr * self.defaults["prox_reg"]
-            if self.defaults["scale_lmbd_with_lr"]
+            if self.defaults["scale_prox_reg_with_lr"]
             else self.defaults["prox_reg"]
         )
 
@@ -175,7 +173,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             ),
             coefficients=(1.0, -lr * (1 - dampening) * grad_scale, -lr * momentum),
             num_iters=self.defaults["lookahead_iters"],
-            lmbd=prox_reg,
+            prox_reg=prox_reg,
         )
 
         copy_update_and_maybe_shrink_(
@@ -190,10 +188,10 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
 
         if not self.defaults["use_momentum_residual"]:
             # low_rank_momentum <- alpha * low_rank_momentum + grad_weight
-            lmbd_momentum = (
-                lr * self.defaults["lmbd_momentum"]
-                if self.defaults["scale_lmbd_with_lr"]
-                else self.defaults["lmbd_momentum"]
+            prox_reg_momentum = (
+                lr * self.defaults["prox_reg_momentum"]
+                if self.defaults["scale_prox_reg_with_lr"]
+                else self.defaults["prox_reg_momentum"]
             )
             buf_factor_in_next, buf_factor_out_next = low_rank_sum(
                 factors=[
@@ -202,7 +200,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 ],
                 coefficients=[momentum, (1.0 - dampening) * grad_scale],
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=lmbd_momentum,
+                prox_reg=prox_reg_momentum,
             )
             buf_factor_in.copy_(buf_factor_in_next)
             buf_factor_out.copy_(buf_factor_out_next)
@@ -210,10 +208,10 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         else:
             res_factor_in = pstate_in["momentum_residual_factor"]
             res_factor_out = pstate_out["momentum_residual_factor"]
-            lmbd_momentum = (
-                lr * self.defaults["lmbd_momentum"]
-                if self.defaults["scale_lmbd_with_lr"]
-                else self.defaults["lmbd_momentum"]
+            prox_reg_momentum = (
+                lr * self.defaults["prox_reg_momentum"]
+                if self.defaults["scale_prox_reg_with_lr"]
+                else self.defaults["prox_reg_momentum"]
             )
             # low_rank_momentum <- alpha * low_rank_momentum + grad_weight + residual
             buf_factor_in_next, buf_factor_out_next = low_rank_sum(
@@ -224,7 +222,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 ],
                 coefficients=[momentum, (1.0 - dampening) * grad_scale, 1.0],
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=lmbd_momentum,
+                prox_reg=prox_reg_momentum,
             )
             # residual <- residual + alpha * low_rank_momentum + grad_weight - low_rank_momentum_next
             res_factor_in_next, res_factor_out_next = low_rank_sum(
@@ -236,7 +234,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 ],
                 coefficients=(1.0, momentum, grad_scale, -1.0),
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=lmbd_momentum,
+                prox_reg=prox_reg_momentum,
             )
             buf_factor_in.copy_(buf_factor_in_next)
             buf_factor_out.copy_(buf_factor_out_next)
@@ -253,12 +251,11 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
-        lmbd: float | None = None,
-        lmbd_momentum: float | None = None,
+        prox_reg_momentum: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
         momentum_rank_multiplier: float | None = None,
-        scale_lmbd_with_lr: bool = True,
+        scale_prox_reg_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict | None = None,
@@ -266,7 +263,6 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
     ) -> None:
         resolved_prox_reg = resolve_prox_reg(
             prox_reg=prox_reg,
-            lmbd=lmbd,
             default=1e-2,
             owner=self.__class__.__name__,
         )
@@ -278,10 +274,10 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
             lr=lr,
             lookahead_iters=lookahead_iters,
             prox_reg=resolved_prox_reg,
-            lmbd_momentum=lmbd_momentum or resolved_prox_reg,
+            prox_reg_momentum=prox_reg_momentum or resolved_prox_reg,
             momentum=momentum,
             dampening=dampening,
-            scale_lmbd_with_lr=scale_lmbd_with_lr,
+            scale_prox_reg_with_lr=scale_prox_reg_with_lr,
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
         )
@@ -344,9 +340,9 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
                 ),
                 coefficients=(1.0, -lr * (1 - dampening) * clip_coef),
                 num_iters=self.defaults["lookahead_iters"],
-                lmbd=(
+                prox_reg=(
                     lr * self.defaults["prox_reg"]
-                    if self.defaults["scale_lmbd_with_lr"]
+                    if self.defaults["scale_prox_reg_with_lr"]
                     else self.defaults["prox_reg"]
                 ),
             )
@@ -370,7 +366,7 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         # Compute preconditioned gradients
         prox_reg = (
             lr * self.defaults["prox_reg"]
-            if self.defaults["scale_lmbd_with_lr"]
+            if self.defaults["scale_prox_reg_with_lr"]
             else self.defaults["prox_reg"]
         )
         eye = torch.eye(weight_in.shape[0]).mul(prox_reg).to(weight_in)

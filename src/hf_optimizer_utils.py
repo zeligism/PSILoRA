@@ -148,7 +148,7 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         "momentum": training_args.momentum,
         "max_grad_norm": training_args.max_grad_norm,
         "momentum_rank_multiplier": psilora_hparams.momentum_rank_multiplier,
-        "scale_lmbd_with_lr": psilora_hparams.scale_lmbd_with_lr,
+        "scale_prox_reg_with_lr": psilora_hparams.scale_prox_reg_with_lr,
     }
 
     if optimizer_cls == PSILoraOptimizer:

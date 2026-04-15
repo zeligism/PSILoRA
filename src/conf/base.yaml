@@ -51,7 +51,7 @@ psilora_betas: [0.9, 0.999]
 psilora_rank_multiplier: 1
 psilora_momentum_rank_multiplier: ${psilora_rank_multiplier}
 psilora_metric_rank_multiplier: ${psilora_rank_multiplier}
-psilora_scale_lmbd_with_lr: true
+psilora_scale_prox_reg_with_lr: true
 scaled_psilora_momentum_mode: normal
 psilora_precondition_frequency: 1
 psilora_start_preconditioning_step: -1

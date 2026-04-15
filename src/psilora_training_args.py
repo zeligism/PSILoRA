@@ -1,6 +1,5 @@
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
-import warnings
 
 from transformers import Seq2SeqTrainingArguments, TrainingArguments
 
@@ -49,19 +48,6 @@ SVDLORA_HPARAM_DEFAULTS = {
     "svdlora_lanczos_maxiter": 20,
     "svdlora_lanczos_tol": 1e-5,
     "svdlora_projection_fallback_to_full": True,
-}
-
-LEGACY_ADAPTER_FLAG_REPLACEMENTS = {
-    "use_lora": "--adapter_method lora --adapter_optimizer default",
-    "use_lora_one": "--adapter_method lora --adapter_optimizer lora_one",
-    "use_lora_pro": "--adapter_method lora --adapter_optimizer lora_pro",
-    "use_precond_lora": "--adapter_method lora --adapter_optimizer precond_lora",
-    "use_svdlora": "--adapter_method svdlora --adapter_optimizer default",
-    "use_svdlora_fista": "--adapter_method svdlora --adapter_optimizer svdlora_fista",
-    "use_oplora": "--adapter_method lora --adapter_optimizer psilora",
-    "use_oplora_proj": "--adapter_method lora --adapter_optimizer psilora_proj",
-    "use_oplora_fista": "--adapter_method lora --adapter_optimizer psilora_fista",
-    "use_oplora_scaled": "--adapter_method lora --adapter_optimizer scaled_psilora",
 }
 
 REMOVED_ADAPTER_RUNTIME_FLAGS = {
@@ -145,7 +131,7 @@ class ResolvedPSILoRAHyperparams:
     rank_multiplier: float
     momentum_rank_multiplier: float
     metric_rank_multiplier: float
-    scale_lmbd_with_lr: bool
+    scale_prox_reg_with_lr: bool
     scaled_momentum_mode: str
     precondition_frequency: int
     start_preconditioning_step: int
@@ -198,26 +184,10 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         else float(raw_metric_rank_multiplier)
     )
     raw_prox_reg = getattr(training_args, "psilora_prox_reg", None)
-    raw_lmbd = getattr(training_args, "psilora_lmbd", None)
-    if raw_prox_reg is None and raw_lmbd is None:
+    if raw_prox_reg is None:
         prox_reg = PSILORA_HPARAM_DEFAULTS["psilora_prox_reg"]
-    elif raw_prox_reg is None:
-        warnings.warn(
-            "`--psilora_lmbd` is deprecated and will be removed in a future release. "
-            "Use `--psilora_prox_reg` instead.",
-            category=DeprecationWarning,
-            stacklevel=2,
-        )
-        prox_reg = float(raw_lmbd)
     else:
         prox_reg = float(raw_prox_reg)
-        if raw_lmbd is not None:
-            warnings.warn(
-                "Both `--psilora_prox_reg` and deprecated `--psilora_lmbd` were provided. "
-                "Using `--psilora_prox_reg`.",
-                category=DeprecationWarning,
-                stacklevel=2,
-            )
     return ResolvedPSILoRAHyperparams(
         prox_reg=float(prox_reg),
         lookahead_iters=int(
@@ -235,7 +205,7 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         rank_multiplier=rank_multiplier,
         momentum_rank_multiplier=momentum_rank_multiplier,
         metric_rank_multiplier=metric_rank_multiplier,
-        scale_lmbd_with_lr=bool(getattr(training_args, "psilora_scale_lmbd_with_lr", True)),
+        scale_prox_reg_with_lr=bool(getattr(training_args, "psilora_scale_prox_reg_with_lr", True)),
         scaled_momentum_mode=str(getattr(training_args, "scaled_psilora_momentum_mode", "normal")).strip().lower(),
         precondition_frequency=int(
             getattr(training_args, "psilora_precondition_frequency", PSILORA_HPARAM_DEFAULTS["psilora_precondition_frequency"])
@@ -309,36 +279,20 @@ def resolve_svdlora_hyperparams(training_args) -> ResolvedSVDLoRAHyperparams:
 
 def reject_legacy_adapter_cli_flags(argv: Iterable[str]) -> None:
     seen: set[str] = set()
-    found_flags: list[str] = []
     found_removed_flags: list[str] = []
 
     for token in argv:
         if not token.startswith("--"):
             continue
         raw_name = token[2:].split("=", 1)[0]
-        if raw_name in LEGACY_ADAPTER_FLAG_REPLACEMENTS and raw_name not in seen:
-            found_flags.append(raw_name)
-            seen.add(raw_name)
         if raw_name in REMOVED_ADAPTER_RUNTIME_FLAGS and raw_name not in seen:
             found_removed_flags.append(raw_name)
             seen.add(raw_name)
 
-    if not found_flags and not found_removed_flags:
+    if not found_removed_flags:
         return
 
     messages: list[str] = []
-    if found_flags:
-        replacements = "\n".join(
-            f"  --{legacy_flag} -> {LEGACY_ADAPTER_FLAG_REPLACEMENTS[legacy_flag]}"
-            for legacy_flag in found_flags
-        )
-        messages.append(
-            "Legacy adapter CLI flags are no longer supported.\n"
-            "Use `--adapter_method` + `--adapter_optimizer` instead.\n"
-            f"Detected: {', '.join(f'--{flag}' for flag in found_flags)}\n"
-            "Migration:\n"
-            f"{replacements}"
-        )
     if found_removed_flags:
         removed_guidance = "\n".join(
             f"  --{flag}: {REMOVED_ADAPTER_RUNTIME_FLAGS[flag]}"
@@ -585,10 +539,6 @@ class PSILoRATrainingArguments(TrainingArguments):
         default=None,
         metadata={"help": "PSI-LoRA proximal regularization weight (defaults to 1e-2 when omitted)."},
     )
-    psilora_lmbd: Optional[float] = field(
-        default=None,
-        metadata={"help": "Deprecated alias for `--psilora_prox_reg`."},
-    )
     psilora_lookahead_iters: int = field(
         default=1, metadata={"help": "PSI-LoRA lookahead_iters (>= 0)"}
     )
@@ -619,9 +569,9 @@ class PSILoRATrainingArguments(TrainingArguments):
         default=None,
         metadata={"help": "Dedicated multiplier for scaled PSI-LoRA low-rank metric size."},
     )
-    psilora_scale_lmbd_with_lr: bool = field(
+    psilora_scale_prox_reg_with_lr: bool = field(
         default=True,
-        metadata={"help": "Scale PSI-LoRA lambda by current learning rate when enabled."},
+        metadata={"help": "Scale PSI-LoRA proximal regularization by current learning rate when enabled."},
     )
     scaled_psilora_momentum_mode: str = field(
         default="normal",

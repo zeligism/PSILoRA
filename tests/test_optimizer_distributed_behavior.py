@@ -106,7 +106,7 @@ def _ddp_hook_cache_worker(rank: int, world_size: int, init_file: str, output_di
         model_context=ddp_model,
         lr=0.1,
         lookahead_iters=0,
-        lmbd=0.0,
+        prox_reg=0.0,
         momentum=0.0,
     )
 
@@ -158,7 +158,7 @@ def _scaled_metric_reduce_worker(rank: int, world_size: int, init_file: str, out
         model_context=model,
         lr=0.05,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.99),
         damping=1e-5,
         metric_type="diagonal",

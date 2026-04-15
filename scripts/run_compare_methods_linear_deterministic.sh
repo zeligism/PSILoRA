@@ -16,11 +16,11 @@ LORA_SGD_ARGS="method=lora optimizer=sgd lr=0.01"
 LORA_ADAM_ARGS="method=lora optimizer=adamw lr=0.5"
 PRECOND_LORA_SGD_ARGS="method=lora optimizer=sgd_precond_lora lr=0.48"  # 0.5 diverges
 PRECOND_LORA_ADAM_ARGS="method=lora optimizer=adamw_precond_lora lr=0.5"
-OPLORA_1_ARGS="method=lora optimizer=psilora psilora_iters=1 lr=0.5"
-OPLORA_2_ARGS="method=lora optimizer=psilora psilora_iters=2 lr=0.5"
-OPLORA_8_ARGS="method=lora optimizer=psilora psilora_iters=8 lr=0.5"
-OPLORA_32_ARGS="method=lora optimizer=psilora psilora_iters=32 lr=0.5"
-OPLORA_128_ARGS="method=lora optimizer=psilora psilora_iters=128 lr=0.5"
+PSILORA_1_ARGS="method=lora optimizer=psilora psilora_iters=1 lr=0.5"
+PSILORA_2_ARGS="method=lora optimizer=psilora psilora_iters=2 lr=0.5"
+PSILORA_8_ARGS="method=lora optimizer=psilora psilora_iters=8 lr=0.5"
+PSILORA_32_ARGS="method=lora optimizer=psilora psilora_iters=32 lr=0.5"
+PSILORA_128_ARGS="method=lora optimizer=psilora psilora_iters=128 lr=0.5"
 
 # Loops
 SEEDS=(0 1 2 3 4)
@@ -31,11 +31,11 @@ METHODS=(
   "${LORA_ADAM_ARGS}"
   "${PRECOND_LORA_SGD_ARGS}"
   "${PRECOND_LORA_ADAM_ARGS}"
-  "${OPLORA_1_ARGS}"
-  "${OPLORA_2_ARGS}"
-  "${OPLORA_8_ARGS}"
-  "${OPLORA_32_ARGS}"
-  "${OPLORA_128_ARGS}"
+  "${PSILORA_1_ARGS}"
+  "${PSILORA_2_ARGS}"
+  "${PSILORA_8_ARGS}"
+  "${PSILORA_32_ARGS}"
+  "${PSILORA_128_ARGS}"
 )
 
 # Run experiments

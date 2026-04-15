@@ -25,14 +25,13 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
-        lmbd: float | None = None,
-        lmbd_momentum: float | None = None,
+        prox_reg_momentum: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
         use_momentum_residual: bool = False,
         momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
-        scale_lmbd_with_lr: bool = True,
+        scale_prox_reg_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict | None = None,
@@ -40,7 +39,6 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
     ) -> None:
         resolved_prox_reg = resolve_prox_reg(
             prox_reg=prox_reg,
-            lmbd=lmbd,
             default=1e-2,
             owner=self.__class__.__name__,
         )
@@ -54,7 +52,7 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
             lookahead_iters=lookahead_iters,
             prox_reg=resolved_prox_reg,
             momentum=momentum,
-            scale_lmbd_with_lr=scale_lmbd_with_lr,
+            scale_prox_reg_with_lr=scale_prox_reg_with_lr,
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
             quartic_kernel=quartic_kernel,
@@ -125,9 +123,9 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
 
         lorsum_args = {
             "num_iters": self.defaults["lookahead_iters"],
-            "lmbd": (
+            "prox_reg": (
                 lr * self.defaults["prox_reg"]
-                if self.defaults["scale_lmbd_with_lr"]
+                if self.defaults["scale_prox_reg_with_lr"]
                 else self.defaults["prox_reg"]
             ),
         }
@@ -172,14 +170,13 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
-        lmbd: float | None = None,
-        lmbd_momentum: float | None = None,
+        prox_reg_momentum: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
         use_momentum_residual: bool = False,
         momentum_rank_multiplier: float | None = None,
         rank_multiplier: float = 1.0,
-        scale_lmbd_with_lr: bool = True,
+        scale_prox_reg_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
         sgd_args_for_other_parameters: dict | None = None,
@@ -193,7 +190,6 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         )
         resolved_prox_reg = resolve_prox_reg(
             prox_reg=prox_reg,
-            lmbd=lmbd,
             default=1e-2,
             owner=self.__class__.__name__,
         )
@@ -215,7 +211,7 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
             lookahead_iters=lookahead_iters,
             prox_reg=resolved_prox_reg,
             momentum=momentum,
-            scale_lmbd_with_lr=scale_lmbd_with_lr,
+            scale_prox_reg_with_lr=scale_prox_reg_with_lr,
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
             which_vr=which_vr,
@@ -247,9 +243,9 @@ class PSILoraOptimizerVR(PSILoraOptimizerBase):
         max_grad_norm = group["max_grad_norm"]
         lorsum_args = {
             "num_iters": self.defaults["lookahead_iters"],
-            "lmbd": (
+            "prox_reg": (
                 lr * self.defaults["prox_reg"]
-                if self.defaults["scale_lmbd_with_lr"]
+                if self.defaults["scale_prox_reg_with_lr"]
                 else self.defaults["prox_reg"]
             ),
         }

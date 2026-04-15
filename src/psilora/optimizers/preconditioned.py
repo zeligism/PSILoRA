@@ -19,7 +19,6 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
         model_context: nn.Module,
         lr: float = 0.001,
         prox_reg: float | None = None,
-        lmbd: float | None = None,
         momentum: float = 0.0,
         dampening: float = 0.0,
         weight_decay: float = 0.0,
@@ -27,7 +26,6 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
     ) -> None:
         resolved_prox_reg = resolve_prox_reg(
             prox_reg=prox_reg,
-            lmbd=lmbd,
             default=1e-2,
             owner=self.__class__.__name__,
         )
@@ -65,7 +63,7 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
 
             # Precondition then step
             weight_in, weight_out = self.get_lora_weights(module)
-            precond_lora_grad_(weight_in, weight_out, lmbd=group["prox_reg"])
+            precond_lora_grad_(weight_in, weight_out, prox_reg=group["prox_reg"])
             self.sgd_step_(weight_in, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
             self.sgd_step_(weight_out, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
 
@@ -84,13 +82,11 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         model_context: nn.Module,
         lr: float = 0.001,
         prox_reg: float | None = None,
-        lmbd: float | None = None,
         betas: tuple[float, float] = (0.9, 0.999),
         weight_decay: float = 1e-4,
     ) -> None:
         resolved_prox_reg = resolve_prox_reg(
             prox_reg=prox_reg,
-            lmbd=lmbd,
             default=1e-2,
             owner=self.__class__.__name__,
         )
@@ -118,7 +114,7 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         # PSI-LoRA + momentum step
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self.get_lora_weights(module)
-            precond_lora_grad_(weight_in, weight_out, lmbd=group["prox_reg"])
+            precond_lora_grad_(weight_in, weight_out, prox_reg=group["prox_reg"])
             self.adam_step_(weight_in, lr, betas=betas, weight_decay=weight_decay)
             self.adam_step_(weight_out, lr, betas=betas, weight_decay=weight_decay)
 

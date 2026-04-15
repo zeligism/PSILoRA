@@ -14,7 +14,7 @@ optimizer:
   loss_reduction: ${oc.select:task.loss_fn.reduction,mean}
   momentum_rank_multiplier: ${psilora_momentum_rank_multiplier}
   metric_rank_multiplier: ${psilora_metric_rank_multiplier}
-  scale_lmbd_with_lr: ${psilora_scale_lmbd_with_lr}
+  scale_prox_reg_with_lr: ${psilora_scale_prox_reg_with_lr}
   scaled_momentum_mode: ${scaled_psilora_momentum_mode}
   precondition_frequency: ${psilora_precondition_frequency}
   start_preconditioning_step: ${psilora_start_preconditioning_step}

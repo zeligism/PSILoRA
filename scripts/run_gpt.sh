@@ -161,7 +161,7 @@ elif [[ $lora == "psilora" ]]; then
     --psilora_lookahead_iters $psilora_iters \
     --psilora_prox_reg $psilora_prox_reg
   )
-  lora_id="psilora(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_prox_reg})"
+  lora_id="psilora(rank=${lora_rank}_iters=${psilora_iters}_proxreg=${psilora_prox_reg})"
 
 elif [[ $lora == "psilora_proj" ]]; then
   cmd+=(
@@ -172,7 +172,7 @@ elif [[ $lora == "psilora_proj" ]]; then
     --psilora_lookahead_iters $psilora_iters \
     --psilora_prox_reg $psilora_prox_reg
   )
-  lora_id="psilora_proj(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_prox_reg})"
+  lora_id="psilora_proj(rank=${lora_rank}_iters=${psilora_iters}_proxreg=${psilora_prox_reg})"
 
 elif [[ $lora == "psilora_fista" ]]; then
   cmd+=(
@@ -183,7 +183,7 @@ elif [[ $lora == "psilora_fista" ]]; then
     --psilora_lookahead_iters $psilora_iters \
     --psilora_prox_reg $psilora_prox_reg
   )
-  lora_id="psilora_fista(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_prox_reg})"
+  lora_id="psilora_fista(rank=${lora_rank}_iters=${psilora_iters}_proxreg=${psilora_prox_reg})"
 
 elif [[ $lora == "scaled_psilora" ]]; then
   cmd+=(
@@ -202,7 +202,7 @@ elif [[ $lora == "scaled_psilora" ]]; then
   if [[ $psilora_kfac_metric == "true" ]]; then
     cmd+=(--psilora_kfac_metric)
   fi
-  lora_id="scaled_psilora(rank=${lora_rank}_iters=${psilora_iters}_lmbd=${psilora_prox_reg}_damping=${psilora_damping}_beta1=${psilora_beta1}_beta2=${psilora_beta2}_metricpow=${psilora_metric_power}_kfac=${psilora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
+  lora_id="scaled_psilora(rank=${lora_rank}_iters=${psilora_iters}_proxreg=${psilora_prox_reg}_damping=${psilora_damping}_beta1=${psilora_beta1}_beta2=${psilora_beta2}_metricpow=${psilora_metric_power}_kfac=${psilora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(
@@ -212,7 +212,7 @@ elif [[ $lora == "precond_lora" ]]; then
     --lora_alpha $lora_rank \
     --psilora_prox_reg $psilora_prox_reg
   )
-  lora_id="precond_lora(rank=${lora_rank}_lmbd=${psilora_prox_reg})"
+  lora_id="precond_lora(rank=${lora_rank}_proxreg=${psilora_prox_reg})"
 
 elif [[ $lora == "full" ]]; then
   cmd+=(

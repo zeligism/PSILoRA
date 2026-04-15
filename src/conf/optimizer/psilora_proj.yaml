@@ -7,4 +7,4 @@ optimizer:
   momentum: ${momentum}
   prox_reg: ${psilora_prox_reg}
   lookahead_iters: ${psilora_iters}
-  scale_lmbd_with_lr: ${psilora_scale_lmbd_with_lr}
+  scale_prox_reg_with_lr: ${psilora_scale_prox_reg_with_lr}

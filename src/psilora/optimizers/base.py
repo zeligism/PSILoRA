@@ -247,8 +247,8 @@ class PSILoraOptimizerBase(optim.Optimizer):
             # TODO: figure out what to do when grad_accumulation > 1 ?
             if self.num_grad_accumulated > 1:
                 lookahead_iters = int(self.defaults.get("lookahead_iters", 1))
-                prox_reg = float(self.defaults.get("prox_reg", self.defaults.get("lmbd", 0.0)))
-                scale_with_lr = bool(self.defaults.get("scale_lmbd_with_lr", True))
+                prox_reg = float(self.defaults.get("prox_reg", 0.0))
+                scale_with_lr = bool(self.defaults.get("scale_prox_reg_with_lr", True))
                 current_lr = float(self.defaults.get("lr", 1.0))
                 compression_reg = current_lr * prox_reg if scale_with_lr else prox_reg
                 with self._hook_lock:
@@ -259,7 +259,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
                             ratio=self.grad_compression_ratio,
                             lorsum_args={
                                 "num_iters": lookahead_iters,
-                                "lmbd": compression_reg,
+                                "prox_reg": compression_reg,
                             },
                             method=self.grad_compression_method,
                         )

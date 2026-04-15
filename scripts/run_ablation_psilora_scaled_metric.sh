@@ -10,17 +10,17 @@ RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
 # Default scaled PSI-LoRA params
-OPLORA_ITERS=0
-OPLORA_LMBD=1e-2
-OPLORA_BETA1=0.9
-OPLORA_BETA2=0.99
+PSILORA_ITERS=0
+PSILORA_PROX_REG=1e-2
+PSILORA_BETA1=0.9
+PSILORA_BETA2=0.99
 LR_FOR_NON_LORA=1e-4
 
 # Ablation sweeps
 LRS=(0.1 1.0 10.0)
 KFAC_METRICS=(true false)
 METRIC_POWERS=(0.25 0.5)
-OPLORA_DAMPINGS=(1e-3 1e-1 10)
+PSILORA_DAMPINGS=(1e-3 1e-1 10)
 SEEDS=(0)
 
 
@@ -28,9 +28,9 @@ for seed in "${SEEDS[@]}"; do
   for lr in "${LRS[@]}"; do
     for kfac in "${KFAC_METRICS[@]}"; do
       for METRIC_POWER in "${METRIC_POWERS[@]}"; do
-        for OPLORA_DAMPING in "${OPLORA_DAMPINGS[@]}"; do
+        for PSILORA_DAMPING in "${PSILORA_DAMPINGS[@]}"; do
           echo "========================================"
-          run_id="seed=${seed}_lr=${lr}_kfac=${kfac}_damping=${OPLORA_DAMPING}_metricpow=${METRIC_POWER}"
+          run_id="seed=${seed}_lr=${lr}_kfac=${kfac}_damping=${PSILORA_DAMPING}_metricpow=${METRIC_POWER}"
           echo "Running run: ${run_id}"
 
           output_dir="output/${EXPERIMENT}/${run_id}"
@@ -72,11 +72,11 @@ for seed in "${SEEDS[@]}"; do
             --adapter_optimizer "scaled_psilora"
             --lora_rank 8
             --lora_alpha 8
-            --psilora_lookahead_iters "${OPLORA_ITERS}"
-            --psilora_prox_reg "${OPLORA_LMBD}"
-            --psilora_damping "${OPLORA_DAMPING}"
-            --psilora_beta1 "${OPLORA_BETA1}"
-            --psilora_beta2 "${OPLORA_BETA2}"
+            --psilora_lookahead_iters "${PSILORA_ITERS}"
+            --psilora_prox_reg "${PSILORA_PROX_REG}"
+            --psilora_damping "${PSILORA_DAMPING}"
+            --psilora_beta1 "${PSILORA_BETA1}"
+            --psilora_beta2 "${PSILORA_BETA2}"
             --psilora_metric_power "${METRIC_POWER}"
             --learning_rate_for_non_lora "${LR_FOR_NON_LORA}"
             --seed "${seed}"

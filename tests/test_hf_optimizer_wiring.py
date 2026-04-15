@@ -31,7 +31,6 @@ def _make_training_args(**overrides):
         adapter_method="full",
         adapter_optimizer="default",
         psilora_prox_reg=1e-2,
-        psilora_lmbd=None,
         psilora_lookahead_iters=1,
         psilora_damping=1e-1,
         psilora_beta1=0.9,
@@ -41,7 +40,7 @@ def _make_training_args(**overrides):
         psilora_rank_multiplier=1.0,
         psilora_momentum_rank_multiplier=None,
         psilora_metric_rank_multiplier=None,
-        psilora_scale_lmbd_with_lr=True,
+        psilora_scale_prox_reg_with_lr=True,
         scaled_psilora_momentum_mode="normal",
         lora_pro_eps=1e-8,
         learning_rate_for_non_lora=5e-5,
@@ -116,7 +115,7 @@ def test_psilora_kwargs_use_params_and_model_context() -> None:
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
     assert "metric_rank_multiplier" not in optimizer_kwargs
     assert "rank_multiplier" not in optimizer_kwargs
-    assert optimizer_kwargs["scale_lmbd_with_lr"] is True
+    assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
 
 
 def test_scaled_psilora_kwargs_use_params_and_model_context() -> None:
@@ -140,7 +139,7 @@ def test_scaled_psilora_kwargs_use_params_and_model_context() -> None:
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
     assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
     assert "rank_multiplier" not in optimizer_kwargs
-    assert optimizer_kwargs["scale_lmbd_with_lr"] is True
+    assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
     assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
 
 
@@ -191,7 +190,7 @@ def test_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
         optim="sgd",
         psilora_prox_reg=3e-2,
         psilora_rank_multiplier=2.0,
-        psilora_scale_lmbd_with_lr=False,
+        psilora_scale_prox_reg_with_lr=False,
     )
     model = torch.nn.Linear(4, 3)
 
@@ -199,7 +198,7 @@ def test_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
 
     assert optimizer_kwargs["prox_reg"] == pytest.approx(3e-2)
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(2.0)
-    assert optimizer_kwargs["scale_lmbd_with_lr"] is False
+    assert optimizer_kwargs["scale_prox_reg_with_lr"] is False
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
 
 
@@ -210,7 +209,7 @@ def test_scaled_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
         optim="sgd",
         psilora_prox_reg=3e-2,
         psilora_rank_multiplier=2.0,
-        psilora_scale_lmbd_with_lr=False,
+        psilora_scale_prox_reg_with_lr=False,
     )
     model = torch.nn.Linear(4, 3)
 
@@ -219,7 +218,7 @@ def test_scaled_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
     assert optimizer_kwargs["prox_reg"] == pytest.approx(3e-2)
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(2.0)
     assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(2.0)
-    assert optimizer_kwargs["scale_lmbd_with_lr"] is False
+    assert optimizer_kwargs["scale_prox_reg_with_lr"] is False
 
 
 def test_dedicated_rank_multipliers_override_shared_rank_multiplier() -> None:

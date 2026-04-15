@@ -79,15 +79,19 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [ ] High-impact follow-up: benchmark/report sync vs async parity and throughput on multi-GPU runs.
   - [ ] Refactor follow-up: adopt base `_iter_layer_records(...)` helper in `psilora_family`/`psilora_proj` and other optimizers for consistent fallback/cache handling.
 
-- [x] Rename `lmbd` to canonical `prox_reg` across training-args/config/HF wiring while keeping `lmbd` as a deprecated transition alias where needed.
 - [ ] Try to resolve most `TODO` and `XXX` code. For the remaining ones, put them here as explicit items so I can later edit them and give more detailed instructions.
-- [ ] Remove most legacy stuff. Keep only the most critical ones, if any (I doubt there are any. I only need to be able to process previous results appropriately, Otherwise, I don't need any legacy stuff in the repo as I'm the only user so far.)
+- [x] Remove most legacy adapter naming surfaces (`--use_*`, `oplora`, and `lmbd` aliases) from implementation/test/config paths; keep notebook-side handling only for historical result parsing.
 - [x] Remove python2 stuff like `from __future__ import annotations`.
-- [ ] Rename uppercase variables containing `OPLORA` to `PSILORA`. Similarly rename other variables such that they reflect the new variable names.
-- [ ] Rename all variables containing `lmbd` to appropriate names.
-- [ ] Remove older `lmbd` legacy variables from implementation, but keep the processing in the notebook for analyzing older results.
+- [x] Rename uppercase variables containing `OPLORA` to `PSILORA`.
+- [x] Rename all variables containing `lmbd` to appropriate `prox_reg` naming across implementation/config/tests/scripts.
+- [x] Remove older `lmbd` legacy variables from implementation while keeping notebook processing for older results.
 - [ ] Clean up this TODO file a bit. Completed TODO lists can either be completely removed or put at the bottom as history.
 - [ ] Improve structure of code files and directories.
 - [ ] Clean up argument handling and variable resolve. Keep the interface simple. Enforce harder standards on the user to reduce confusion.
 - [ ] Clean up code a bit, remove what's considered overkill, unnecessary, or production-grade code for a research paper. This includes tests. The main reason for this is to keep the repo relatively simple, correct, efficient, reproducible, and extensible by future researchers.
 - [ ] If you see item, consider adding new high-impact items to this this file. If no high-impact items exist, the note that in your answer and in this file clearly and consider adding medium-impact items, and so on.
+
+## History (Recently Completed)
+
+- [x] Hard-break legacy naming migration (`lmbd`/`OPLORA` removal) across core code, HF wiring, configs, scripts, and tests.
+- [x] Rename `lmbd` to canonical `prox_reg` in implementation interfaces (including optimizer signatures and runtime knobs) and remove transition aliases.

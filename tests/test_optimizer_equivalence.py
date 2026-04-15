@@ -100,12 +100,12 @@ def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
             weight_in, weight_out, input, grad_output
         )
 
-        lmbd = (
+        prox_reg = (
             group["lr"] * optimizer.defaults["prox_reg"]
-            if optimizer.defaults["scale_lmbd_with_lr"]
+            if optimizer.defaults["scale_prox_reg_with_lr"]
             else optimizer.defaults["prox_reg"]
         )
-        lmbd = max(lmbd, 1e-5)
+        prox_reg = max(prox_reg, 1e-5)
 
         pstate_in = optimizer.state[weight_in]
         pstate_out = optimizer.state[weight_out]
@@ -121,7 +121,7 @@ def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
             coefficients=[1.0, -lr_step],
             metrics=(metric_in, metric_out),
             num_iters=optimizer.defaults["lookahead_iters"],
-            lmbd=lmbd,
+            prox_reg=prox_reg,
         )
 
         weight_in_heavyball, weight_out_heavyball = low_rank_sum(
@@ -131,7 +131,7 @@ def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
             ),
             coefficients=(1.0 + beta1, -beta1),
             num_iters=optimizer.defaults["lookahead_iters"],
-            lmbd=lmbd,
+            prox_reg=prox_reg,
         )
 
         pstate_in["prev"] = weight_in_proj.clone().detach()
@@ -148,7 +148,7 @@ def test_psilora_step_matches_explicit_low_rank_sum_update() -> None:
         model_context=model,
         lr=0.07,
         lookahead_iters=2,
-        lmbd=0.03,
+        prox_reg=0.03,
         momentum=0.0,
         dampening=0.0,
     )
@@ -173,7 +173,7 @@ def test_psilora_step_matches_explicit_low_rank_sum_update() -> None:
         ),
         coefficients=(1.0, -lr * (1.0 - dampening)),
         num_iters=optimizer.defaults["lookahead_iters"],
-        lmbd=lr * optimizer.defaults["prox_reg"],
+        prox_reg=lr * optimizer.defaults["prox_reg"],
     )
 
     optimizer.step()
@@ -192,7 +192,7 @@ def test_psilora_step_matches_expected_update_with_gradient_clipping() -> None:
         model_context=model,
         lr=0.07,
         lookahead_iters=2,
-        lmbd=0.03,
+        prox_reg=0.03,
         momentum=0.0,
         dampening=0.0,
         max_grad_norm=max_grad_norm,
@@ -221,7 +221,7 @@ def test_psilora_step_matches_expected_update_with_gradient_clipping() -> None:
         ),
         coefficients=(1.0, -lr * (1.0 - dampening) * clip_coef),
         num_iters=optimizer.defaults["lookahead_iters"],
-        lmbd=lr * optimizer.defaults["prox_reg"],
+        prox_reg=lr * optimizer.defaults["prox_reg"],
     )
 
     optimizer.step()
@@ -248,7 +248,7 @@ def test_low_rank_sum_does_not_mutate_input_factors() -> None:
         factors=((weight_in, weight_out), (grad_factor_in, grad_factor_out)),
         coefficients=(1.0, -0.1),
         num_iters=2,
-        lmbd=1e-2,
+        prox_reg=1e-2,
     )
 
     assert torch.allclose(weight_in, before[0], atol=0.0, rtol=0.0)
@@ -268,7 +268,7 @@ def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() ->
         factors=((weight_in, weight_out), (grad_factor_in, grad_factor_out)),
         coefficients=(1.0, -0.1),
         num_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
     )
     assert low_rank_default[0].dtype == torch.float16
     assert low_rank_default[1].dtype == torch.float16
@@ -277,7 +277,7 @@ def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() ->
         factors=((weight_in, weight_out), (grad_factor_in, grad_factor_out)),
         coefficients=(1.0, -0.1),
         num_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         output_dtype=torch.float32,
     )
     assert low_rank_fp32[0].dtype == torch.float32
@@ -290,7 +290,7 @@ def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() ->
         coefficients=(1.0, -0.1),
         metrics=(metric_in, metric_out),
         num_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
     )
     assert scaled_default[0].dtype == torch.float16
     assert scaled_default[1].dtype == torch.float16
@@ -300,7 +300,7 @@ def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() ->
         coefficients=(1.0, -0.1),
         metrics=(metric_in, metric_out),
         num_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         output_dtype=torch.float32,
     )
     assert scaled_fp32[0].dtype == torch.float32
@@ -316,7 +316,7 @@ def test_scaled_psilora_metric_update_uses_clipped_factors() -> None:
         model_context=model,
         lr=0.03,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.0, 0.0),
         damping=0.0,
         metric_type="diagonal",
@@ -363,7 +363,7 @@ def test_scaled_psilora_diagonal_metric_state_stays_raw_and_returns_transformed_
         model_context=model,
         lr=0.03,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.0, beta2),
         damping=damping,
         metric_type="diagonal",
@@ -426,7 +426,7 @@ def test_scaled_psilora_diagonal_metric_workspace_is_reused_across_updates() -> 
         model_context=model,
         lr=0.03,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.0, 0.5),
         damping=0.1,
         metric_type="diagonal",
@@ -471,7 +471,7 @@ def test_scaled_psilora_production_fp32_state_is_persistent_across_steps() -> No
         model_context=model,
         lr=0.03,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.99),
         damping=0.1,
         metric_type="diagonal",
@@ -535,7 +535,7 @@ def test_scaled_psilora_production_path_matches_legacy_with_bounded_drift() -> N
     common_kwargs = dict(
         lr=0.03,
         lookahead_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.95),
         damping=0.1,
         metric_type="diagonal",
@@ -587,7 +587,7 @@ def test_scaled_psilora_fista_prev_buffers_are_reused_across_steps() -> None:
         model_context=model,
         lr=0.03,
         lookahead_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.7, 0.9),
         damping=0.1,
         metric_type="diagonal",
@@ -631,7 +631,7 @@ def test_scaled_psilora_fista_matches_legacy_clone_reference() -> None:
     common_kwargs = dict(
         lr=0.03,
         lookahead_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.8, 0.95),
         damping=0.1,
         metric_type="diagonal",
@@ -685,7 +685,7 @@ def test_psilora_and_psilora_proj_match_when_momentum_is_disabled() -> None:
         model_context=model_psilora,
         lr=0.05,
         lookahead_iters=3,
-        lmbd=0.02,
+        prox_reg=0.02,
         momentum=0.0,
         dampening=0.0,
     )
@@ -694,7 +694,7 @@ def test_psilora_and_psilora_proj_match_when_momentum_is_disabled() -> None:
         model_context=model_proj,
         lr=0.05,
         lookahead_iters=3,
-        lmbd=0.02,
+        prox_reg=0.02,
         momentum=0.0,
         dampening=0.0,
     )
@@ -728,7 +728,7 @@ def test_psilora_momentum_rank_multiplier_controls_momentum_buffer_rank() -> Non
         model_context=model,
         lr=0.05,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         momentum=0.0,
         momentum_rank_multiplier=4.0,
     )
@@ -752,7 +752,7 @@ def test_scaled_psilora_momentum_rank_multiplier_controls_momentum_buffer_rank()
         model_context=model,
         lr=0.03,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.99),
         damping=0.1,
         metric_type="diagonal",
@@ -780,7 +780,7 @@ def test_scaled_psilora_metric_rank_multiplier_controls_lowrank_metric_rank() ->
         model_context=model,
         lr=0.03,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.99),
         damping=0.1,
         metric_type="lowrank",
@@ -812,7 +812,7 @@ def test_scaled_psilora_precondition_cadence_refreshes_on_schedule() -> None:
         model_context=model,
         lr=0.07,
         lookahead_iters=0,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.99),
         damping=1e-5,
         metric_type="diagonal",
@@ -851,7 +851,7 @@ def test_psilora_async_keeps_lora_grads_none_and_updates_weights() -> None:
         model_context=model,
         lr=0.05,
         lookahead_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         momentum=0.0,
         max_grad_norm=0.0,
     )
@@ -884,7 +884,7 @@ def test_psilora_async_matches_sync_reference_on_fixed_seed() -> None:
         model_context=model_sync,
         lr=0.05,
         lookahead_iters=1,
-        lmbd=2e-2,
+        prox_reg=2e-2,
         momentum=0.3,
         dampening=0.0,
         max_grad_norm=0.1,
@@ -894,7 +894,7 @@ def test_psilora_async_matches_sync_reference_on_fixed_seed() -> None:
         model_context=model_async,
         lr=0.05,
         lookahead_iters=1,
-        lmbd=2e-2,
+        prox_reg=2e-2,
         momentum=0.3,
         dampening=0.0,
         max_grad_norm=0.1,
@@ -930,7 +930,7 @@ def test_scaled_psilora_async_matches_sync_reference_on_fixed_seed() -> None:
     common_kwargs = dict(
         lr=0.03,
         lookahead_iters=1,
-        lmbd=1e-2,
+        prox_reg=1e-2,
         betas=(0.9, 0.95),
         damping=0.1,
         metric_type="diagonal",
@@ -981,7 +981,7 @@ def test_scaled_psilora_async_unsupported_matrix_fails_fast() -> None:
             model_context=model,
             lr=0.05,
             lookahead_iters=0,
-            lmbd=1e-2,
+            prox_reg=1e-2,
             betas=(0.9, 0.99),
             damping=1e-5,
             metric_type="dense",
