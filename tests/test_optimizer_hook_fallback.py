@@ -3,7 +3,14 @@ import pytest
 import torch
 
 from src.models import LoRALinear
-from src.psilora.optimizers import AdamWWithLoRAPro, PSILORA_MODULE_KEY, PSILoraOptimizer
+from src.psilora.optimizers import (
+    AdamWWithLoRAPro,
+    PSILORA_MODULE_KEY,
+    PSILoraAsyncOptimizer,
+    PSILoraOptimizer,
+    ScaledPSILoraAsyncOptimizer,
+    ScaledPSILoraOptimizer,
+)
 
 
 def _build_optimizer() -> tuple[LoRALinear, PSILoraOptimizer, str]:
@@ -15,6 +22,26 @@ def _build_optimizer() -> tuple[LoRALinear, PSILoraOptimizer, str]:
         lookahead_iters=0,
         lmbd=0.0,
         momentum=0.0,
+    )
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+    return model, optimizer, module_key
+
+
+def _build_scaled_optimizer() -> tuple[LoRALinear, ScaledPSILoraOptimizer, str]:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        lmbd=1e-2,
+        betas=(0.9, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
     )
     module_key = getattr(model, PSILORA_MODULE_KEY)
     return model, optimizer, module_key
@@ -59,6 +86,41 @@ def test_fallback_step_counter_increments_when_cache_is_missing() -> None:
     optimizer.step()
 
     assert optimizer.fallback_step_count == before + 1
+
+
+def test_scaled_fallback_step_counter_increments_when_cache_is_missing() -> None:
+    model, optimizer, module_key = _build_scaled_optimizer()
+
+    loss = model(torch.randn(4, 4)).pow(2).mean()
+    loss.backward()
+    optimizer.step()
+
+    assert module_key not in optimizer.inputs
+    assert module_key not in optimizer.grad_outputs
+
+    model.lora_A.grad = torch.ones_like(model.lora_A)
+    model.lora_B.grad = torch.ones_like(model.lora_B)
+    before = optimizer.fallback_step_count
+    optimizer.step()
+
+    assert optimizer.fallback_step_count == before + 1
+
+
+def test_scaled_missing_cache_without_grads_skips_without_fallback_increment() -> None:
+    model, optimizer, module_key = _build_scaled_optimizer()
+
+    loss = model(torch.randn(4, 4)).pow(2).mean()
+    loss.backward()
+    optimizer.step()
+
+    assert module_key not in optimizer.inputs
+    assert module_key not in optimizer.grad_outputs
+    model.lora_A.grad = None
+    model.lora_B.grad = None
+    before = optimizer.fallback_step_count
+    optimizer.step()
+
+    assert optimizer.fallback_step_count == before
 
 
 def test_clip_grads_does_not_mutate_cached_lora_factors() -> None:
@@ -137,3 +199,55 @@ def test_missing_model_context_raises_clear_error() -> None:
             lmbd=0.0,
             momentum=0.0,
         )
+
+
+def test_psilora_async_does_not_persist_grad_output_cache_and_keeps_lora_grads_none() -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = PSILoraAsyncOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        lmbd=0.0,
+        momentum=0.0,
+    )
+
+    loss = model(torch.randn(5, 4)).pow(2).mean()
+    loss.backward()
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+
+    assert module_key not in optimizer.grad_outputs
+    assert model.lora_A.grad is None
+    assert model.lora_B.grad is None
+
+    optimizer.step()
+    assert module_key not in optimizer.grad_outputs
+
+
+def test_scaled_psilora_async_does_not_persist_grad_output_cache() -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = ScaledPSILoraAsyncOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        lmbd=1e-2,
+        betas=(0.9, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    loss = model(torch.randn(5, 4)).pow(2).mean()
+    loss.backward()
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+
+    assert module_key not in optimizer.grad_outputs
+    assert model.lora_A.grad is None
+    assert model.lora_B.grad is None
+
+    optimizer.step()
+    assert module_key not in optimizer.grad_outputs

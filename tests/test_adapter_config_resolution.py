@@ -58,7 +58,9 @@ def _make_training_args(**overrides):
         ({"adapter_method": "svdlora"}, "svdlora", "svdlora"),
         ({"adapter_method": "svdlora", "adapter_optimizer": "svdlora_fista"}, "svdlora", "svdlora"),
         ({"adapter_method": "lora", "adapter_optimizer": "psilora"}, "lora", "psilora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "psilora_async"}, "lora", "psilora"),
         ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora"}, "lora", "psilora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora_async"}, "lora", "psilora"),
     ],
 )
 def test_resolve_adapter_config_maps_method_and_family(

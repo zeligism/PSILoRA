@@ -151,6 +151,9 @@ class BasicTrainer:
             step_time = time.time() - start_time
 
             if profiler is not None:
+                get_metrics = getattr(self.optimizer, "get_runtime_metrics", None)
+                if callable(get_metrics):
+                    profiler.record_step_metrics(get_metrics())
                 profiler.end_step()
 
             # Metrics

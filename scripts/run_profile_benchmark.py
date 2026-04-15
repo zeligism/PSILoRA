@@ -30,7 +30,9 @@ DEFAULT_METHODS = (
     "svdlora_randomized",
     "svdlora_lanczos",
     "psilora",
+    "psilora_async",
     "scaled_psilora",
+    "scaled_psilora_async",
 )
 DEFAULT_FALLBACK_PATTERN = r"Fallback .* step"
 HF_CACHE_ENV_VARS = (
@@ -201,8 +203,17 @@ def _toy_method_args(method: str) -> list[str]:
         ]
     if method == "psilora":
         return ["method=lora", "optimizer=psilora", "lr=0.05", "psilora_iters=1"]
+    if method == "psilora_async":
+        return ["method=lora", "optimizer=psilora_async", "lr=0.05", "psilora_iters=1"]
     if method == "scaled_psilora":
         return ["method=lora", "optimizer=scaled_psilora", "lr=0.05", "psilora_iters=1"]
+    if method == "scaled_psilora_async":
+        return [
+            "method=lora",
+            "optimizer=scaled_psilora_async",
+            "lr=0.05",
+            "psilora_iters=1",
+        ]
     raise ValueError(f"Unsupported toy method '{method}'.")
 
 
@@ -331,6 +342,8 @@ def _hf_method_args(method: str) -> list[str]:
             "--learning_rate_for_non_lora",
             "1e-3",
         ]
+    if method == "scaled_psilora_async":
+        raise NotImplementedError("HF async PSI-LoRA benchmark cases are not supported yet.")
     raise ValueError(f"Unsupported HF method '{method}'.")
 
 
@@ -382,7 +395,8 @@ def build_hf_glue_cases(args: argparse.Namespace) -> list[BenchmarkCase]:
         assets = prepare_assets(args.output_root)
 
     cases: list[BenchmarkCase] = []
-    for method in args.methods:
+    hf_methods = [method for method in args.methods if not method.endswith("_async")]
+    for method in hf_methods:
         case_dir = args.output_root / "hf_glue" / method
         profile_json, profile_csv, trace_dir = _profile_paths(case_dir)
 
@@ -469,7 +483,14 @@ def run_case(case: BenchmarkCase, *, fallback_pattern: re.Pattern[str]) -> dict[
 
     timings = (profile_data or {}).get("timings", {}) if isinstance(profile_data, dict) else {}
     memory = (profile_data or {}).get("memory", {}) if isinstance(profile_data, dict) else {}
+    metrics = (profile_data or {}).get("metrics", {}) if isinstance(profile_data, dict) else {}
     device = (profile_data or {}).get("device", "unknown") if isinstance(profile_data, dict) else "unknown"
+    async_submitted_mean = float(metrics.get("async_submitted", {}).get("mean", 0.0))
+    async_fallback_mean = float(metrics.get("async_fallback", {}).get("mean", 0.0))
+    async_completed_mean = float(metrics.get("async_completed", {}).get("mean", 0.0))
+    metric_refresh_mean = float(metrics.get("metric_refresh", {}).get("mean", 0.0))
+    metric_skipped_mean = float(metrics.get("metric_skipped", {}).get("mean", 0.0))
+    optimizer_wait_time_mean = float(metrics.get("optimizer_wait_time_s", {}).get("mean", 0.0))
 
     return {
         "suite": case.suite,
@@ -486,6 +507,12 @@ def run_case(case: BenchmarkCase, *, fallback_pattern: re.Pattern[str]) -> dict[
         "mean_step_time_s": float(timings.get("wall_time_s", {}).get("mean", 0.0)),
         "max_cuda_peak_allocated_bytes": int(memory.get("max_cuda_peak_allocated_bytes", 0)),
         "max_cuda_peak_reserved_bytes": int(memory.get("max_cuda_peak_reserved_bytes", 0)),
+        "async_submitted_mean": async_submitted_mean,
+        "async_completed_mean": async_completed_mean,
+        "async_fallback_mean": async_fallback_mean,
+        "metric_refresh_mean": metric_refresh_mean,
+        "metric_skipped_mean": metric_skipped_mean,
+        "optimizer_wait_time_mean_s": optimizer_wait_time_mean,
         "command": " ".join(str(token) for token in case.command),
     }
 
@@ -543,14 +570,20 @@ def write_markdown_report(
     lines.append("## Case Results")
     lines.append("")
     lines.append(
-        "| Suite | Method | Status | Mean Step (s) | Peak Alloc (B) | Peak Reserved (B) | Fallback Regex |"
+        "| Suite | Method | Status | Mean Step (s) | Peak Alloc (B) | Peak Reserved (B) | "
+        "Async Submitted | Async Fallback | Opt Wait (s) | Fallback Regex |"
     )
-    lines.append("|---|---|---|---:|---:|---:|---:|")
+    lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
     for report in case_reports:
+        async_submitted_mean = float(report.get("async_submitted_mean", 0.0))
+        async_fallback_mean = float(report.get("async_fallback_mean", 0.0))
+        optimizer_wait_time_mean_s = float(report.get("optimizer_wait_time_mean_s", 0.0))
         lines.append(
             f"| {report['suite']} | {report['method']} | {report['status']} | "
             f"{report['mean_step_time_s']:.6f} | {report['max_cuda_peak_allocated_bytes']} | "
-            f"{report['max_cuda_peak_reserved_bytes']} | {report['fallback_regex_count']} |"
+            f"{report['max_cuda_peak_reserved_bytes']} | {async_submitted_mean:.2f} | "
+            f"{async_fallback_mean:.2f} | {optimizer_wait_time_mean_s:.6f} | "
+            f"{report['fallback_regex_count']} |"
         )
     lines.append("")
 
@@ -633,6 +666,12 @@ def write_aggregate_reports(
         "mean_step_time_s",
         "max_cuda_peak_allocated_bytes",
         "max_cuda_peak_reserved_bytes",
+        "async_submitted_mean",
+        "async_completed_mean",
+        "async_fallback_mean",
+        "metric_refresh_mean",
+        "metric_skipped_mean",
+        "optimizer_wait_time_mean_s",
         "profile_json",
         "profile_csv",
         "stdout",

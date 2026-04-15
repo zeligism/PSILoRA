@@ -133,7 +133,15 @@ class RuntimeProfiler:
         self._current_step = {
             "global_step": int(global_step) if global_step is not None else len(self.step_records),
             "start_time": time.perf_counter(),
+            "metrics": {},
         }
+
+    def record_step_metrics(self, metrics: dict[str, float | int]) -> None:
+        if not self.enabled or self._current_step is None:
+            return
+        current_metrics = self._current_step.setdefault("metrics", {})
+        for key, value in metrics.items():
+            current_metrics[key] = float(value)
 
     def end_step(self) -> None:
         if not self.enabled:
@@ -158,6 +166,7 @@ class RuntimeProfiler:
                 "wall_time_s": float(wall_time_s),
                 "cuda_peak_allocated_bytes": int(cuda_peak_allocated_bytes),
                 "cuda_peak_reserved_bytes": int(cuda_peak_reserved_bytes),
+                "metrics": dict(self._current_step.get("metrics") or {}),
             }
         )
         self._current_step = None
@@ -200,6 +209,14 @@ class RuntimeProfiler:
         if self._run_started:
             total_runtime_s = time.perf_counter() - self._run_start_time
 
+        metric_samples: dict[str, list[float]] = {}
+        for record in measured_steps:
+            metrics = record.get("metrics") or {}
+            if not isinstance(metrics, dict):
+                continue
+            for key, value in metrics.items():
+                metric_samples.setdefault(key, []).append(float(value))
+
         report = {
             "schema_version": 1,
             "enabled": True,
@@ -213,6 +230,7 @@ class RuntimeProfiler:
             "timings": {
                 "wall_time_s": self._summarize([float(record["wall_time_s"]) for record in measured_steps]),
             },
+            "metrics": {key: self._summarize(values) for key, values in metric_samples.items()},
             "memory": {
                 "max_cuda_peak_allocated_bytes": int(
                     max((record["cuda_peak_allocated_bytes"] for record in all_steps), default=0)

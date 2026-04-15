@@ -138,6 +138,13 @@ class HFProfilerCallback(TrainerCallback):
         self.profiler.start_step(global_step=state.global_step)
 
     def on_step_end(self, args, state, control, **kwargs):
+        optimizer = kwargs.get("optimizer")
+        trainer = kwargs.get("trainer")
+        if optimizer is None and trainer is not None:
+            optimizer = getattr(trainer, "optimizer", None)
+        get_metrics = getattr(optimizer, "get_runtime_metrics", None) if optimizer is not None else None
+        if callable(get_metrics):
+            self.profiler.record_step_metrics(get_metrics())
         self.profiler.end_step()
 
     def on_train_end(self, args, state, control, **kwargs):

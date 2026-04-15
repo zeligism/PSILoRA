@@ -24,9 +24,11 @@ def run(cfg: DictConfig, output_dir: Path) -> float:
 
     psi_optimizer_names = {
         "psilora",
+        "psilora_async",
         "psilora_proj",
         "psilora_fista",
         "scaled_psilora",
+        "scaled_psilora_async",
     }
     if cfg.optimizer.name in psi_optimizer_names and cfg.method.name != "lora":
         raise AssertionError(f"Optimizer '{cfg.optimizer.name}' requires method 'lora'.")

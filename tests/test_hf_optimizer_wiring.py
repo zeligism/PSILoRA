@@ -63,6 +63,8 @@ def test_is_sgd_optimizer_helper_handles_plain_and_suffixed_names() -> None:
         ({"adapter_method": "lora", "adapter_optimizer": "lora_pro"}, "lora", "lora_pro"),
         ({"adapter_method": "lora", "adapter_optimizer": "precond_lora"}, "lora", "precond_lora"),
         ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora"}, "lora", "psilora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "psilora_async"}, "lora", "psilora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora_async"}, "lora", "psilora"),
     ],
 )
 def test_resolve_adapter_config_exposes_method_and_optimizer_mode(
@@ -235,3 +237,16 @@ def test_dedicated_rank_multipliers_override_shared_rank_multiplier() -> None:
 
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(4.0)
     assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("optimizer_name", ["psilora_async", "scaled_psilora_async"])
+def test_hf_async_psilora_variants_fail_fast_for_now(optimizer_name: str) -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer=optimizer_name,
+        optim="sgd",
+    )
+    model = torch.nn.Linear(4, 3)
+
+    with pytest.raises(NotImplementedError, match="not supported yet"):
+        build_hf_optimizer_cls_and_kwargs(args, model)

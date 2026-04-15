@@ -48,7 +48,7 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
     )
 
     lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-    assert len(lines) == 14
+    assert len(lines) == 16
 
     expected_labels = {
         "[toy:full]",
@@ -57,7 +57,9 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
         "[toy:svdlora_randomized]",
         "[toy:svdlora_lanczos]",
         "[toy:psilora]",
+        "[toy:psilora_async]",
         "[toy:scaled_psilora]",
+        "[toy:scaled_psilora_async]",
         "[hf_glue:full]",
         "[hf_glue:lora]",
         "[hf_glue:svdlora]",

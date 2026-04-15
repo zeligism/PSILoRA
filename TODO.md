@@ -65,19 +65,19 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [ ] Check whether hook registration itself is a measurable tax versus computing the needed low-rank statistics directly from LoRA gradients.
   - [ ] Revisit gradient accumulation. The current accumulation/compression path is marked experimental and may be adding memory traffic without a clear win.
   - [x] Added an explicit before/after profiling report for this optimization pass (toy + HF GLUE, methods `psilora`/`scaled_psilora`) under `output/profile_benchmark/bottleneck6_before/` and `output/profile_benchmark/bottleneck6_after/`.
-  - [ ] Add a distributed Shampoo-like async overlap implementation for PSI-LoRA preconditioner/stat work.
-    - [ ] Add an explicit execution mode switch (keep current mode as default): `sync_shared_scratch` vs `async_layer_queue`.
-    - [ ] Add a thin staging abstraction (e.g., `_stage_factors(...)`) so both modes share the same step/update logic.
-    - [ ] Keep `sync_shared_scratch` as the low-memory baseline (global reusable scratch buffers).
-    - [ ] In `async_layer_queue`, avoid shared scratch reuse and allocate per-layer/ring-buffer-owned staging slots so concurrent work is race-free.
-    - [ ] Launch async work as soon as hook factors are available (layer-level overlap), using dedicated streams + CUDA events.
-    - [ ] Overlap metric/stat compute + communication (`all_reduce` / `reduce_scatter`) in async mode; keep parameter writes serialized in `optimizer.step()` after waiting on events.
-    - [ ] Add a configurable preconditioner refresh cadence (Shampoo-like idea) so expensive updates can run less frequently than every step.
-    - [ ] Add correctness tests that compare `sync_shared_scratch` vs `async_layer_queue` on fixed seeds with bounded drift tolerances.
-    - [ ] Add profiling comparisons for both modes: step time, overlap efficiency, fallback count, and peak memory.
-    - [ ] Add clear mode-selection notes in docs:
-      - use `sync_shared_scratch` when memory pressure is the primary constraint
-      - use `async_layer_queue` when extra memory is acceptable and throughput/overlap is the primary goal
+  - [x] Replace async-in-scaled path with a separate async optimizer family.
+    - Added `PSILoraAsyncOptimizer` and `ScaledPSILoraAsyncOptimizer` in `src/psilora/optimizers/async_family.py`.
+    - Reverted `ScaledPSILoraOptimizer` to sync-only baseline (removed embedded async execution knobs/slots/tickets).
+    - Added toy Hydra configs: `psilora_async.yaml` and `scaled_psilora_async.yaml`.
+    - Updated benchmark matrix to run async variants on toy path and skip HF async variants for now.
+  - [ ] High-impact follow-up: HF/PEFT async integration for `psilora_async` and `scaled_psilora_async` (currently explicit `NotImplementedError`).
+  - [ ] High-impact follow-up: optionally reintroduce async metric communication in sync `ScaledPSILoraOptimizer` (`scaled.py`) after validating complexity/perf tradeoffs.
+  - [ ] High-impact follow-up: add reduce-scatter/sharded metric comm for `ScaledPSILoraAsyncOptimizer`.
+  - [ ] High-impact follow-up: add checkpoint/restart semantics for in-flight async packets.
+  - [ ] High-impact follow-up: add fused kernels for packet metric/stat computation + updates.
+  - [ ] High-impact follow-up: implement true no-LoRA-autograd-grad path (custom autograd/module path) so async optimizers avoid computing LoRA parameter grads entirely.
+  - [ ] High-impact follow-up: benchmark/report sync vs async parity and throughput on multi-GPU runs.
+  - [ ] Refactor follow-up: adopt base `_iter_layer_records(...)` helper in `psilora_family`/`psilora_proj` and other optimizers for consistent fallback/cache handling.
 
 - [x] Rename `lmbd` to canonical `prox_reg` across training-args/config/HF wiring while keeping `lmbd` as a deprecated transition alias where needed.
 - [ ] Try to resolve most `TODO` and `XXX` code. For the remaining ones, put them here as explicit items so I can later edit them and give more detailed instructions.
@@ -88,5 +88,6 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
 - [ ] Remove older `lmbd` legacy variables from implementation, but keep the processing in the notebook for analyzing older results.
 - [ ] Clean up this TODO file a bit. Completed TODO lists can either be completely removed or put at the bottom as history.
 - [ ] Improve structure of code files and directories.
+- [ ] Clean up argument handling and variable resolve. Keep the interface simple. Enforce harder standards on the user to reduce confusion.
 - [ ] Clean up code a bit, remove what's considered overkill, unnecessary, or production-grade code for a research paper. This includes tests. The main reason for this is to keep the repo relatively simple, correct, efficient, reproducible, and extensible by future researchers.
 - [ ] If you see item, consider adding new high-impact items to this this file. If no high-impact items exist, the note that in your answer and in this file clearly and consider adding medium-impact items, and so on.

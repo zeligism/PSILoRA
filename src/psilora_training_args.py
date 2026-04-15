@@ -12,12 +12,21 @@ ADAPTER_OPTIMIZER_CHOICES = (
     "lora_pro",
     "precond_lora",
     "psilora",
+    "psilora_async",
     "psilora_proj",
     "psilora_fista",
     "scaled_psilora",
+    "scaled_psilora_async",
     "svdlora_fista",
 )
-PSILORA_OPTIMIZER_CHOICES = ("psilora", "psilora_proj", "psilora_fista", "scaled_psilora")
+PSILORA_OPTIMIZER_CHOICES = (
+    "psilora",
+    "psilora_async",
+    "psilora_proj",
+    "psilora_fista",
+    "scaled_psilora",
+    "scaled_psilora_async",
+)
 
 PSILORA_HPARAM_DEFAULTS = {
     "psilora_prox_reg": 1e-2,
@@ -27,6 +36,9 @@ PSILORA_HPARAM_DEFAULTS = {
     "psilora_beta2": 0.999,
     "psilora_kfac_metric": False,
     "psilora_metric_power": 0.5,
+    "psilora_precondition_frequency": 1,
+    "psilora_start_preconditioning_step": -1,
+    "psilora_metric_comm_mode": "auto",
 }
 
 SVDLORA_HPARAM_DEFAULTS = {
@@ -135,6 +147,9 @@ class ResolvedPSILoRAHyperparams:
     metric_rank_multiplier: float
     scale_lmbd_with_lr: bool
     scaled_momentum_mode: str
+    precondition_frequency: int
+    start_preconditioning_step: int
+    metric_comm_mode: str
     lora_pro_eps: float
 
 
@@ -222,6 +237,15 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         metric_rank_multiplier=metric_rank_multiplier,
         scale_lmbd_with_lr=bool(getattr(training_args, "psilora_scale_lmbd_with_lr", True)),
         scaled_momentum_mode=str(getattr(training_args, "scaled_psilora_momentum_mode", "normal")).strip().lower(),
+        precondition_frequency=int(
+            getattr(training_args, "psilora_precondition_frequency", PSILORA_HPARAM_DEFAULTS["psilora_precondition_frequency"])
+        ),
+        start_preconditioning_step=int(
+            getattr(training_args, "psilora_start_preconditioning_step", PSILORA_HPARAM_DEFAULTS["psilora_start_preconditioning_step"])
+        ),
+        metric_comm_mode=str(
+            getattr(training_args, "psilora_metric_comm_mode", PSILORA_HPARAM_DEFAULTS["psilora_metric_comm_mode"])
+        ).strip().lower(),
         lora_pro_eps=float(getattr(training_args, "lora_pro_eps", 1e-8)),
     )
 
@@ -339,9 +363,11 @@ def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
         "lora_pro",
         "precond_lora",
         "psilora",
+        "psilora_async",
         "psilora_proj",
         "psilora_fista",
         "scaled_psilora",
+        "scaled_psilora_async",
     }:
         raise ValueError(
             f"`--adapter_optimizer {optimizer}` requires `--adapter_method lora`."
@@ -356,9 +382,11 @@ def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
         "lora_pro",
         "precond_lora",
         "psilora",
+        "psilora_async",
         "psilora_proj",
         "psilora_fista",
         "scaled_psilora",
+        "scaled_psilora_async",
     }:
         raise ValueError(
             f"`--adapter_optimizer {optimizer}` is incompatible with `--adapter_method lora`."
@@ -449,8 +477,16 @@ def validate_adapter_flags(training_args):
             raise ValueError("`--psilora_metric_rank_multiplier` must be > 0 when provided.")
         if psilora_hparams.scaled_momentum_mode not in {"normal", "fista", "naive"}:
             raise ValueError("`--scaled_psilora_momentum_mode` must be one of: normal, fista, naive.")
+        if psilora_hparams.precondition_frequency < 1:
+            raise ValueError("`--psilora_precondition_frequency` must be >= 1.")
+        if psilora_hparams.start_preconditioning_step < -1:
+            raise ValueError("`--psilora_start_preconditioning_step` must be >= -1.")
+        if psilora_hparams.metric_comm_mode not in {"auto", "all_reduce", "reduce_scatter"}:
+            raise ValueError("`--psilora_metric_comm_mode` must be one of: auto, all_reduce, reduce_scatter.")
 
-    if adapter_config.optimizer == "scaled_psilora" and not (0.0 <= psilora_hparams.metric_power <= 1.0):
+    if adapter_config.optimizer in {"scaled_psilora", "scaled_psilora_async"} and not (
+        0.0 <= psilora_hparams.metric_power <= 1.0
+    ):
         raise ValueError("`--psilora_metric_power` must be between 0 and 1 for scaled PSI-LoRA.")
 
     if adapter_config.method == "svdlora":
@@ -508,7 +544,8 @@ class PSILoRATrainingArguments(TrainingArguments):
         metadata={
             "help": (
                 "Adapter optimizer variant: `default`, `lora_one`, `lora_pro`, `precond_lora`, "
-                "`psilora`, `psilora_proj`, `psilora_fista`, `scaled_psilora`, or `svdlora_fista`."
+                "`psilora`, `psilora_async`, `psilora_proj`, `psilora_fista`, "
+                "`scaled_psilora`, `scaled_psilora_async`, or `svdlora_fista`."
             ),
             "choices": ADAPTER_OPTIMIZER_CHOICES,
         },
@@ -591,6 +628,21 @@ class PSILoRATrainingArguments(TrainingArguments):
         metadata={
             "help": "Scaled PSI-LoRA momentum mode: `normal`, `fista`, or `naive`.",
             "choices": ("normal", "fista", "naive"),
+        },
+    )
+    psilora_precondition_frequency: int = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_precondition_frequency"],
+        metadata={"help": "Refresh cadence for expensive PSI-LoRA preconditioner computations."},
+    )
+    psilora_start_preconditioning_step: int = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_start_preconditioning_step"],
+        metadata={"help": "Step index to start applying PSI-LoRA preconditioning (-1 uses precondition frequency)."},
+    )
+    psilora_metric_comm_mode: str = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_metric_comm_mode"],
+        metadata={
+            "help": "Distributed reduction mode for PSI-LoRA metric updates: `auto`, `all_reduce`, or `reduce_scatter`.",
+            "choices": ("auto", "all_reduce", "reduce_scatter"),
         },
     )
     lora_pro_eps: float = field(

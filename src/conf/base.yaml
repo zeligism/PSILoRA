@@ -53,6 +53,9 @@ psilora_momentum_rank_multiplier: ${psilora_rank_multiplier}
 psilora_metric_rank_multiplier: ${psilora_rank_multiplier}
 psilora_scale_lmbd_with_lr: true
 scaled_psilora_momentum_mode: normal
+psilora_precondition_frequency: 1
+psilora_start_preconditioning_step: -1
+psilora_metric_comm_mode: auto
 lora_pro_eps: 1e-8
 svdlora_projection_backend: full
 svdlora_singular_value_power: 0.5

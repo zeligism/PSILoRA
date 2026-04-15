@@ -3,11 +3,13 @@ import logging
 from psilora.optimizers import (
     AdamWWithLoRAPro,
     AdamWWithPreconditionedLora,
+    PSILoraAsyncOptimizer,
     PSILoraOptimizer,
     PSILoraOptimizerFISTA,
     PSILoraOptimizerProj,
     SGDWithLoRAPro,
     SGDWithPreconditionedLora,
+    ScaledPSILoraAsyncOptimizer,
     ScaledPSILoraOptimizer,
 )
 from psilora_training_args import (
@@ -124,10 +126,18 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
 
     optimizer_cls = {
         "psilora": PSILoraOptimizer,
+        "psilora_async": PSILoraAsyncOptimizer,
         "psilora_proj": PSILoraOptimizerProj,
         "psilora_fista": PSILoraOptimizerFISTA,
         "scaled_psilora": ScaledPSILoraOptimizer,
+        "scaled_psilora_async": ScaledPSILoraAsyncOptimizer,
     }[psilora_variant]
+
+    if psilora_variant in {"psilora_async", "scaled_psilora_async"}:
+        raise NotImplementedError(
+            "HF adapter wiring for async PSI-LoRA optimizers is not supported yet. "
+            "Use toy/Hydra path for async variants in this release."
+        )
 
     optimizer_kwargs = {
         "params": model.parameters(),
@@ -158,6 +168,9 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
                 "metric_power": psilora_hparams.metric_power,
                 "metric_rank_multiplier": psilora_hparams.metric_rank_multiplier,
                 "scaled_momentum_mode": psilora_hparams.scaled_momentum_mode,
+                "precondition_frequency": psilora_hparams.precondition_frequency,
+                "start_preconditioning_step": psilora_hparams.start_preconditioning_step,
+                "metric_comm_mode": psilora_hparams.metric_comm_mode,
                 "loss_reduction": "mean",
                 "adam_args_for_other_parameters": {
                     "lr": training_args.learning_rate_for_non_lora,
