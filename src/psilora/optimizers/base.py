@@ -110,6 +110,72 @@ class PSILoraOptimizerBase(optim.Optimizer):
     def _record_fallback_step(self) -> None:
         self.fallback_step_count += 1
 
+    def _on_factors_ready(
+        self,
+        *,
+        module: nn.Module,
+        key: str,
+        input: torch.Tensor,
+        grad_output: torch.Tensor,
+        grad_input,
+    ) -> None:
+        """
+        Extension hook fired after factor caches are finalized in backward.
+
+        Subclasses can override this to start asynchronous optimizer-side work
+        while backward is still running. Base implementation is intentionally a no-op.
+        """
+        pass
+
+    def _pop_module_factors(
+        self,
+        *,
+        module_name: str,
+        module: nn.Module,
+    ) -> tuple[str, torch.Tensor | None, torch.Tensor | None]:
+        key = getattr(module, PSILORA_MODULE_KEY, module_name)
+        input = self.inputs.pop(key, None)
+        grad_output = self.grad_outputs.pop(key, None)
+        self.is_stale_grad_outputs[key] = True
+        return key, input, grad_output
+
+    def _iter_layer_records(
+        self,
+        *,
+        lr_step: float,
+        fallback_requires_grads: bool = False,
+    ):
+        """
+        Yield per-module LoRA factor records for the current step.
+
+        For modules with missing hook factors, this helper can optionally require
+        both LoRA `.grad` tensors before applying fallback SGD updates.
+        """
+        for name, module in self.lora_modules.items():
+            key, input, grad_output = self._pop_module_factors(
+                module_name=name,
+                module=module,
+            )
+            weight_in, weight_out = self.get_lora_weights(module)
+
+            if input is None or grad_output is None:
+                if fallback_requires_grads and (weight_in.grad is None or weight_out.grad is None):
+                    continue
+                self._record_fallback_step()
+                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
+                self.sgd_step_(weight_in, lr_step)
+                self.sgd_step_(weight_out, lr_step)
+                continue
+
+            yield {
+                "name": name,
+                "key": key,
+                "weight_in": weight_in,
+                "weight_out": weight_out,
+                "input": input,
+                "grad_output": grad_output,
+            }
+
     def set_loss_reduction(self, loss_reduction: str) -> None:
         self.loss_reduction = loss_reduction
 
@@ -178,6 +244,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 self.is_stale_grad_outputs[key] = False  # saved grad_output
 
             # Compress vectors after accumulation
+            # TODO: figure out what to do when grad_accumulation > 1 ?
             if self.num_grad_accumulated > 1:
                 lookahead_iters = int(self.defaults.get("lookahead_iters", 1))
                 prox_reg = float(self.defaults.get("prox_reg", self.defaults.get("lmbd", 0.0)))
@@ -197,6 +264,21 @@ class PSILoraOptimizerBase(optim.Optimizer):
                             method=self.grad_compression_method,
                         )
                     )
+
+            with self._hook_lock:
+                input_ready = self.inputs.get(key)
+                grad_output_ready = self.grad_outputs.get(key)
+            if input_ready is not None and grad_output_ready is not None:
+                try:
+                    self._on_factors_ready(
+                        module=module,
+                        key=key,
+                        input=input_ready,
+                        grad_output=grad_output_ready,
+                        grad_input=grad_input,
+                    )
+                except Exception as err:
+                    logger.warning(f"Failed async factor hook for {key}: {err}")
 
 
     @staticmethod

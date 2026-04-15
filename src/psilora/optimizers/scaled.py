@@ -6,14 +6,15 @@ import warnings
 from ..utils import distributed_mean_reduce_, low_rank_sum, scaled_low_rank_sum
 from .base import PSILoraOptimizerBase
 from .common import (
-    PSILORA_MODULE_KEY,
+    PreparedStepFactors,
+    TensorWorkspace,
     _apply_matrix_metric_power,
     copy_update_and_maybe_shrink_,
+    ensure_state_tensor,
     logger,
     resolve_prox_reg,
     resolve_rank_budget,
 )
-
 
 # ================================================================
 # =================== Scaled PSI-LoRA Optimizers ===================
@@ -49,7 +50,12 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         quartic_kernel: str = "none",
         quartic_kernel_kwargs: dict | None = None,
         beta2_warmup: bool = False,
+        precondition_frequency: int = 1,
+        start_preconditioning_step: int = -1,
+        metric_comm_mode: str = "auto",
+        num_tolerated_failed_metric_refreshes: int = 3,
     ) -> None:
+        """Initialize scaled PSI-LoRA with metric/precondition and momentum settings."""
         resolved_prox_reg = resolve_prox_reg(
             prox_reg=prox_reg,
             lmbd=lmbd,
@@ -62,6 +68,10 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         assert metric_type in self.METRIC_TYPES
         assert 0.0 <= metric_power <= 1.0
         assert scaled_momentum_mode in {"normal", "fista", "naive"}
+        assert precondition_frequency >= 1
+        assert start_preconditioning_step >= -1
+        assert metric_comm_mode in {"auto", "all_reduce", "reduce_scatter"}
+        assert num_tolerated_failed_metric_refreshes >= 0
         if scaled_momentum_mode == "naive":
             warnings.warn(
                 "Scaled PSI-LoRA `scaled_momentum_mode=naive` is deprecated and may be removed in a future release.",
@@ -108,6 +118,10 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             quartic_kernel=quartic_kernel,
             quartic_kernel_kwargs=quartic_kernel_kwargs,
             beta2_warmup=beta2_warmup,
+            precondition_frequency=precondition_frequency,
+            start_preconditioning_step=start_preconditioning_step,
+            metric_comm_mode=metric_comm_mode,
+            num_tolerated_failed_metric_refreshes=num_tolerated_failed_metric_refreshes,
         )
         super().__init__(params, defaults, model_context=model_context)
         # adam's scale is different, don't rely on the same lr for kfac scale
@@ -116,17 +130,58 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         adam_args_for_other_parameters.setdefault("eps", 1e-8)
         adam_args_for_other_parameters.setdefault("weight_decay", 0.0)
         self.adam_args_for_other_parameters = adam_args_for_other_parameters
-        # Reusable fp32 scratch for factor staging in the production path.
-        # Keep this global (not per-module state) to reduce peak optimizer-state memory.
-        self._input_work_fp32: torch.Tensor | None = None
-        self._grad_output_work_fp32: torch.Tensor | None = None
+        # Global reusable scratch buffers for step-time factor staging.
+        self._scratch_buffers: dict[str, torch.Tensor] = {}
+        self._reset_runtime_stats()
+        self._metric_refresh_failures = 0
+
+    def _tensor_workspace(self) -> TensorWorkspace:
+        """Build a lightweight workspace view over reusable scratch buffers."""
+        return TensorWorkspace(self._scratch_buffers)
 
     @staticmethod
-    def _uses_production_fp32_path(group: dict) -> bool:
+    def _uses_fp32_path(group: dict) -> bool:
+        """Return whether this group should use the optimized fp32 diagonal-metric path."""
         return (
             group["metric_type"] == "diagonal"
             and group["scaled_momentum_mode"] == "normal"
         )
+
+    @staticmethod
+    def _resolve_start_preconditioning_step(group: dict) -> int:
+        """Resolve the effective first step where preconditioning is enabled."""
+        start_step = int(group.get("start_preconditioning_step", -1))
+        if start_step < 0:
+            return int(group.get("precondition_frequency", 1))
+        return start_step
+
+    @staticmethod
+    def _should_perform_amortized(group: dict, step_val: int) -> bool:
+        """Return whether expensive metric transforms should refresh on this step."""
+        freq = int(group.get("precondition_frequency", 1))
+        start_step = ScaledPSILoraOptimizer._resolve_start_preconditioning_step(group)
+        if step_val == start_step:
+            return True
+        return step_val > start_step and step_val % freq == 0
+
+    @staticmethod
+    def _should_use_preconditioner(group: dict, step_val: int) -> bool:
+        """Return whether this step should apply preconditioned updates."""
+        start_step = ScaledPSILoraOptimizer._resolve_start_preconditioning_step(group)
+        return step_val >= start_step
+
+    def _reset_runtime_stats(self) -> None:
+        """Reset per-step runtime counters consumed by the profiler."""
+        self._runtime_stats = {
+            "metric_refresh": 0,
+            "metric_skipped": 0,
+        }
+
+    def get_runtime_metrics(self) -> dict[str, float]:
+        """Return and clear runtime counters accumulated since the previous call."""
+        metrics = dict(self._runtime_stats)
+        self._reset_runtime_stats()
+        return metrics
 
     @staticmethod
     def _ensure_state_tensor(
@@ -137,67 +192,87 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        tensor = pstate.get(key)
-        if (
-            tensor is None
-            or tensor.shape != shape
-            or tensor.device != device
-            or tensor.dtype != dtype
-        ):
-            tensor = torch.empty(shape, device=device, dtype=dtype)
-            pstate[key] = tensor
-        return tensor
+        """Ensure a state tensor exists with the requested metadata and return it."""
+        return ensure_state_tensor(
+            pstate,
+            key,
+            shape=shape,
+            device=device,
+            dtype=dtype,
+        )
 
-    def _prepare_factor_work_buffer(
+    def _prepare_step_factors(
         self,
         *,
-        source: torch.Tensor,
-        target_device: torch.device,
-        buffer_name: str,
-        scale: float = 1.0,
-    ) -> torch.Tensor:
-        if source.device != target_device:
-            source = source.to(device=target_device)
-        work_flat = getattr(self, buffer_name, None)
-        if (
-            work_flat is None
-            or work_flat.device != target_device
-            or work_flat.dtype != torch.float32
-            or work_flat.numel() < source.numel()
-        ):
-            work_flat = torch.empty(
-                source.numel(),
-                device=target_device,
-                dtype=torch.float32,
+        group: dict,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        input: torch.Tensor,
+        grad_output: torch.Tensor,
+        clip_coef: float,
+    ) -> PreparedStepFactors:
+        """Prepare step factors in fp32 on the LoRA device, applying clip scaling to input."""
+        workspace = self._tensor_workspace()
+        if self._uses_fp32_path(group):
+            self._ensure_fp32_state(weight_in, weight_out)
+            staged_input = workspace.stage_fp32(
+                source=input,
+                target_device=weight_in.device,
+                key="_input_work_fp32",
+                scale=clip_coef,
             )
-            setattr(self, buffer_name, work_flat)
-        work = work_flat[: source.numel()].view_as(source)
-        work.copy_(source)
-        if scale != 1.0:
-            work.mul_(scale)
-        return work
+            staged_grad_output = workspace.stage_fp32(
+                source=grad_output,
+                target_device=weight_in.device,
+                key="_grad_output_work_fp32",
+            )
+            return PreparedStepFactors(input=staged_input, grad_output=staged_grad_output)
 
-    def _ensure_production_fp32_state(self, weight_in, weight_out) -> None:
+        staged_input = input.to(device=weight_in.device, dtype=torch.float32)
+        staged_grad_output = grad_output.to(device=weight_in.device, dtype=torch.float32)
+        if clip_coef != 1.0:
+            staged_input = staged_input.mul(clip_coef)
+        return PreparedStepFactors(input=staged_input, grad_output=staged_grad_output)
+
+    @staticmethod
+    def _get_identity_preconditioner_metrics(
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return identity-like diagonal metrics used before preconditioning starts."""
+        metric_in = torch.ones(weight_in.shape[1], device=weight_in.device, dtype=torch.float32)
+        metric_out = torch.ones(weight_out.shape[0], device=weight_out.device, dtype=torch.float32)
+        return metric_in, metric_out
+
+    def _ensure_fp32_state(self, weight_in, weight_out) -> None:
+        """Normalize metric/momentum state buffers to fp32 on local device."""
+        workspace = self._tensor_workspace()
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
 
-        metric_in = pstate_in["metric"]
-        metric_out = pstate_out["metric"]
-        if metric_in.dtype != torch.float32 or metric_in.device != weight_in.device:
-            metric_in = metric_in.to(device=weight_in.device, dtype=torch.float32)
-            pstate_in["metric"] = metric_in
-        if metric_out.dtype != torch.float32 or metric_out.device != weight_out.device:
-            metric_out = metric_out.to(device=weight_out.device, dtype=torch.float32)
-            pstate_out["metric"] = metric_out
+        metric_in = workspace.ensure_pstate_dtype_device(
+            pstate_in,
+            "metric",
+            device=weight_in.device,
+            dtype=torch.float32,
+        )
+        metric_out = workspace.ensure_pstate_dtype_device(
+            pstate_out,
+            "metric",
+            device=weight_out.device,
+            dtype=torch.float32,
+        )
+        assert metric_in is not None
+        assert metric_out is not None
 
-        self._ensure_state_tensor(
+        workspace.ensure_state(
             pstate_in,
             "metric_work",
             shape=tuple(metric_in.shape),
             device=metric_in.device,
             dtype=metric_in.dtype,
         )
-        self._ensure_state_tensor(
+        workspace.ensure_state(
             pstate_out,
             "metric_work",
             shape=tuple(metric_out.shape),
@@ -205,24 +280,21 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             dtype=metric_out.dtype,
         )
 
-        momentum_in = pstate_in.get("momentum_factor")
-        if momentum_in is not None and (
-            momentum_in.dtype != torch.float32 or momentum_in.device != weight_in.device
-        ):
-            pstate_in["momentum_factor"] = momentum_in.to(
-                device=weight_in.device,
-                dtype=torch.float32,
-            )
-        momentum_out = pstate_out.get("momentum_factor")
-        if momentum_out is not None and (
-            momentum_out.dtype != torch.float32 or momentum_out.device != weight_out.device
-        ):
-            pstate_out["momentum_factor"] = momentum_out.to(
-                device=weight_out.device,
-                dtype=torch.float32,
-            )
+        workspace.ensure_pstate_dtype_device(
+            pstate_in,
+            "momentum_factor",
+            device=weight_in.device,
+            dtype=torch.float32,
+        )
+        workspace.ensure_pstate_dtype_device(
+            pstate_out,
+            "momentum_factor",
+            device=weight_out.device,
+            dtype=torch.float32,
+        )
 
     def _init_buffers(self, weight_in, weight_out):
+        """Initialize metric and low-rank momentum state for one LoRA factor pair."""
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
         group = self.param_groups[0]
@@ -260,7 +332,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         )
         momentum_dtype = (
             torch.float32
-            if self._uses_production_fp32_path(group)
+            if self._uses_fp32_path(group)
             else weight_in.dtype
         )
         pstate_in["momentum_factor"] = torch.randn(
@@ -276,8 +348,43 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             dtype=momentum_dtype,
         )
 
+    def _step_lora_modules(
+        self,
+        *,
+        lr_step: float,
+        clip_coef: float,
+        step_val: int,
+        perform_amortized: bool,
+        use_preconditioner: bool,
+    ) -> None:
+        """Apply one step across all LoRA modules using cached hook factors."""
+        for record in self._iter_layer_records(
+            lr_step=lr_step,
+            fallback_requires_grads=True,
+        ):
+            self._step_lora_module_from_factors(
+                name=record["name"],
+                weight_in=record["weight_in"],
+                weight_out=record["weight_out"],
+                input=record["input"],
+                grad_output=record["grad_output"],
+                clip_coef=clip_coef,
+                step_val=step_val,
+                perform_amortized=perform_amortized,
+                use_preconditioner=use_preconditioner,
+            )
+
+    def _apply_other_parameter_updates(self, *, group: dict) -> None:
+        """Apply Adam updates to non-LoRA parameters using scaled auxiliary LR."""
+        for _, param in self.other_parameters.items():
+            adam_args_for_other_parameters = self.adam_args_for_other_parameters.copy()
+            adam_lr = adam_args_for_other_parameters.pop("lr", 1e-3)
+            sched = group["lr"] / self.defaults["lr"]
+            self.adam_step_(param, lr=sched * adam_lr, **adam_args_for_other_parameters)
+
     @torch.no_grad()
     def step(self, closure=None):
+        """Run one optimizer step: clip, update LoRA modules, then update non-LoRA params."""
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -285,197 +392,44 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
 
         group = self.param_groups[0]
         lr = group["lr"]
-        beta1, beta2 = group["betas"]
         group["step"] = group.get("step", 0) + 1
+        step_val = int(group["step"])
         max_grad_norm = group["max_grad_norm"]
         clip_coef = 1.0
+        self._reset_runtime_stats()
 
         # Gradient clipping
         if max_grad_norm > 0.0:
             clip_coef = self.clip_grads_(max_grad_norm, use_metric=False, use_lora_norm=False)
+        perform_amortized = self._should_perform_amortized(group, step_val)
+        use_preconditioner = self._should_use_preconditioner(group, step_val)
 
-        # PSI-LoRA
-        for name, module in self.lora_modules.items():
-            key = getattr(module, PSILORA_MODULE_KEY, name)
-            input = self.inputs.pop(key, None)
-            grad_output = self.grad_outputs.pop(key, None)
-            self.is_stale_grad_outputs[key] = True
+        self._step_lora_modules(
+            lr_step=lr,
+            clip_coef=clip_coef,
+            step_val=step_val,
+            perform_amortized=perform_amortized,
+            use_preconditioner=use_preconditioner,
+        )
 
-            weight_in, weight_out = self.get_lora_weights(module)
-            pstate_in = self.state[weight_in]
-            use_production_fp32_path = self._uses_production_fp32_path(group)
-
-            if input is None or grad_output is None:
-                if weight_in.grad is None or weight_out.grad is None:
-                    continue
-                self._record_fallback_step()
-                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
-                self.sgd_step_(weight_in, lr)
-                self.sgd_step_(weight_out, lr)
-                continue
-
-            if use_production_fp32_path:
-                self._ensure_production_fp32_state(weight_in, weight_out)
-                input = self._prepare_factor_work_buffer(
-                    source=input,
-                    target_device=weight_in.device,
-                    buffer_name="_input_work_fp32",
-                    scale=clip_coef,
-                )
-                grad_output = self._prepare_factor_work_buffer(
-                    source=grad_output,
-                    target_device=weight_in.device,
-                    buffer_name="_grad_output_work_fp32",
-                )
-            else:
-                input = input.to(device=weight_in.device)
-                grad_output = grad_output.to(device=weight_in.device)
-                if input.dtype != torch.float32:
-                    input = input.to(dtype=torch.float32)
-                if grad_output.dtype != torch.float32:
-                    grad_output = grad_output.to(dtype=torch.float32)
-                input = input if clip_coef == 1.0 else input.mul(clip_coef)
-            lr_step = group["lr"]
-
-            metric_in, metric_out = self.compute_metrics_and_update(
-                weight_in, weight_out, input, grad_output
-            )
-
-            prox_reg = (
-                group["lr"] * self.defaults["prox_reg"]
-                if self.defaults["scale_lmbd_with_lr"]
-                else self.defaults["prox_reg"]
-            )
-            prox_reg = max(prox_reg, 1e-5)  # TODO: Make this clearer and configurable from CLI.
-
-            if group["scaled_momentum_mode"] == "fista":
-                pstate_out = self.state[weight_out]
-                prev_initialized = bool(pstate_in.get("prev_initialized", False))
-                prev_in = self._ensure_state_tensor(
-                    pstate_in,
-                    "prev",
-                    shape=tuple(weight_in.shape),
-                    device=weight_in.device,
-                    dtype=weight_in.dtype,
-                )
-                prev_out = self._ensure_state_tensor(
-                    pstate_out,
-                    "prev",
-                    shape=tuple(weight_out.shape),
-                    device=weight_out.device,
-                    dtype=weight_out.dtype,
-                )
-                if not prev_initialized:
-                    prev_in.copy_(weight_in)
-                    prev_out.copy_(weight_out)
-                    pstate_in["prev_initialized"] = True
-
-                weight_in_proj, weight_out_proj = scaled_low_rank_sum(
-                    factors=[
-                        (weight_in, weight_out),  # weight = weight_out @ weight_in
-                        (input, grad_output.T),  # grad_weight = grad_output^T @ input
-                    ],
-                    coefficients=[1.0, -lr_step],
-                    metrics=(metric_in, metric_out),
-                    num_iters=self.defaults["lookahead_iters"],
-                    lmbd=prox_reg,
-                )
-
-                weight_in_heavyball, weight_out_heavyball = low_rank_sum(
-                    factors=(
-                        (weight_in_proj, weight_out_proj),
-                        (prev_in, prev_out),
-                    ),
-                    coefficients=(1.0 + beta1, -beta1),
-                    num_iters=self.defaults["lookahead_iters"],
-                    lmbd=prox_reg,
-                )
-
-                prev_in.copy_(weight_in_proj)
-                prev_out.copy_(weight_out_proj)
-                weight_in.copy_(weight_in_heavyball)
-                weight_out.copy_(weight_out_heavyball)
-            elif group["scaled_momentum_mode"] == "naive":
-                if "momentum_buffer" not in self.state[weight_in]:
-                    self.state[weight_in]["momentum_buffer"] = torch.zeros_like(weight_in)
-                    self.state[weight_out]["momentum_buffer"] = torch.zeros_like(weight_out)
-                buf_in = self.state[weight_in]["momentum_buffer"]
-                buf_out = self.state[weight_out]["momentum_buffer"]
-                weight_in_proj, weight_out_proj, grad_in, grad_out = scaled_low_rank_sum(
-                    factors=[
-                        (weight_in, weight_out),  # weight = weight_out @ weight_in
-                        (input, grad_output.T),  # grad_weight = grad_output^T @ input
-                    ],
-                    coefficients=[1.0, -lr_step],
-                    # metrics=(metric_in, metric_out),
-                    metrics=(torch.ones_like(metric_in), torch.ones_like(metric_out)),
-                    num_iters=self.defaults["lookahead_iters"],
-                    lmbd=prox_reg,
-                    alternating=True,
-                    return_grads=True,
-                )
-
-                aaa = 0.0
-                buf_in.mul_(beta1).add_(grad_in)
-                buf_out.mul_(beta1).add_(grad_out)
-                buf_in.mul_(beta1).add_(grad_in + aaa * weight_in.sub(weight_in_proj))
-                buf_out.mul_(beta1).add_(grad_out + aaa * weight_out.sub(weight_out_proj))
-                # weight_in.sub_(weight_in.sub(weight_in_proj), alpha=aaa)
-                # weight_out.sub_(weight_out.sub(weight_out_proj), alpha=aaa)
-                weight_in.sub_(buf_in, alpha=lr_step)
-                weight_out.sub_(buf_out, alpha=lr_step)
-
-                # Update low-rank momentum, if any
-                # if beta1 > 0.0:
-                #     self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
-            else:
-                # Scaled PSI-LoRA step
-                buf_factor_in = self.state[weight_in]["momentum_factor"]
-                buf_factor_out = self.state[weight_out]["momentum_factor"]
-                weight_in_t, weight_out_t = scaled_low_rank_sum(
-                    factors=[
-                        (weight_in, weight_out),  # weight = weight_out @ weight_in
-                        (input, grad_output.T),  # grad_weight = grad_output^T @ input
-                        (buf_factor_in, buf_factor_out),
-                    ],
-                    coefficients=[1.0, -lr_step * (1.0 - beta1), -lr_step * beta1],
-                    metrics=(metric_in, metric_out),
-                    num_iters=self.defaults["lookahead_iters"],
-                    lmbd=prox_reg,
-                )
-
-                copy_update_and_maybe_shrink_(
-                    weight_in, weight_out, weight_in_t, weight_out_t,
-                    metric_in=metric_in, metric_out=metric_out,
-                    shrinkage_type=self.defaults["quartic_kernel"],
-                    shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
-                )
-
-                # Update low-rank momentum, if any
-                if beta1 > 0.0:
-                    self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
-
-        for name, param in self.other_parameters.items():
-            adam_args_for_other_parameters = self.adam_args_for_other_parameters.copy()
-            lr = adam_args_for_other_parameters.pop("lr", 1e-3)
-            sched =  group["lr"] / self.defaults["lr"]
-            self.adam_step_(param, lr=sched * lr, **adam_args_for_other_parameters)
+        self._apply_other_parameter_updates(group=group)
 
         return loss
 
-
-    def compute_metrics_and_update(
-            self,
-            weight_in: torch.Tensor,
-            weight_out: torch.Tensor,
-            input: torch.Tensor,
-            grad_output: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-
+    def _accumulate_raw_metric_stats(
+        self,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        input: torch.Tensor,
+        grad_output: torch.Tensor,
+        *,
+        step_val: int,
+    ) -> None:
+        """Accumulate EMA raw metric statistics for dense/diagonal/low-rank variants."""
         group = self.param_groups[0]
         _, beta2 = group["betas"]
         if group["beta2_warmup"]:
-            beta2 = min(beta2, 1 - 1 / (group["step"] + 1))
+            beta2 = min(beta2, 1 - 1 / (step_val + 1))
         batch_size = input.shape[0]
         avg_factor = 1.0 / batch_size if group["loss_reduction"] == "sum" else batch_size
 
@@ -483,7 +437,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             metric_in = self.state[weight_in]["metric"]
             metric_out = self.state[weight_out]["metric"]
 
-            # Compute EMA of K-FAC or Shampoo preconditioners
             if group["kfac_metric"]:
                 input_avg_factor = 1.0 / batch_size
                 GtG = input.T @ input
@@ -498,18 +451,109 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 distributed_mean_reduce_(metric_in)
                 distributed_mean_reduce_(metric_out)
 
-            # Adding a damping term to the metrics is important
-            eye_in = torch.eye(metric_in.shape[0]).to(metric_in)
-            eye_out = torch.eye(metric_out.shape[0]).to(metric_out)
-            metric_in = metric_in.add(eye_in, alpha=group["damping"])
-            metric_out = metric_out.add(eye_out, alpha=group["damping"])
-            metric_power = group["metric_power"]
-            metric_in = _apply_matrix_metric_power(metric_in, metric_power)
-            metric_out = _apply_matrix_metric_power(metric_out, metric_power)
-
-            return metric_in, metric_out
-
         elif group["metric_type"] == "diagonal":
+            pstate_in = self.state[weight_in]
+            pstate_out = self.state[weight_out]
+            metric_in = pstate_in["metric"]
+            metric_out = pstate_out["metric"]
+
+            if group["kfac_metric"]:
+                input_avg_factor = 1.0 / batch_size
+                GtG = input.square().sum(0)
+                GGt = grad_output.square().sum(0)
+            else:
+                input_avg_factor = avg_factor
+                GtG = (input * ((grad_output @ grad_output.T) @ input)).sum(dim=0)
+                GGt = (grad_output * ((input @ input.T) @ grad_output)).sum(dim=0)
+            metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
+            metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
+            if dist.is_initialized():
+                distributed_mean_reduce_(metric_in)
+                distributed_mean_reduce_(metric_out)
+
+        elif group["metric_type"] == "lowrank":
+            assert group["kfac_metric"], "Low-rank metric only supports K-FAC metric"
+            assert group["metric_power"] == 1.0, "Low-rank metric does not support metric_power"
+
+            metric_in_A, metric_in_B = self.state[weight_in]["metric_A"], self.state[weight_in]["metric_B"]
+            metric_out_A, metric_out_B = self.state[weight_out]["metric_A"], self.state[weight_out]["metric_B"]
+
+            metric_in_A_next, metric_in_B_next = low_rank_sum(
+                factors=[
+                    (metric_in_A, metric_in_B),
+                    (input / (batch_size ** 0.5), input.T / (batch_size ** 0.5)),
+                ],
+                coefficients=[beta2, (1 - beta2)],
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=(
+                    group["lr"] * self.defaults["prox_reg"]
+                    if self.defaults["scale_lmbd_with_lr"]
+                    else self.defaults["prox_reg"]
+                ),
+            )
+            metric_out_A_next, metric_out_B_next = low_rank_sum(
+                factors=[
+                    (metric_out_A, metric_out_B),
+                    (grad_output * avg_factor ** 0.5, grad_output.T * avg_factor ** 0.5),
+                ],
+                coefficients=[beta2, (1 - beta2)],
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=(
+                    group["lr"] * self.defaults["prox_reg"]
+                    if self.defaults["scale_lmbd_with_lr"]
+                    else self.defaults["prox_reg"]
+                ),
+            )
+
+            metric_in_A.copy_(metric_in_A_next)
+            metric_in_B.copy_(metric_in_B_next)
+            metric_out_A.copy_(metric_out_A_next)
+            metric_out_B.copy_(metric_out_B_next)
+
+        else:
+            raise ValueError(f"Unknown metric type: {group['metric_type']}")
+
+    def _get_preconditioner_metrics(
+        self,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        *,
+        perform_amortized: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return transformed preconditioner metrics, reusing cache when cadence allows."""
+        group = self.param_groups[0]
+        if group["metric_type"] == "dense":
+            pstate_in = self.state[weight_in]
+            pstate_out = self.state[weight_out]
+            cache_in = pstate_in.get("metric_transformed")
+            cache_out = pstate_out.get("metric_transformed")
+            if not perform_amortized and cache_in is not None and cache_out is not None:
+                self._runtime_stats["metric_skipped"] += 1
+                return cache_in, cache_out
+            metric_in = pstate_in["metric"]
+            metric_out = pstate_out["metric"]
+            try:
+                eye_in = torch.eye(metric_in.shape[0]).to(metric_in)
+                eye_out = torch.eye(metric_out.shape[0]).to(metric_out)
+                metric_in_t = metric_in.add(eye_in, alpha=group["damping"])
+                metric_out_t = metric_out.add(eye_out, alpha=group["damping"])
+                metric_power = group["metric_power"]
+                metric_in_t = _apply_matrix_metric_power(metric_in_t, metric_power)
+                metric_out_t = _apply_matrix_metric_power(metric_out_t, metric_power)
+            except Exception:
+                self._metric_refresh_failures += 1
+                if cache_in is not None and cache_out is not None:
+                    if self._metric_refresh_failures <= group["num_tolerated_failed_metric_refreshes"]:
+                        self._runtime_stats["metric_skipped"] += 1
+                        return cache_in, cache_out
+                raise
+            pstate_in["metric_transformed"] = metric_in_t
+            pstate_out["metric_transformed"] = metric_out_t
+            self._metric_refresh_failures = 0
+            self._runtime_stats["metric_refresh"] += 1
+            return metric_in_t, metric_out_t
+
+        if group["metric_type"] == "diagonal":
             pstate_in = self.state[weight_in]
             pstate_out = self.state[weight_out]
             metric_in = pstate_in["metric"]
@@ -528,22 +572,9 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 device=metric_out.device,
                 dtype=metric_out.dtype,
             )
-
-            # Diagonal metric: just use the diagonal of the outer product
-            if group["kfac_metric"]:
-                input_avg_factor = 1.0 / batch_size
-                GtG = input.square().sum(0)
-                GGt = grad_output.square().sum(0)
-            else:
-                input_avg_factor = avg_factor
-                GtG = (input * ((grad_output @ grad_output.T) @ input)).sum(dim=0)
-                GGt = (grad_output * ((input @ input.T) @ grad_output)).sum(dim=0)
-            metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
-            metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
-            if dist.is_initialized():
-                distributed_mean_reduce_(metric_in)
-                distributed_mean_reduce_(metric_out)
-
+            if not perform_amortized and pstate_in.get("metric_work_ready") and pstate_out.get("metric_work_ready"):
+                self._runtime_stats["metric_skipped"] += 1
+                return metric_in_work, metric_out_work
             metric_power = group["metric_power"]
             metric_in_work.copy_(metric_in).add_(group["damping"])
             metric_out_work.copy_(metric_out).add_(group["damping"])
@@ -553,74 +584,34 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             elif metric_power != 1.0:
                 metric_in_work.pow_(metric_power)
                 metric_out_work.pow_(metric_power)
-
+            pstate_in["metric_work_ready"] = True
+            pstate_out["metric_work_ready"] = True
+            self._runtime_stats["metric_refresh"] += 1
             return metric_in_work, metric_out_work
 
-        elif group["metric_type"] == "lowrank":
-            # Low-rank metric: use a low-rank approximation of the K-FAC metric
-            assert group["kfac_metric"], "Low-rank metric only supports K-FAC metric"
-            assert group["metric_power"] == 1.0, "Low-rank metric does not support metric_power"
+        if group["metric_type"] == "lowrank":
+            pstate_in = self.state[weight_in]
+            pstate_out = self.state[weight_out]
+            cache_in = pstate_in.get("metric_transformed")
+            cache_out = pstate_out.get("metric_transformed")
+            if not perform_amortized and cache_in is not None and cache_out is not None:
+                self._runtime_stats["metric_skipped"] += 1
+                return cache_in, cache_out
 
-            metric_in_A, metric_in_B = self.state[weight_in]["metric_A"], self.state[weight_in]["metric_B"]
-            metric_out_A, metric_out_B = self.state[weight_out]["metric_A"], self.state[weight_out]["metric_B"]
-
-            try:
-                metric_in_A_next, metric_in_B_next = low_rank_sum(
-                    factors=[
-                        (metric_in_A, metric_in_B),
-                        (input / (batch_size ** 0.5), input.T / (batch_size ** 0.5)),
-                    ],
-                    coefficients=[beta2, (1 - beta2)],
-                    num_iters=self.defaults["lookahead_iters"],
-                    lmbd=(
-                        group["lr"] * self.defaults["prox_reg"]
-                        if self.defaults["scale_lmbd_with_lr"]
-                        else self.defaults["prox_reg"]
-                    ),
-                )
-                metric_out_A_next, metric_out_B_next = low_rank_sum(
-                    factors=[
-                        (metric_out_A, metric_out_B),
-                        (grad_output * avg_factor ** 0.5, grad_output.T * avg_factor ** 0.5),
-                    ],
-                    coefficients=[beta2, (1 - beta2)],
-                    num_iters=self.defaults["lookahead_iters"],
-                    lmbd=(
-                        group["lr"] * self.defaults["prox_reg"]
-                        if self.defaults["scale_lmbd_with_lr"]
-                        else self.defaults["prox_reg"]
-                    ),
-                )
-
-            except Exception:
-                logger.exception(
-                    "Low-rank metric update failed. "
-                    "metric_in_A=%s metric_in_B=%s metric_out_A=%s metric_out_B=%s",
-                    tuple(metric_in_A.shape),
-                    tuple(metric_in_B.shape),
-                    tuple(metric_out_A.shape),
-                    tuple(metric_out_B.shape),
-                )
-                raise
-
-            metric_in_A.copy_(metric_in_A_next)
-            metric_in_B.copy_(metric_in_B_next)
-            metric_out_A.copy_(metric_out_A_next)
-            metric_out_B.copy_(metric_out_B_next)
-
+            metric_in_A, metric_in_B = pstate_in["metric_A"], pstate_in["metric_B"]
+            metric_out_A, metric_out_B = pstate_out["metric_A"], pstate_out["metric_B"]
             metric_in = metric_in_B @ metric_in_A
             metric_out = metric_out_B @ metric_out_A
-
-            # Adding a damping term to the metrics is important
             eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
             eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
-            metric_in = metric_in.add(eye_in)
-            metric_out = metric_out.add(eye_out)
+            metric_in_t = metric_in.add(eye_in)
+            metric_out_t = metric_out.add(eye_out)
+            pstate_in["metric_transformed"] = metric_in_t
+            pstate_out["metric_transformed"] = metric_out_t
+            self._runtime_stats["metric_refresh"] += 1
+            return metric_in_t, metric_out_t
 
-            return metric_in, metric_out
-
-        else:
-            raise ValueError(f"Unknown metric type: {group['metric_type']}")
+        raise ValueError(f"Unknown metric type: {group['metric_type']}")
 
     def update_lowrank_exp_avg(
             self,
@@ -629,6 +620,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             input,
             grad_output
         ):
+        """Refresh low-rank momentum factors used by the normal scaled momentum mode."""
 
         buf_factor_in = self.state[weight_in]["momentum_factor"]
         buf_factor_out = self.state[weight_out]["momentum_factor"]
@@ -647,7 +639,187 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 if self.defaults["scale_lmbd_with_lr"]
                 else self.defaults["prox_reg"]
             ),
-            output_dtype=torch.float32 if self._uses_production_fp32_path(group) else None,
+            output_dtype=torch.float32 if self._uses_fp32_path(group) else None,
         )
         buf_factor_in.copy_(buf_factor_in_next)
         buf_factor_out.copy_(buf_factor_out_next)
+
+    def _step_lora_module_from_factors(
+        self,
+        *,
+        name: str,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        input: torch.Tensor,
+        grad_output: torch.Tensor,
+        clip_coef: float,
+        step_val: int,
+        perform_amortized: bool,
+        use_preconditioner: bool,
+    ) -> None:
+        """Execute one module update: stage factors, update/refresh metrics, then apply."""
+        group = self.param_groups[0]
+        staged_factors = self._prepare_step_factors(
+            group=group,
+            weight_in=weight_in,
+            weight_out=weight_out,
+            input=input,
+            grad_output=grad_output,
+            clip_coef=clip_coef,
+        )
+        input = staged_factors.input
+        grad_output = staged_factors.grad_output
+
+        self._accumulate_raw_metric_stats(
+            weight_in,
+            weight_out,
+            input,
+            grad_output,
+            step_val=step_val,
+        )
+
+        if not use_preconditioner:
+            metric_in, metric_out = self._get_identity_preconditioner_metrics(
+                weight_in,
+                weight_out
+            )
+        else:
+            metric_in, metric_out = self._get_preconditioner_metrics(
+                weight_in,
+                weight_out,
+                perform_amortized=perform_amortized,
+            )
+
+        self._apply_scaled_update(
+            weight_in=weight_in,
+            weight_out=weight_out,
+            input=input,
+            grad_output=grad_output,
+            metric_in=metric_in,
+            metric_out=metric_out,
+            beta1=group["betas"][0],
+            lr_step=group["lr"],
+        )
+
+    def _apply_scaled_update(
+        self,
+        *,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        input: torch.Tensor,
+        grad_output: torch.Tensor,
+        metric_in: torch.Tensor,
+        metric_out: torch.Tensor,
+        beta1: float,
+        lr_step: float,
+    ) -> None:
+        """Apply scaled PSI-LoRA parameter update for the configured momentum mode."""
+        group = self.param_groups[0]
+        prox_reg = (
+            group["lr"] * self.defaults["prox_reg"]
+            if self.defaults["scale_lmbd_with_lr"]
+            else self.defaults["prox_reg"]
+        )
+        prox_reg = max(prox_reg, 1e-5)
+
+        if group["scaled_momentum_mode"] == "fista":
+            pstate_in = self.state[weight_in]
+            pstate_out = self.state[weight_out]
+            prev_initialized = bool(pstate_in.get("prev_initialized", False))
+            prev_in = self._ensure_state_tensor(
+                pstate_in,
+                "prev",
+                shape=tuple(weight_in.shape),
+                device=weight_in.device,
+                dtype=weight_in.dtype,
+            )
+            prev_out = self._ensure_state_tensor(
+                pstate_out,
+                "prev",
+                shape=tuple(weight_out.shape),
+                device=weight_out.device,
+                dtype=weight_out.dtype,
+            )
+            if not prev_initialized:
+                prev_in.copy_(weight_in)
+                prev_out.copy_(weight_out)
+                pstate_in["prev_initialized"] = True
+
+            weight_in_proj, weight_out_proj = scaled_low_rank_sum(
+                factors=[
+                    (weight_in, weight_out),
+                    (input, grad_output.T),
+                ],
+                coefficients=[1.0, -lr_step],
+                metrics=(metric_in, metric_out),
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=prox_reg,
+            )
+
+            weight_in_heavyball, weight_out_heavyball = low_rank_sum(
+                factors=(
+                    (weight_in_proj, weight_out_proj),
+                    (prev_in, prev_out),
+                ),
+                coefficients=(1.0 + beta1, -beta1),
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=prox_reg,
+            )
+
+            prev_in.copy_(weight_in_proj)
+            prev_out.copy_(weight_out_proj)
+            weight_in.copy_(weight_in_heavyball)
+            weight_out.copy_(weight_out_heavyball)
+            return
+
+        if group["scaled_momentum_mode"] == "naive":
+            if "momentum_buffer" not in self.state[weight_in]:
+                self.state[weight_in]["momentum_buffer"] = torch.zeros_like(weight_in)
+                self.state[weight_out]["momentum_buffer"] = torch.zeros_like(weight_out)
+            buf_in = self.state[weight_in]["momentum_buffer"]
+            buf_out = self.state[weight_out]["momentum_buffer"]
+            weight_in_proj, weight_out_proj, grad_in, grad_out = scaled_low_rank_sum(
+                factors=[
+                    (weight_in, weight_out),
+                    (input, grad_output.T),
+                ],
+                coefficients=[1.0, -lr_step],
+                metrics=(torch.ones_like(metric_in), torch.ones_like(metric_out)),
+                num_iters=self.defaults["lookahead_iters"],
+                lmbd=prox_reg,
+                alternating=True,
+                return_grads=True,
+            )
+
+            aaa = 0.0
+            buf_in.mul_(beta1).add_(grad_in)
+            buf_out.mul_(beta1).add_(grad_out)
+            buf_in.mul_(beta1).add_(grad_in + aaa * weight_in.sub(weight_in_proj))
+            buf_out.mul_(beta1).add_(grad_out + aaa * weight_out.sub(weight_out_proj))
+            weight_in.sub_(buf_in, alpha=lr_step)
+            weight_out.sub_(buf_out, alpha=lr_step)
+            return
+
+        buf_factor_in = self.state[weight_in]["momentum_factor"]
+        buf_factor_out = self.state[weight_out]["momentum_factor"]
+        weight_in_t, weight_out_t = scaled_low_rank_sum(
+            factors=[
+                (weight_in, weight_out),
+                (input, grad_output.T),
+                (buf_factor_in, buf_factor_out),
+            ],
+            coefficients=[1.0, -lr_step * (1.0 - beta1), -lr_step * beta1],
+            metrics=(metric_in, metric_out),
+            num_iters=self.defaults["lookahead_iters"],
+            lmbd=prox_reg,
+        )
+
+        copy_update_and_maybe_shrink_(
+            weight_in, weight_out, weight_in_t, weight_out_t,
+            metric_in=metric_in, metric_out=metric_out,
+            shrinkage_type=self.defaults["quartic_kernel"],
+            shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
+        )
+
+        if beta1 > 0.0:
+            self.update_lowrank_exp_avg(weight_in, weight_out, input, grad_output)
