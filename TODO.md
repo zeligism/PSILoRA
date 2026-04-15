@@ -63,7 +63,6 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - trim state size for scaled PSI-LoRA metrics and momentum buffers
     - fuse repeated small ops and avoid needless fp32 round-trips
   - [ ] Check whether hook registration itself is a measurable tax versus computing the needed low-rank statistics directly from LoRA gradients.
-  - [ ] Revisit gradient accumulation. The current accumulation/compression path is marked experimental and may be adding memory traffic without a clear win.
   - [x] Added an explicit before/after profiling report for this optimization pass (toy + HF GLUE, methods `psilora`/`scaled_psilora`) under `output/profile_benchmark/bottleneck6_before/` and `output/profile_benchmark/bottleneck6_after/`.
   - [x] Replace async-in-scaled path with a separate async optimizer family.
     - Added `PSILoraAsyncOptimizer` and `ScaledPSILoraAsyncOptimizer` in `src/psilora/optimizers/async_family.py`.
@@ -80,7 +79,6 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
 - [x] Rename uppercase variables containing `OPLORA` to `PSILORA`.
 - [x] Rename all variables containing `lmbd` to appropriate `prox_reg` naming across implementation/config/tests/scripts.
 - [x] Remove older `lmbd` legacy variables from implementation while keeping notebook processing for older results.
-- [ ] Clean up this TODO file a bit. Completed TODO lists can either be completely removed or put at the bottom as history.
 - [ ] Improve structure of code files and directories. Clean up argument handling and variable resolve. Keep the interface simple. Enforce harder standards on the user to reduce confusion. Try to resolve most `TODO` and `XXX` code. For the remaining ones, put them here as explicit items so I can later edit them and give more detailed instructions. Overall, clean up code a bit, remove what's considered overkill, unnecessary, or production-grade code for a research paper. This includes tests. The main reason for this is to keep the repo relatively simple, correct, efficient, reproducible, and extensible by future researchers.
 
 - [x] Hard-break legacy naming migration (`lmbd`/`OPLORA` removal) across core code, HF wiring, configs, scripts, and tests.
