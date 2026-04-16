@@ -43,6 +43,7 @@ def _make_training_args(**overrides):
         psilora_momentum_rank_multiplier=None,
         psilora_metric_rank_multiplier=None,
         psilora_scale_prox_reg_with_lr=True,
+        psilora_async_no_lora_autograd_grads=True,
         scaled_psilora_momentum_mode="normal",
         lora_pro_eps=1e-8,
         learning_rate_for_non_lora=5e-5,
@@ -270,12 +271,31 @@ def test_hf_async_psilora_variants_build_supported_optimizer_kwargs(
     assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
 
     if optimizer_name == "psilora_async":
+        assert optimizer_kwargs["no_lora_autograd_grads"] is True
         assert optimizer_kwargs["sgd_args_for_other_parameters"]["lr"] == pytest.approx(
             args.learning_rate_for_non_lora
         )
         assert optimizer_kwargs["sgd_args_for_other_parameters"]["momentum"] == pytest.approx(args.momentum)
         assert "metric_type" not in optimizer_kwargs
     else:
+        assert optimizer_kwargs["no_lora_autograd_grads"] is True
         assert optimizer_kwargs["metric_type"] == "diagonal"
         assert optimizer_kwargs["kfac_metric"] is True
         assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
+
+
+@pytest.mark.parametrize("optimizer_name", ["psilora_async", "scaled_psilora_async"])
+def test_hf_async_psilora_no_lora_autograd_grad_flag_is_configurable(optimizer_name: str) -> None:
+    extra_overrides = {"psilora_kfac_metric": True} if optimizer_name == "scaled_psilora_async" else {}
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer=optimizer_name,
+        optim="sgd",
+        psilora_async_no_lora_autograd_grads=False,
+        **extra_overrides,
+    )
+    model = torch.nn.Linear(4, 3)
+
+    _, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
+
+    assert optimizer_kwargs["no_lora_autograd_grads"] is False

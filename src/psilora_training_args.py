@@ -588,6 +588,15 @@ class PSILoRATrainingArguments(TrainingArguments):
         default=True,
         metadata={"help": "Scale PSI-LoRA proximal regularization by current learning rate when enabled."},
     )
+    psilora_async_no_lora_autograd_grads: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Enable async PSI-LoRA no-parameter-grad path by keeping LoRA parameter gradients disabled "
+                "and routing backward through an internal lightweight autograd proxy."
+            )
+        },
+    )
     scaled_psilora_momentum_mode: str = field(
         default="normal",
         metadata={

@@ -52,6 +52,7 @@ psilora_rank_multiplier: 1
 psilora_momentum_rank_multiplier: ${psilora_rank_multiplier}
 psilora_metric_rank_multiplier: ${psilora_rank_multiplier}
 psilora_scale_prox_reg_with_lr: true
+psilora_async_no_lora_autograd_grads: true
 scaled_psilora_momentum_mode: normal
 psilora_precondition_frequency: 1
 psilora_start_preconditioning_step: -1

@@ -150,6 +150,10 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
             "lr": training_args.learning_rate_for_non_lora,
             "momentum": training_args.momentum,
         }
+    if psilora_variant in {"psilora_async", "scaled_psilora_async"}:
+        optimizer_kwargs["no_lora_autograd_grads"] = bool(
+            getattr(training_args, "psilora_async_no_lora_autograd_grads", True)
+        )
 
     if psilora_variant in {"scaled_psilora", "scaled_psilora_async"}:
         optimizer_kwargs.pop("momentum")

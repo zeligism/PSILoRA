@@ -24,14 +24,17 @@ class _AsyncFactorPacket:
 
 
 class _AsyncLoRABase:
-    def _init_async_runtime(self, *, use_cuda_worker_stream: bool) -> None:
+    def _init_async_runtime(self, *, use_cuda_worker_stream: bool, no_lora_autograd_grads: bool) -> None:
         self._async_packets: dict[str, list[_AsyncFactorPacket]] = defaultdict(list)
         self._async_streams: dict[torch.device, torch.cuda.Stream] = {}
         self._use_cuda_worker_stream = bool(use_cuda_worker_stream)
+        self._no_lora_autograd_grads = bool(no_lora_autograd_grads)
         self._pinned_adapter_by_key: dict[str, str | None] = {}
+        self._autograd_proxy_by_key: dict[str, torch.Tensor] = {}
         self._pin_module_adapters()
         self._lora_grad_cleanup_handles: list[torch.utils.hooks.RemovableHandle] = []
-        self._freeze_lora_factors_for_autograd()
+        self._lora_autograd_proxy_handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._configure_lora_autograd_path()
 
     @staticmethod
     def _clear_lora_grad_after_accum(param: torch.nn.Parameter) -> None:
@@ -102,9 +105,24 @@ class _AsyncLoRABase:
         adapter_name = self._get_pinned_adapter_name(module=module, module_name=module_name)
         return self.get_lora_weights(module, adapter_name=adapter_name)
 
-    def _freeze_lora_factors_for_autograd(self) -> None:
+    def _configure_lora_autograd_path(self) -> None:
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=name)
+            if self._no_lora_autograd_grads:
+                weight_in.requires_grad_(False)
+                weight_out.requires_grad_(False)
+                key = getattr(module, PSILORA_MODULE_KEY, name)
+                self._autograd_proxy_by_key[key] = torch.zeros(
+                    (),
+                    device=weight_in.device,
+                    dtype=weight_in.dtype,
+                    requires_grad=True,
+                )
+                self._lora_autograd_proxy_handles.append(
+                    module.register_forward_hook(self._attach_autograd_proxy_to_output)
+                )
+                continue
+
             if hasattr(weight_in, "register_post_accumulate_grad_hook"):
                 self._lora_grad_cleanup_handles.append(
                     weight_in.register_post_accumulate_grad_hook(self._clear_lora_grad_after_accum)
@@ -113,6 +131,41 @@ class _AsyncLoRABase:
                 self._lora_grad_cleanup_handles.append(
                     weight_out.register_post_accumulate_grad_hook(self._clear_lora_grad_after_accum)
                 )
+
+    def _attach_autograd_proxy_to_output(self, module, args, output):
+        del args
+        key = self._get_module_key(module)
+
+        def _inject_proxy(out_tensor: torch.Tensor) -> torch.Tensor:
+            proxy = self._autograd_proxy_by_key.get(key)
+            if (
+                proxy is None
+                or proxy.device != out_tensor.device
+                or proxy.dtype != out_tensor.dtype
+            ):
+                proxy = torch.zeros(
+                    (),
+                    device=out_tensor.device,
+                    dtype=out_tensor.dtype,
+                    requires_grad=True,
+                )
+                self._autograd_proxy_by_key[key] = proxy
+            # Keep a gradient path active without building LoRA parameter gradients.
+            return out_tensor + proxy * 0.0
+
+        if torch.is_tensor(output):
+            return _inject_proxy(output)
+        if isinstance(output, tuple) and output and torch.is_tensor(output[0]):
+            first = _inject_proxy(output[0])
+            return (first, *output[1:])
+        return output
+
+    def _clear_autograd_proxy_grads(self) -> None:
+        if not self._no_lora_autograd_grads:
+            return
+        for proxy in self._autograd_proxy_by_key.values():
+            if proxy.grad is not None:
+                proxy.grad = None
 
     def _get_worker_stream(self, device: torch.device) -> torch.cuda.Stream | None:
         if not self._use_cuda_worker_stream:
@@ -181,6 +234,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         sgd_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "none",
         use_cuda_worker_stream: bool = True,
+        no_lora_autograd_grads: bool = True,
     ) -> None:
         super().__init__(
             params,
@@ -200,7 +254,10 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             sgd_args_for_other_parameters=sgd_args_for_other_parameters,
             quartic_kernel=quartic_kernel,
         )
-        self._init_async_runtime(use_cuda_worker_stream=use_cuda_worker_stream)
+        self._init_async_runtime(
+            use_cuda_worker_stream=use_cuda_worker_stream,
+            no_lora_autograd_grads=no_lora_autograd_grads,
+        )
 
     def _build_async_packet(self, *, module, key: str, input_tensor: torch.Tensor, grad_output_tensor: torch.Tensor) -> _AsyncFactorPacket:
         del key
@@ -269,6 +326,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        self._clear_autograd_proxy_grads()
 
         group = self.param_groups[0]
         lr = group["lr"]
@@ -325,6 +383,8 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         for _, param in self.other_parameters.items():
             self.sgd_step_(param, **self.sgd_args_for_other_parameters)
 
+        self._clear_autograd_proxy_grads()
+
         return loss
 
 
@@ -359,6 +419,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         metric_comm_mode: str = "auto",
         num_tolerated_failed_metric_refreshes: int = 3,
         use_cuda_worker_stream: bool = True,
+        no_lora_autograd_grads: bool = True,
     ) -> None:
         super().__init__(
             params,
@@ -389,7 +450,10 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             num_tolerated_failed_metric_refreshes=num_tolerated_failed_metric_refreshes,
         )
         self._validate_async_supported_config()
-        self._init_async_runtime(use_cuda_worker_stream=use_cuda_worker_stream)
+        self._init_async_runtime(
+            use_cuda_worker_stream=use_cuda_worker_stream,
+            no_lora_autograd_grads=no_lora_autograd_grads,
+        )
 
     def _validate_async_supported_config(self) -> None:
         group = self.param_groups[0]
@@ -533,6 +597,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        self._clear_autograd_proxy_grads()
 
         group = self.param_groups[0]
         lr = group["lr"]
@@ -603,4 +668,5 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             self._runtime_stats["projection_time_s"] += float(time.perf_counter() - projection_start)
 
         self._apply_other_parameter_updates(group=group)
+        self._clear_autograd_proxy_grads()
         return loss

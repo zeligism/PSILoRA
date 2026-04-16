@@ -9,3 +9,4 @@ optimizer:
   lookahead_iters: ${psilora_iters}
   momentum_rank_multiplier: ${psilora_momentum_rank_multiplier}
   scale_prox_reg_with_lr: ${psilora_scale_prox_reg_with_lr}
+  no_lora_autograd_grads: ${psilora_async_no_lora_autograd_grads}
