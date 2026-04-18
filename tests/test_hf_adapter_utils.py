@@ -1,0 +1,84 @@
+import logging
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+pytest.importorskip("transformers")
+pytest.importorskip("peft")
+
+from async_lora_for_hf import AsyncNoGradLoRALinear
+from hf_adapter_utils import wrap_hf_model_with_lora
+
+
+class _WrappedPeftModel(torch.nn.Module):
+    def __init__(self, base_model: torch.nn.Module):
+        super().__init__()
+        self.base_model = base_model
+
+    def print_trainable_parameters(self):
+        return None
+
+
+def _make_training_args(**overrides):
+    defaults = dict(
+        adapter_method="lora",
+        adapter_optimizer="psilora_async",
+        target_modules="linear",
+        lora_rank=4,
+        lora_alpha=4,
+        lora_dropout=0.0,
+        gradient_checkpointing=False,
+        psilora_async_no_lora_autograd_grads=True,
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def test_wrap_hf_model_registers_async_no_grad_custom_module_when_flag_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
+
+    def fake_get_peft_model(model, peft_config):
+        custom_modules = getattr(peft_config, "_custom_modules", None) or {}
+        captured["custom_modules"] = dict(custom_modules)
+        return _WrappedPeftModel(model)
+
+    monkeypatch.setattr("hf_adapter_utils.get_peft_model", fake_get_peft_model)
+
+    args = _make_training_args(psilora_async_no_lora_autograd_grads=True)
+    model = torch.nn.Linear(4, 3)
+    wrapped = wrap_hf_model_with_lora(
+        model,
+        args,
+        task_type="SEQ_CLS",
+        log=logging.getLogger(__name__),
+    )
+
+    assert isinstance(wrapped, _WrappedPeftModel)
+    custom_modules = captured["custom_modules"]
+    assert torch.nn.Linear in custom_modules
+    assert custom_modules[torch.nn.Linear] is AsyncNoGradLoRALinear
+
+
+def test_wrap_hf_model_does_not_register_async_no_grad_custom_module_when_flag_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
+
+    def fake_get_peft_model(model, peft_config):
+        custom_modules = getattr(peft_config, "_custom_modules", None) or {}
+        captured["custom_modules"] = dict(custom_modules)
+        return _WrappedPeftModel(model)
+
+    monkeypatch.setattr("hf_adapter_utils.get_peft_model", fake_get_peft_model)
+
+    args = _make_training_args(psilora_async_no_lora_autograd_grads=False)
+    model = torch.nn.Linear(4, 3)
+    wrapped = wrap_hf_model_with_lora(
+        model,
+        args,
+        task_type="SEQ_CLS",
+        log=logging.getLogger(__name__),
+    )
+
+    assert isinstance(wrapped, _WrappedPeftModel)
+    custom_modules = captured["custom_modules"]
+    assert torch.nn.Linear not in custom_modules

@@ -70,7 +70,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - Added toy Hydra configs: `psilora_async.yaml` and `scaled_psilora_async.yaml`.
     - Updated benchmark matrix to run async variants on toy path and skip HF async variants for now.
   - [x] High-impact follow-up: HF/PEFT async integration for `psilora_async` and `scaled_psilora_async`, including strict single-active-adapter enforcement for PEFT adapter containers, async HF benchmark coverage, and fail-fast checks for unsupported `scaled_psilora_async` runtime modes.
-  - [ ] High-impact follow-up: implement true no-LoRA-autograd-grad path (custom autograd/module path) so async optimizers avoid computing LoRA parameter grads entirely.
+  - [x] High-impact follow-up: implement true no-LoRA-autograd-grad path (custom autograd/module path) so async optimizers avoid computing LoRA parameter grads entirely. (Implemented via custom no-grad bridge modules on toy + HF/PEFT paths, async fail-fast enforcement when the path is requested, and opt-in runtime flag defaulting to `false`.)
   - [ ] High-impact follow-up: benchmark/report sync vs async parity and throughput on multi-GPU runs.
   - [ ] Refactor follow-up: adopt base `_iter_layer_records(...)` helper in `psilora_family`/`psilora_proj` and other optimizers for consistent fallback/cache handling.
 

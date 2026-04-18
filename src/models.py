@@ -2,6 +2,11 @@ import math
 import torch
 import torch.nn as nn
 from src.psilora.lora_access import get_lora_weights, is_lora_module
+from src.psilora.no_grad_bridge import (
+    apply_no_lora_autograd_bridge,
+    clear_no_lora_autograd_bridge_grad,
+    enable_no_lora_autograd_bridge,
+)
 from src.psilora.svd_projection import SVDProjectionConfig, factorize_low_rank_weight
 from src.utils import init_seed
 
@@ -157,12 +162,20 @@ class LoRALinear(nn.Linear):
             self.bias.requires_grad = False
             self.lora_bias = nn.Parameter(torch.zeros((out_features)))
 
+        enable_no_lora_autograd_bridge(self, enabled=False)
+
+    def enable_no_lora_autograd_bridge(self, enabled: bool = True) -> None:
+        enable_no_lora_autograd_bridge(self, enabled=enabled)
+
+    def clear_no_lora_autograd_bridge_grad(self) -> None:
+        clear_no_lora_autograd_bridge_grad(self)
+
     def forward(self, x: torch.Tensor):
         result = nn.functional.linear(x, self.weight, bias=self.bias)
         result += x @ self.lora_A.T @ self.lora_B.T
         if self.bias is not None:
             result += self.lora_bias.view(1, -1)
-        return result
+        return apply_no_lora_autograd_bridge(self, result)
 
     @property
     def merged_weight(self):

@@ -137,7 +137,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--precondition-frequency", type=int, default=1)
     parser.add_argument("--start-preconditioning-step", type=int, default=1)
     parser.add_argument("--metric-comm-mode", choices=["auto", "all_reduce"], default="all_reduce")
-    parser.add_argument("--async-no-lora-autograd-grads", action="store_true", default=True)
+    parser.add_argument("--async-no-lora-autograd-grads", action="store_true", default=False)
     parser.add_argument("--async-with-lora-autograd-grads", action="store_true")
     return parser.parse_args()
 

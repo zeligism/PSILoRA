@@ -60,6 +60,17 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
     assert args.lora_pro_eps == 1e-7
 
 
+def test_psilora_training_args_async_no_grad_flag_defaults_to_true() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+        ]
+    )
+    assert args.psilora_async_no_lora_autograd_grads is True
+
+
 def test_resolve_psilora_hyperparams_reads_canonical_prox_reg() -> None:
     parser = HfArgumentParser((PSILoRATrainingArguments,))
     (args,) = parser.parse_args_into_dataclasses(

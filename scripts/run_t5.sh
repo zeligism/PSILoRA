@@ -12,7 +12,7 @@ RUNNER=(torchrun --standalone --nproc_per_node "$(gpu_count)")
 model=t5
 task=squadv2
 optim=adamw  # sgd or adamw
-lora=lora  # lora, lora_one, lora_pro, psilora, psilora_proj, psilora_fista, scaled_psilora, precond_lora, svdlora, svdlora_fista, or full
+lora=lora  # lora, lora_one, lora_pro, psilora, psilora_async, psilora_proj, psilora_fista, scaled_psilora, scaled_psilora_async, precond_lora, svdlora, svdlora_fista, or full
 num_train_epochs=2
 
 # Optim
@@ -171,6 +171,17 @@ elif [[ $lora == "psilora" ]]; then
   )
   lora_id="psilora(rank=${lora_rank}_iters=${psilora_iters}_proxreg=${psilora_prox_reg})"
 
+elif [[ $lora == "psilora_async" ]]; then
+  cmd+=(
+    --adapter_method lora \
+    --adapter_optimizer psilora_async \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank \
+    --psilora_lookahead_iters $psilora_iters \
+    --psilora_prox_reg $psilora_prox_reg
+  )
+  lora_id="psilora_async(rank=${lora_rank}_iters=${psilora_iters}_proxreg=${psilora_prox_reg})"
+
 elif [[ $lora == "psilora_proj" ]]; then
   cmd+=(
     --adapter_method lora \
@@ -211,6 +222,25 @@ elif [[ $lora == "scaled_psilora" ]]; then
     cmd+=(--psilora_kfac_metric)
   fi
   lora_id="scaled_psilora(rank=${lora_rank}_iters=${psilora_iters}_proxreg=${psilora_prox_reg}_damping=${psilora_damping}_beta1=${psilora_beta1}_beta2=${psilora_beta2}_metricpow=${psilora_metric_power}_kfac=${psilora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
+
+elif [[ $lora == "scaled_psilora_async" ]]; then
+  cmd+=(
+    --adapter_method lora \
+    --adapter_optimizer scaled_psilora_async \
+    --lora_rank $lora_rank \
+    --lora_alpha $lora_rank \
+    --psilora_lookahead_iters $psilora_iters \
+    --psilora_prox_reg $psilora_prox_reg \
+    --psilora_damping $psilora_damping \
+    --psilora_beta1 $psilora_beta1 \
+    --psilora_beta2 $psilora_beta2 \
+    --psilora_metric_power $psilora_metric_power \
+    --learning_rate_for_non_lora $lr_for_non_lora
+  )
+  if [[ $psilora_kfac_metric == "true" ]]; then
+    cmd+=(--psilora_kfac_metric)
+  fi
+  lora_id="scaled_psilora_async(rank=${lora_rank}_iters=${psilora_iters}_proxreg=${psilora_prox_reg}_damping=${psilora_damping}_beta1=${psilora_beta1}_beta2=${psilora_beta2}_metricpow=${psilora_metric_power}_kfac=${psilora_kfac_metric}_lr_non_lora=${lr_for_non_lora})"
 
 elif [[ $lora == "precond_lora" ]]; then
   cmd+=(

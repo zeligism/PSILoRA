@@ -10,7 +10,7 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
-METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "psilora" "psilora_proj" "scaled_psilora" "precond_lora")
+METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "psilora" "psilora_async" "psilora_proj" "scaled_psilora" "scaled_psilora_async" "precond_lora")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -155,6 +155,19 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --learning_rate_for_non_lora "5e-3"
             )
             ;;
+          "psilora_async")
+            lrs=(1e-3 2e-3 5e-3)
+            method_args=(
+              "${sgd_args[@]}"
+              --adapter_method lora \
+              --adapter_optimizer psilora_async \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              --psilora_lookahead_iters "0" \
+              --psilora_prox_reg "1e-2" \
+              --learning_rate_for_non_lora "5e-3"
+            )
+            ;;
           "psilora_proj")
             lrs=(1e-3 2e-3 5e-3)
             method_args=(
@@ -173,6 +186,24 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               "${sgd_args[@]}"
               --adapter_method lora \
               --adapter_optimizer scaled_psilora \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              --psilora_lookahead_iters "0" \
+              --psilora_prox_reg "1e-2" \
+              --psilora_beta1 "0.9" \
+              --psilora_beta2 "0.99" \
+              --psilora_damping "1e-5" \
+              --psilora_kfac_metric "true" \
+              --psilora_metric_power "0.5" \
+              --learning_rate_for_non_lora "1e-4"
+            )
+            ;;
+          "scaled_psilora_async")
+            lrs=(0.1 0.2 0.5)
+            method_args=(
+              "${sgd_args[@]}"
+              --adapter_method lora \
+              --adapter_optimizer scaled_psilora_async \
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_lookahead_iters "0" \

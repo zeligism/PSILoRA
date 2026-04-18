@@ -278,6 +278,44 @@ def test_psilora_async_no_param_grad_path_disables_lora_param_grads() -> None:
     assert model.lora_B.grad is None
 
 
+def test_psilora_async_no_param_grad_path_enables_custom_bridge_and_clears_proxy_grad() -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = PSILoraAsyncOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        prox_reg=0.0,
+        momentum=0.0,
+        no_lora_autograd_grads=True,
+    )
+
+    assert bool(getattr(model, "_psilora_no_lora_autograd_bridge_enabled")) is True
+
+    loss = model(torch.randn(5, 4)).pow(2).mean()
+    loss.backward()
+    proxy = getattr(model, "_psilora_no_lora_autograd_bridge_proxy")
+    assert proxy.grad is None
+    proxy.grad = torch.ones_like(proxy)
+
+    optimizer.step()
+    assert proxy.grad is None
+
+
+def test_psilora_async_no_param_grad_path_requires_custom_module_support() -> None:
+    model = _PeftStyleLoRALinear(active_adapters=["default"])
+    with pytest.raises(RuntimeError, match="custom no-grad LoRA modules"):
+        PSILoraAsyncOptimizer(
+            model.parameters(),
+            model_context=model,
+            lr=0.1,
+            lookahead_iters=0,
+            prox_reg=0.0,
+            momentum=0.0,
+            no_lora_autograd_grads=True,
+        )
+
+
 def test_psilora_async_can_retain_lora_autograd_grads_when_opted_out() -> None:
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
     optimizer = PSILoraAsyncOptimizer(
@@ -357,6 +395,26 @@ def test_scaled_psilora_async_no_param_grad_path_disables_lora_param_grads() -> 
 
     assert model.lora_A.grad is None
     assert model.lora_B.grad is None
+
+
+def test_scaled_psilora_async_no_param_grad_path_requires_custom_module_support() -> None:
+    model = _PeftStyleLoRALinear(active_adapters=["default"])
+    with pytest.raises(RuntimeError, match="custom no-grad LoRA modules"):
+        ScaledPSILoraAsyncOptimizer(
+            model.parameters(),
+            model_context=model,
+            lr=0.1,
+            lookahead_iters=0,
+            prox_reg=1e-2,
+            betas=(0.9, 0.99),
+            damping=1e-5,
+            metric_type="diagonal",
+            kfac_metric=True,
+            metric_power=0.5,
+            max_grad_norm=0.0,
+            adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+            no_lora_autograd_grads=True,
+        )
 
 
 def test_psilora_async_supports_single_active_peft_adapter_container() -> None:

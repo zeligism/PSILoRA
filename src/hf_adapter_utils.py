@@ -38,6 +38,22 @@ def _register_svdlora_modules(peft_config) -> None:
     peft_config._register_custom_module(custom_modules)
 
 
+def _register_async_no_grad_lora_modules(peft_config) -> None:
+    from torch.nn import Linear
+    from async_lora_for_hf import AsyncNoGradLoRALinear
+
+    custom_modules = {Linear: AsyncNoGradLoRALinear}
+
+    try:
+        from transformers.pytorch_utils import Conv1D
+
+        custom_modules[Conv1D] = AsyncNoGradLoRALinear
+    except Exception:
+        pass
+
+    peft_config._register_custom_module(custom_modules)
+
+
 def _configure_svdlora_projection(training_args) -> None:
     from svdlora_for_hf import set_svdlora_projection_config
 
@@ -51,6 +67,13 @@ def _configure_svdlora_projection(training_args) -> None:
         lanczos_tol=svdlora_hparams.lanczos_tol,
         projection_fallback_to_full=svdlora_hparams.projection_fallback_to_full,
     )
+
+
+def _uses_async_no_grad_custom_modules(training_args, adapter_config) -> bool:
+    variant = adapter_config.psilora_variant
+    if variant not in {"psilora_async", "scaled_psilora_async"}:
+        return False
+    return bool(getattr(training_args, "psilora_async_no_lora_autograd_grads", True))
 
 
 def wrap_hf_model_with_lora(
@@ -89,6 +112,8 @@ def wrap_hf_model_with_lora(
     if adapter_config.uses_svdlora_custom_modules:
         _configure_svdlora_projection(training_args)
         _register_svdlora_modules(peft_config)
+    elif _uses_async_no_grad_custom_modules(training_args, adapter_config):
+        _register_async_no_grad_lora_modules(peft_config)
 
     model = get_peft_model(model, peft_config)
     model.print_trainable_parameters()

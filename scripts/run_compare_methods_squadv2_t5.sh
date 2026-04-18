@@ -9,8 +9,8 @@ RUN_CMD="python src/run_seq2seq_qa.py"
 EXTRA_ARGS="$*"
 
 SEEDS=(0 1)
-# METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "psilora" "psilora_proj" "scaled_psilora" "precond_lora")
-METHODS=("lora" "lora_one" "lora_pro" "full" "scaled_psilora")
+# METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "psilora" "psilora_async" "psilora_proj" "scaled_psilora" "scaled_psilora_async" "precond_lora")
+METHODS=("lora" "lora_one" "lora_pro" "full" "scaled_psilora" "scaled_psilora_async")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -162,6 +162,24 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             "${sgd_args[@]}"
             --adapter_method lora \
             --adapter_optimizer scaled_psilora \
+            --lora_rank "$lora_rank" \
+            --lora_alpha "$lora_rank" \
+            --psilora_lookahead_iters "0" \
+            --psilora_prox_reg "1e-2" \
+            --psilora_beta1 "0.9" \
+            --psilora_beta2 "0.99" \
+            --psilora_damping "1e-5" \
+            --psilora_kfac_metric "true" \
+            --psilora_metric_power "0.5" \
+            --learning_rate_for_non_lora "1e-4"
+          )
+          ;;
+        "scaled_psilora_async")
+          lrs=(0.2 0.5 1.0)
+          method_args=(
+            "${sgd_args[@]}"
+            --adapter_method lora \
+            --adapter_optimizer scaled_psilora_async \
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --psilora_lookahead_iters "0" \

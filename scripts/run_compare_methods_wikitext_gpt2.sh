@@ -12,7 +12,7 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0)
 LORA_RANKS=(8)
-METHODS=("lora" "lora_one" "lora_pro" "scaled_psilora" "svdlora" "full")
+METHODS=("lora" "lora_one" "lora_pro" "scaled_psilora" "scaled_psilora_async" "svdlora" "full")
 
 sgd_args=(
   --optim sgd \
@@ -110,6 +110,24 @@ for seed in "${SEEDS[@]}"; do
           "${sgd_args[@]}"
           --adapter_method lora \
           --adapter_optimizer scaled_psilora \
+          --lora_rank "$lora_rank" \
+          --lora_alpha "$lora_rank" \
+          --psilora_lookahead_iters "0" \
+          --psilora_prox_reg "1e-2" \
+          --psilora_beta1 "0.9" \
+          --psilora_beta2 "0.99" \
+          --psilora_damping "1e-5" \
+          --psilora_kfac_metric "true" \
+          --psilora_metric_power "0.5" \
+          --learning_rate_for_non_lora "2e-3"
+        )
+        ;;
+      "scaled_psilora_async")
+        lrs=(0.5 1.0 2.0)
+        method_args=(
+          "${sgd_args[@]}"
+          --adapter_method lora \
+          --adapter_optimizer scaled_psilora_async \
           --lora_rank "$lora_rank" \
           --lora_alpha "$lora_rank" \
           --psilora_lookahead_iters "0" \

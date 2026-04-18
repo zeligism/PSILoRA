@@ -30,10 +30,8 @@ class _AsyncLoRABase:
         self._use_cuda_worker_stream = bool(use_cuda_worker_stream)
         self._no_lora_autograd_grads = bool(no_lora_autograd_grads)
         self._pinned_adapter_by_key: dict[str, str | None] = {}
-        self._autograd_proxy_by_key: dict[str, torch.Tensor] = {}
         self._pin_module_adapters()
         self._lora_grad_cleanup_handles: list[torch.utils.hooks.RemovableHandle] = []
-        self._lora_autograd_proxy_handles: list[torch.utils.hooks.RemovableHandle] = []
         self._configure_lora_autograd_path()
 
     @staticmethod
@@ -109,19 +107,23 @@ class _AsyncLoRABase:
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=name)
             if self._no_lora_autograd_grads:
+                enable_bridge = getattr(module, "enable_no_lora_autograd_bridge", None)
+                clear_bridge_grad = getattr(module, "clear_no_lora_autograd_bridge_grad", None)
+                if not callable(enable_bridge) or not callable(clear_bridge_grad):
+                    raise RuntimeError(
+                        f"{self.__class__.__name__} with `no_lora_autograd_grads=True` requires custom no-grad LoRA modules. "
+                        f"Module '{name}' ({module.__class__.__name__}) is missing "
+                        "`enable_no_lora_autograd_bridge`/`clear_no_lora_autograd_bridge_grad`."
+                    )
                 weight_in.requires_grad_(False)
                 weight_out.requires_grad_(False)
-                key = getattr(module, PSILORA_MODULE_KEY, name)
-                self._autograd_proxy_by_key[key] = torch.zeros(
-                    (),
-                    device=weight_in.device,
-                    dtype=weight_in.dtype,
-                    requires_grad=True,
-                )
-                self._lora_autograd_proxy_handles.append(
-                    module.register_forward_hook(self._attach_autograd_proxy_to_output)
-                )
+                self._disable_lora_bias_grads(module)
+                enable_bridge(True)
                 continue
+
+            enable_bridge = getattr(module, "enable_no_lora_autograd_bridge", None)
+            if callable(enable_bridge):
+                enable_bridge(False)
 
             if hasattr(weight_in, "register_post_accumulate_grad_hook"):
                 self._lora_grad_cleanup_handles.append(
@@ -132,40 +134,33 @@ class _AsyncLoRABase:
                     weight_out.register_post_accumulate_grad_hook(self._clear_lora_grad_after_accum)
                 )
 
-    def _attach_autograd_proxy_to_output(self, module, args, output):
-        del args
-        key = self._get_module_key(module)
-
-        def _inject_proxy(out_tensor: torch.Tensor) -> torch.Tensor:
-            proxy = self._autograd_proxy_by_key.get(key)
-            if (
-                proxy is None
-                or proxy.device != out_tensor.device
-                or proxy.dtype != out_tensor.dtype
-            ):
-                proxy = torch.zeros(
-                    (),
-                    device=out_tensor.device,
-                    dtype=out_tensor.dtype,
-                    requires_grad=True,
-                )
-                self._autograd_proxy_by_key[key] = proxy
-            # Keep a gradient path active without building LoRA parameter gradients.
-            return out_tensor + proxy * 0.0
-
-        if torch.is_tensor(output):
-            return _inject_proxy(output)
-        if isinstance(output, tuple) and output and torch.is_tensor(output[0]):
-            first = _inject_proxy(output[0])
-            return (first, *output[1:])
-        return output
+    @staticmethod
+    def _disable_lora_bias_grads(module) -> None:
+        lora_B = getattr(module, "lora_B", None)
+        if lora_B is None:
+            return
+        if isinstance(lora_B, torch.Tensor):
+            return
+        if isinstance(lora_B, dict):
+            lora_B_modules = list(lora_B.values())
+        elif hasattr(lora_B, "values") and not torch.is_tensor(lora_B):
+            lora_B_modules = list(lora_B.values())
+        elif isinstance(lora_B, torch.nn.Module):
+            lora_B_modules = [lora_B]
+        else:
+            lora_B_modules = []
+        for lora_B_module in lora_B_modules:
+            bias = getattr(lora_B_module, "bias", None)
+            if bias is not None:
+                bias.requires_grad_(False)
 
     def _clear_autograd_proxy_grads(self) -> None:
         if not self._no_lora_autograd_grads:
             return
-        for proxy in self._autograd_proxy_by_key.values():
-            if proxy.grad is not None:
-                proxy.grad = None
+        for module in self.lora_modules.values():
+            clear_fn = getattr(module, "clear_no_lora_autograd_bridge_grad", None)
+            if callable(clear_fn):
+                clear_fn()
 
     def _get_worker_stream(self, device: torch.device) -> torch.cuda.Stream | None:
         if not self._use_cuda_worker_stream:
@@ -234,7 +229,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         sgd_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "none",
         use_cuda_worker_stream: bool = True,
-        no_lora_autograd_grads: bool = True,
+        no_lora_autograd_grads: bool = False,
     ) -> None:
         super().__init__(
             params,
@@ -419,7 +414,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         metric_comm_mode: str = "auto",
         num_tolerated_failed_metric_refreshes: int = 3,
         use_cuda_worker_stream: bool = True,
-        no_lora_autograd_grads: bool = True,
+        no_lora_autograd_grads: bool = False,
     ) -> None:
         super().__init__(
             params,

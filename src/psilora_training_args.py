@@ -592,8 +592,8 @@ class PSILoRATrainingArguments(TrainingArguments):
         default=True,
         metadata={
             "help": (
-                "Enable async PSI-LoRA no-parameter-grad path by keeping LoRA parameter gradients disabled "
-                "and routing backward through an internal lightweight autograd proxy."
+                "Enable async PSI-LoRA custom-module no-parameter-grad path. "
+                "When enabled, async optimizers require custom LoRA modules with no-grad bridge support."
             )
         },
     )

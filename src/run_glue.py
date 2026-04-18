@@ -21,7 +21,7 @@ import os
 import random
 import sys
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import datasets
 import evaluate
@@ -85,6 +85,49 @@ task_to_keys = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+# TODO: remove later
+class _LocalMetric:
+    def __init__(self, compute_fn):
+        self._compute_fn = compute_fn
+
+    def compute(self, *, predictions, references) -> dict[str, float]:
+        return self._compute_fn(predictions=predictions, references=references)
+
+
+def _compute_local_accuracy_metric(*, predictions, references) -> dict[str, float]:
+    preds = np.asarray(predictions)
+    refs = np.asarray(references)
+    return {"accuracy": float((preds == refs).astype(np.float64).mean())}
+
+
+def _compute_local_mse_metric(*, predictions, references) -> dict[str, float]:
+    preds = np.asarray(predictions, dtype=np.float64)
+    refs = np.asarray(references, dtype=np.float64)
+    return {"mse": float(np.mean(np.square(preds - refs)))}
+
+
+def _load_metric_with_fallback(
+    *,
+    metric_name: str,
+    metric_config: str | None = None,
+    cache_dir: str | None = None,
+) -> Any:
+    try:
+        if metric_config is not None:
+            return evaluate.load(metric_name, metric_config, cache_dir=cache_dir)
+        return evaluate.load(metric_name, cache_dir=cache_dir)
+    except Exception as err:
+        logger.warning(
+            "Falling back to local metric implementation for `%s`%s due to: %s",
+            metric_name,
+            f"/{metric_config}" if metric_config is not None else "",
+            err,
+        )
+        if metric_name == "mse" or metric_config == "stsb":
+            return _LocalMetric(_compute_local_mse_metric)
+        return _LocalMetric(_compute_local_accuracy_metric)
 
 
 @dataclass
@@ -531,11 +574,15 @@ def main():
 
     # Get the metric function
     if data_args.task_name is not None:
-        metric = evaluate.load("glue", data_args.task_name, cache_dir=model_args.cache_dir)
+        metric = _load_metric_with_fallback(
+            metric_name="glue",
+            metric_config=data_args.task_name,
+            cache_dir=model_args.cache_dir,
+        )
     elif is_regression:
-        metric = evaluate.load("mse", cache_dir=model_args.cache_dir)
+        metric = _load_metric_with_fallback(metric_name="mse", cache_dir=model_args.cache_dir)
     else:
-        metric = evaluate.load("accuracy", cache_dir=model_args.cache_dir)
+        metric = _load_metric_with_fallback(metric_name="accuracy", cache_dir=model_args.cache_dir)
 
     # You can define your custom compute_metrics function. It takes an `EvalPrediction` object (a namedtuple with a
     # predictions and label_ids field) and has to return a dictionary string to float.

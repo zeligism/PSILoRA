@@ -204,7 +204,12 @@ def _toy_method_args(method: str) -> list[str]:
     if method == "psilora":
         return ["method=lora", "optimizer=psilora", "lr=0.05", "psilora_iters=1"]
     if method == "psilora_async":
-        return ["method=lora", "optimizer=psilora_async", "lr=0.05", "psilora_iters=1"]
+        return [
+            "method=lora",
+            "optimizer=psilora_async",
+            "lr=0.05",
+            "psilora_iters=1",
+        ]
     if method == "scaled_psilora":
         return ["method=lora", "optimizer=scaled_psilora", "lr=0.05", "psilora_iters=1"]
     if method == "scaled_psilora_async":
