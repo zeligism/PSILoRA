@@ -109,8 +109,16 @@ def parse_args() -> argparse.Namespace:
         description="Benchmark PSI-LoRA sync vs async throughput/parity under DDP (torchrun-compatible)."
     )
     parser.add_argument("--output-file", type=Path, default=REPO_ROOT / "output" / "async_ddp_benchmark" / "report.json")
+    parser.add_argument(
+        "--markdown-output-file",
+        type=Path,
+        default=None,
+        help="Optional markdown summary path. Defaults to sibling `report.md` next to --output-file.",
+    )
     parser.add_argument("--methods", default="psilora,psilora_async,scaled_psilora,scaled_psilora_async")
     parser.add_argument("--parity-pairs", default="psilora:psilora_async,scaled_psilora:scaled_psilora_async")
+    parser.add_argument("--parity-rel-threshold", type=float, default=1e-4)
+    parser.add_argument("--parity-abs-threshold", type=float, default=1e-6)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--warmup-steps", type=int, default=3)
     parser.add_argument("--measured-steps", type=int, default=10)
@@ -437,12 +445,169 @@ def _compute_pair_parity(sync_state: dict[str, torch.Tensor], async_state: dict[
     }
 
 
+def _compute_pair_throughput(sync_report: dict[str, Any], async_report: dict[str, Any]) -> dict[str, float]:
+    sync_samples_per_s = float(sync_report["global_samples_per_s"])
+    async_samples_per_s = float(async_report["global_samples_per_s"])
+    sync_step_time = float(sync_report["step_time_s"]["mean"])
+    async_step_time = float(async_report["step_time_s"]["mean"])
+    return {
+        "sync_global_samples_per_s": sync_samples_per_s,
+        "async_global_samples_per_s": async_samples_per_s,
+        "async_vs_sync_speedup": float(async_samples_per_s / sync_samples_per_s) if sync_samples_per_s > 0.0 else 0.0,
+        "sync_mean_step_time_s": sync_step_time,
+        "async_mean_step_time_s": async_step_time,
+        "async_vs_sync_step_time_ratio": float(async_step_time / sync_step_time) if sync_step_time > 0.0 else 0.0,
+    }
+
+
+def _evaluate_pair_report(
+    *,
+    sync_method: str,
+    async_method: str,
+    method_reports: dict[str, dict[str, Any]],
+    rel_threshold: float,
+    abs_threshold: float,
+) -> dict[str, Any]:
+    sync_report = method_reports[sync_method]
+    async_report = method_reports[async_method]
+    parity = _compute_pair_parity(
+        sync_report["rank0_lora_weights"],
+        async_report["rank0_lora_weights"],
+    )
+    throughput = _compute_pair_throughput(sync_report, async_report)
+    passed = parity["max_relative_delta"] <= rel_threshold and parity["max_absolute_delta"] <= abs_threshold
+    return {
+        "sync_method": sync_method,
+        "async_method": async_method,
+        **parity,
+        **throughput,
+        "parity_rel_threshold": float(rel_threshold),
+        "parity_abs_threshold": float(abs_threshold),
+        "pass": bool(passed),
+        "throughput_report_only": True,
+    }
+
+
+def _evaluate_parity_pairs(
+    *,
+    method_reports: dict[str, dict[str, Any]],
+    parity_pairs: list[tuple[str, str]],
+    rel_threshold: float,
+    abs_threshold: float,
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+    parity_report: dict[str, dict[str, Any]] = {}
+    parity_failed_pairs: list[str] = []
+    parity_skipped_pairs: list[str] = []
+    for sync_method, async_method in parity_pairs:
+        pair_name = f"{sync_method}:{async_method}"
+        if sync_method not in method_reports or async_method not in method_reports:
+            parity_skipped_pairs.append(pair_name)
+            continue
+        pair_report = _evaluate_pair_report(
+            sync_method=sync_method,
+            async_method=async_method,
+            method_reports=method_reports,
+            rel_threshold=rel_threshold,
+            abs_threshold=abs_threshold,
+        )
+        parity_report[pair_name] = pair_report
+        if not pair_report["pass"]:
+            parity_failed_pairs.append(pair_name)
+    return parity_report, parity_failed_pairs, parity_skipped_pairs
+
+
+def _compute_benchmark_status(parity_failed_pairs: list[str]) -> str:
+    return "failed_parity" if parity_failed_pairs else "ok"
+
+
+def _default_markdown_output_file(output_file: Path) -> Path:
+    return output_file.parent / "report.md"
+
+
+def _build_markdown_report(report: dict[str, Any]) -> str:
+    lines: list[str] = [
+        "# Async DDP Benchmark Report",
+        "",
+        "## Run Metadata",
+        "",
+        f"- Status: `{report.get('status', 'unknown')}`",
+        f"- Command: `{report['command']}`",
+        f"- World Size: `{report['world_size']}`",
+        f"- Device: `{report['device']}`",
+        f"- Distributed: `{report['is_distributed']}`",
+        f"- Seed: `{report['seed']}`",
+        "",
+        "## Method Results",
+        "",
+        "| Method | Mean Step (s) | Global Samples/s | Max Rank LoRA Delta |",
+        "|---|---:|---:|---:|",
+    ]
+    methods = report.get("methods", {})
+    for method, method_report in methods.items():
+        lines.append(
+            "| "
+            f"{method} | "
+            f"{float(method_report['step_time_s']['mean']):.6f} | "
+            f"{float(method_report['global_samples_per_s']):.2f} | "
+            f"{float(method_report['max_rank_lora_delta']):.3e} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Parity Results",
+            "",
+            "Throughput fields are informational only and do not affect pass/fail.",
+            "",
+            "| Pair | Pass | Max Rel Delta | Max Abs Delta | Async/Sync Speedup |",
+            "|---|---|---:|---:|---:|",
+        ]
+    )
+    for pair_name, pair_report in report.get("parity", {}).items():
+        lines.append(
+            "| "
+            f"{pair_name} | "
+            f"{pair_report['pass']} | "
+            f"{float(pair_report['max_relative_delta']):.3e} | "
+            f"{float(pair_report['max_absolute_delta']):.3e} | "
+            f"{float(pair_report['async_vs_sync_speedup']):.3f}x |"
+        )
+
+    parity_failed_pairs = report.get("parity_failed_pairs", [])
+    parity_skipped_pairs = report.get("parity_skipped_pairs", [])
+    lines.extend(
+        [
+            "",
+            "## Verdict",
+            "",
+            f"- Status: `{report.get('status', 'unknown')}`",
+            f"- Failed Pairs: `{', '.join(parity_failed_pairs) if parity_failed_pairs else 'none'}`",
+            f"- Skipped Pairs: `{', '.join(parity_skipped_pairs) if parity_skipped_pairs else 'none'}`",
+            (
+                "- Thresholds: "
+                f"`rel<={report['config']['parity_rel_threshold']}` and "
+                f"`abs<={report['config']['parity_abs_threshold']}`"
+            ),
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _write_markdown_report(markdown_output_file: Path, report: dict[str, Any]) -> None:
+    markdown_output_file.parent.mkdir(parents=True, exist_ok=True)
+    markdown_output_file.write_text(_build_markdown_report(report), encoding="utf-8")
+
+
 def main() -> int:
     args = parse_args()
     methods = _parse_methods(args.methods)
     parity_pairs = _parse_pairs(args.parity_pairs)
+    parity_rel_threshold = float(args.parity_rel_threshold)
+    parity_abs_threshold = float(args.parity_abs_threshold)
 
     ctx = _init_dist(args)
+    exit_code = 0
     report: dict[str, Any] = {}
 
     try:
@@ -457,20 +622,25 @@ def main() -> int:
                 method_reports[method] = method_report
 
         if ctx.rank == 0:
-            parity_report = {}
-            for sync_method, async_method in parity_pairs:
-                if sync_method not in method_reports or async_method not in method_reports:
-                    continue
-                parity_report[f"{sync_method}:{async_method}"] = _compute_pair_parity(
-                    method_reports[sync_method]["rank0_lora_weights"],
-                    method_reports[async_method]["rank0_lora_weights"],
-                )
+            parity_report, parity_failed_pairs, parity_skipped_pairs = _evaluate_parity_pairs(
+                method_reports=method_reports,
+                parity_pairs=parity_pairs,
+                rel_threshold=parity_rel_threshold,
+                abs_threshold=parity_abs_threshold,
+            )
+            status = _compute_benchmark_status(parity_failed_pairs)
+            markdown_output_file = (
+                args.markdown_output_file
+                if args.markdown_output_file is not None
+                else _default_markdown_output_file(args.output_file)
+            )
 
             for method_report in method_reports.values():
                 method_report.pop("rank0_lora_weights", None)
 
             report = {
                 "benchmark": "async_ddp",
+                "status": status,
                 "command": " ".join(shlex.quote(arg) for arg in sys.argv),
                 "world_size": int(ctx.world_size),
                 "device": str(ctx.device),
@@ -492,17 +662,24 @@ def main() -> int:
                     "same_data_across_ranks": bool(args.same_data_across_ranks) and not bool(args.different_data_across_ranks),
                     "async_no_lora_autograd_grads": bool(args.async_no_lora_autograd_grads)
                     and not bool(args.async_with_lora_autograd_grads),
+                    "parity_rel_threshold": parity_rel_threshold,
+                    "parity_abs_threshold": parity_abs_threshold,
+                    "throughput_report_only": True,
                 },
                 "methods": method_reports,
                 "parity": parity_report,
+                "parity_failed_pairs": parity_failed_pairs,
+                "parity_skipped_pairs": parity_skipped_pairs,
             }
 
             args.output_file.parent.mkdir(parents=True, exist_ok=True)
             args.output_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            _write_markdown_report(markdown_output_file, report)
 
             print(
                 "[benchmark_async_ddp] done | "
-                f"world_size={ctx.world_size} | device={ctx.device} | report={args.output_file}",
+                f"world_size={ctx.world_size} | device={ctx.device} | report={args.output_file} | "
+                f"markdown={markdown_output_file}",
                 flush=True,
             )
             for method, method_report in method_reports.items():
@@ -514,15 +691,20 @@ def main() -> int:
                 )
             for pair_name, pair_report in parity_report.items():
                 print(
-                    f"  - parity {pair_name}: max_rel={pair_report['max_relative_delta']:.3e}, "
-                    f"mean_rel={pair_report['mean_relative_delta']:.3e}",
+                    f"  - parity {pair_name}: pass={pair_report['pass']} "
+                    f"max_rel={pair_report['max_relative_delta']:.3e}, "
+                    f"max_abs={pair_report['max_absolute_delta']:.3e}, "
+                    f"speedup={pair_report['async_vs_sync_speedup']:.3f}x (report-only)",
                     flush=True,
                 )
+            if parity_failed_pairs:
+                print(f"[benchmark_async_ddp] parity threshold failures: {', '.join(parity_failed_pairs)}", flush=True)
+                exit_code = 1
 
     finally:
         _finalize_dist(ctx)
 
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

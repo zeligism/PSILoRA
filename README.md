@@ -151,6 +151,21 @@ conda run -n oplora python scripts/run_profile_benchmark.py \
   --output-root output/profile_benchmark/bottleneck6_after
 ```
 
+Use [`scripts/benchmark_async_ddp.py`](scripts/benchmark_async_ddp.py) for sync-vs-async parity and throughput benchmarking under DDP:
+
+```bash
+torchrun --standalone --nproc_per_node 2 scripts/benchmark_async_ddp.py \
+  --device cuda \
+  --output-file output/async_ddp_benchmark/report_ws2_cuda.json
+```
+
+Outputs:
+
+- JSON report: `output/async_ddp_benchmark/report_ws2_cuda.json`
+- Markdown summary: `output/async_ddp_benchmark/report.md` (default sibling to `--output-file`)
+
+Parity defaults are strict (`--parity-rel-threshold 1e-4`, `--parity-abs-threshold 1e-6`). The benchmark exits non-zero only when parity exceeds thresholds (`status=failed_parity` and non-empty `parity_failed_pairs`). Throughput fields (for example `async_vs_sync_speedup`) are always report-only and never gate pass/fail.
+
 For HF cases, cache env paths are validated before execution (`HF_HOME`, `HF_DATASETS_CACHE`, `TRANSFORMERS_CACHE`). If a configured path is not writable, the harness fails fast with a clear diagnostic instead of overriding your environment.
 
 Use [`scripts/run_lm_eval.sh`](scripts/run_lm_eval.sh) to evaluate saved GPT-2 checkpoints or adapters with `lm_eval`.

@@ -72,6 +72,12 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
   - [x] High-impact follow-up: HF/PEFT async integration for `psilora_async` and `scaled_psilora_async`, including strict single-active-adapter enforcement for PEFT adapter containers, async HF benchmark coverage, and fail-fast checks for unsupported `scaled_psilora_async` runtime modes.
   - [x] High-impact follow-up: implement true no-LoRA-autograd-grad path (custom autograd/module path) so async optimizers avoid computing LoRA parameter grads entirely. (Implemented via custom no-grad bridge modules on toy + HF/PEFT paths, async fail-fast enforcement when the path is requested, and opt-in runtime flag defaulting to `false`.)
   - [ ] High-impact follow-up: benchmark/report sync vs async parity and throughput on multi-GPU runs.
+    - [x] Harden `scripts/benchmark_async_ddp.py` into a reproducible benchmark+report harness with strict parity gates (`parity_rel_threshold=1e-4`, `parity_abs_threshold=1e-6`), pair-level `pass` verdicts, top-level `status`/`parity_failed_pairs`, throughput speedup reporting, and non-zero exit on parity failure.
+    - [x] Emit a Markdown summary report (`report.md`) alongside JSON output (default sibling to `--output-file`).
+    - [x] Add focused unit tests in `tests/test_async_ddp_benchmark.py` for parser validation, parity metrics, threshold gating, status fields, and throughput report-only behavior.
+    - [x] Document canonical DDP command + artifact paths in `README.md` under evaluation/profiling.
+    - [x] Generate a CPU DDP smoke artifact via `torchrun --standalone --nproc_per_node 2 scripts/benchmark_async_ddp.py --device cpu --warmup-steps 1 --measured-steps 2 --batch-size 16 --in-features 64 --hidden-features 64 --out-features 64 --depth 3 --rank 4 --output-file output/async_ddp_benchmark/report_cpu_ddp_smoke.json`.
+    - [ ] Record a real multi-GPU CUDA run artifact in this repo environment (for example `output/async_ddp_benchmark/report_ws2_cuda.json`) and summarize key parity/throughput results before checking this item.
   - [ ] Refactor follow-up: adopt base `_iter_layer_records(...)` helper in `psilora_family`/`psilora_proj` and other optimizers for consistent fallback/cache handling.
 
 - [x] Remove most legacy adapter naming surfaces (`--use_*`, `oplora`, and `lmbd` aliases) from implementation/test/config paths; keep notebook-side handling only for historical result parsing.
