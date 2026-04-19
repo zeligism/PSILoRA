@@ -272,10 +272,18 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             )
 
         event = torch.cuda.Event()
+        stream.wait_stream(torch.cuda.current_stream(device=target_device))
         with torch.cuda.stream(stream):
-            input_work = input_tensor.to(device=target_device, dtype=torch.float32)
-            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32)
+            # Always stage dedicated copies on the worker stream to avoid aliasing
+            # source hook tensors and to keep stream ordering explicit.
+            input_work = input_tensor.to(device=target_device, dtype=torch.float32, copy=True)
+            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32, copy=True)
             grad_norm_sq = (grad_output_work.T @ input_work).square().sum()
+            # Keep source hook tensors alive until worker-stream copies finish.
+            if input_tensor.device.type == "cuda":
+                input_tensor.record_stream(stream)
+            if grad_output_tensor.device.type == "cuda":
+                grad_output_tensor.record_stream(stream)
             event.record(stream)
         return _AsyncFactorPacket(
             input=input_work,
@@ -491,9 +499,12 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             )
 
         event = torch.cuda.Event()
+        stream.wait_stream(torch.cuda.current_stream(device=target_device))
         with torch.cuda.stream(stream):
-            input_work = input_tensor.to(device=target_device, dtype=torch.float32)
-            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32)
+            # Always stage dedicated copies on the worker stream to avoid aliasing
+            # source hook tensors and to keep stream ordering explicit.
+            input_work = input_tensor.to(device=target_device, dtype=torch.float32, copy=True)
+            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32, copy=True)
             grad_norm_sq = (grad_output_work.T @ input_work).square().sum()
             metric_input_stat = input_work.square().sum(dim=0)
             metric_output_stat = grad_output_work.square().sum(dim=0)
@@ -501,6 +512,11 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             if dist.is_initialized() and comm_mode in {"auto", "all_reduce"}:
                 comm_handles.append(dist.all_reduce(metric_input_stat, op=dist.ReduceOp.SUM, async_op=True))
                 comm_handles.append(dist.all_reduce(metric_output_stat, op=dist.ReduceOp.SUM, async_op=True))
+            # Keep source hook tensors alive until worker-stream copies finish.
+            if input_tensor.device.type == "cuda":
+                input_tensor.record_stream(stream)
+            if grad_output_tensor.device.type == "cuda":
+                grad_output_tensor.record_stream(stream)
             event.record(stream)
         return _AsyncFactorPacket(
             input=input_work,
