@@ -63,9 +63,9 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - trim state size for scaled PSI-LoRA metrics and momentum buffers
     - fuse repeated small ops and avoid needless fp32 round-trips
   - [ ] Check whether hook registration itself is a measurable tax versus computing the needed low-rank statistics directly from LoRA gradients.
-  - [ ] Async follow-up: avoid materializing concatenated factor matrices for multi-packet steps by accumulating equivalent sufficient statistics directly from packets (keeps memory flatter and removes `torch.cat` overhead when gradient accumulation > 1).
-  - [ ] Async follow-up: add a bounded multi-slot packet queue so hook-side packet staging can continue while `step()` consumes previous packets (true overlap of backward and optimizer-side projection).
-  - [ ] Async follow-up: revisit `metric_comm_mode=reduce_scatter` support for `scaled_psilora_async` to reduce communication volume at larger world sizes.
+  - [x] Async follow-up: avoid materializing concatenated factor matrices for multi-packet steps by accumulating equivalent sufficient statistics directly from packets (keeps memory flatter and removes `torch.cat` overhead when gradient accumulation > 1). (Implemented via packet-factor list updates in async PSI-LoRA and scaled-async update/momentum paths.)
+  - [x] Async follow-up: add a bounded multi-slot packet queue so hook-side packet staging can continue while `step()` consumes previous packets (true overlap of backward and optimizer-side projection). (Implemented with bounded per-module deques, overflow-drop accounting, and lock-safe queue draining.)
+  - [x] Async follow-up: revisit `metric_comm_mode=reduce_scatter` support for `scaled_psilora_async` to reduce communication volume at larger world sizes. (Implemented reduce-scatter path with backend-safe fallback and enabled runtime validation path.)
   - [x] Added an explicit before/after profiling report for this optimization pass (toy + HF GLUE, methods `psilora`/`scaled_psilora`) under `output/profile_benchmark/bottleneck6_before/` and `output/profile_benchmark/bottleneck6_after/`.
   - [x] Replace async-in-scaled path with a separate async optimizer family.
     - Added `PSILoraAsyncOptimizer` and `ScaledPSILoraAsyncOptimizer` in `src/psilora/optimizers/async_family.py`.
@@ -74,14 +74,14 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - Updated benchmark matrix to run async variants on toy path and skip HF async variants for now.
   - [x] High-impact follow-up: HF/PEFT async integration for `psilora_async` and `scaled_psilora_async`, including strict single-active-adapter enforcement for PEFT adapter containers, async HF benchmark coverage, and fail-fast checks for unsupported `scaled_psilora_async` runtime modes.
   - [x] High-impact follow-up: implement true no-LoRA-autograd-grad path (custom autograd/module path) so async optimizers avoid computing LoRA parameter grads entirely. (Implemented via custom no-grad bridge modules on toy + HF/PEFT paths, async fail-fast enforcement when the path is requested, and opt-in runtime flag defaulting to `false`.)
-  - [ ] High-impact follow-up: benchmark/report sync vs async parity and throughput on multi-GPU runs.
+  - [x] High-impact follow-up: benchmark/report sync vs async parity and throughput on multi-GPU runs. (Recorded `world_size=2` CUDA run under `output/async_ddp_benchmark/report_ws2_cuda.json`; `psilora_async` vs `psilora` passes strict parity and is `1.347x` faster, while `scaled_psilora_async` vs `scaled_psilora` currently misses parity threshold with `max_rel=5.960e-03`, `max_abs=1.982e-06` and runs at `0.591x` throughput.)
     - [x] Harden `scripts/benchmark_async_ddp.py` into a reproducible benchmark+report harness with strict parity gates (`parity_rel_threshold=1e-4`, `parity_abs_threshold=1e-6`), pair-level `pass` verdicts, top-level `status`/`parity_failed_pairs`, throughput speedup reporting, and non-zero exit on parity failure.
     - [x] Emit a Markdown summary report (`report.md`) alongside JSON output (default sibling to `--output-file`).
     - [x] Add focused unit tests in `tests/test_async_ddp_benchmark.py` for parser validation, parity metrics, threshold gating, status fields, and throughput report-only behavior.
     - [x] Document canonical DDP command + artifact paths in `README.md` under evaluation/profiling.
     - [x] Generate a CPU DDP smoke artifact via `torchrun --standalone --nproc_per_node 2 scripts/benchmark_async_ddp.py --device cpu --warmup-steps 1 --measured-steps 2 --batch-size 16 --in-features 64 --hidden-features 64 --out-features 64 --depth 3 --rank 4 --output-file output/async_ddp_benchmark/report_cpu_ddp_smoke.json`.
-    - [ ] Record a real multi-GPU CUDA run artifact in this repo environment (for example `output/async_ddp_benchmark/report_ws2_cuda.json`) and summarize key parity/throughput results before checking this item.
-  - [ ] Refactor follow-up: adopt base `_iter_layer_records(...)` helper in `psilora_family`/`psilora_proj` and other optimizers for consistent fallback/cache handling.
+    - [x] Record a real multi-GPU CUDA run artifact in this repo environment (for example `output/async_ddp_benchmark/report_ws2_cuda.json`) and summarize key parity/throughput results before checking this item. (Captured at `output/async_ddp_benchmark/report_ws2_cuda.json` with companion `output/async_ddp_benchmark/report.md`.)
+  - [x] Refactor follow-up: adopt base `_iter_layer_records(...)` helper in `psilora_family`/`psilora_proj` and other optimizers for consistent fallback/cache handling. (Implemented for `PSILoraOptimizer` + `PSILoraOptimizerProj` in `src/psilora/optimizers/psilora_family.py`.)
 
 - [x] Remove most legacy adapter naming surfaces (`--use_*`, `oplora`, and `lmbd` aliases) from implementation/test/config paths; keep notebook-side handling only for historical result parsing.
 - [x] Remove python2 stuff like `from __future__ import annotations`.

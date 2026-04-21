@@ -452,11 +452,6 @@ def validate_adapter_flags(training_args):
                 "`--adapter_optimizer scaled_psilora_async` currently requires "
                 "`--scaled_psilora_momentum_mode normal`."
             )
-        if psilora_hparams.metric_comm_mode == "reduce_scatter":
-            raise ValueError(
-                "`--adapter_optimizer scaled_psilora_async` does not yet support "
-                "`--psilora_metric_comm_mode reduce_scatter`."
-            )
 
     if adapter_config.method == "svdlora":
         if not (0.0 <= svdlora_hparams.singular_value_power <= 1.0):

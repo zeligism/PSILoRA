@@ -991,3 +991,24 @@ def test_scaled_psilora_async_unsupported_matrix_fails_fast() -> None:
             max_grad_norm=0.0,
             adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
         )
+
+
+def test_scaled_psilora_async_accepts_reduce_scatter_metric_comm_mode() -> None:
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    optimizer = ScaledPSILoraAsyncOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.05,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.9, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        loss_reduction="mean",
+        metric_comm_mode="reduce_scatter",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+    assert optimizer.param_groups[0]["metric_comm_mode"] == "reduce_scatter"

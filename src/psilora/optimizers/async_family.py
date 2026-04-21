@@ -1,12 +1,14 @@
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
+import math
 import time
 
 import torch
 import torch.distributed as dist
 
 from ..lora_access import list_adapter_names, resolve_adapter_name
-from .common import PSILORA_MODULE_KEY
+from ..utils import low_rank_sum, scaled_low_rank_sum
+from .common import PSILORA_MODULE_KEY, copy_update_and_maybe_shrink_
 from .psilora_family import PSILoraOptimizer
 from .scaled import ScaledPSILoraOptimizer
 
@@ -24,11 +26,21 @@ class _AsyncFactorPacket:
 
 
 class _AsyncLoRABase:
-    def _init_async_runtime(self, *, use_cuda_worker_stream: bool, no_lora_autograd_grads: bool) -> None:
-        self._async_packets: dict[str, list[_AsyncFactorPacket]] = defaultdict(list)
+    def _init_async_runtime(
+        self,
+        *,
+        use_cuda_worker_stream: bool,
+        no_lora_autograd_grads: bool,
+        async_packet_queue_size: int = 8,
+    ) -> None:
+        if async_packet_queue_size < 1:
+            raise ValueError("`async_packet_queue_size` must be >= 1.")
+        self._async_packets: dict[str, deque[_AsyncFactorPacket]] = defaultdict(deque)
         self._async_streams: dict[torch.device, torch.cuda.Stream] = {}
         self._use_cuda_worker_stream = bool(use_cuda_worker_stream)
         self._no_lora_autograd_grads = bool(no_lora_autograd_grads)
+        self._async_packet_queue_size = int(async_packet_queue_size)
+        self._async_packets_dropped = 0
         self._pinned_adapter_by_key: dict[str, str | None] = {}
         self._pin_module_adapters()
         self._lora_grad_cleanup_handles: list[torch.utils.hooks.RemovableHandle] = []
@@ -175,16 +187,6 @@ class _AsyncLoRABase:
             self._async_streams[device] = stream
         return stream
 
-    @staticmethod
-    def _merge_packets_for_step(packets: list[_AsyncFactorPacket]) -> tuple[torch.Tensor, torch.Tensor]:
-        if len(packets) == 1:
-            packet = packets[0]
-            return packet.input, packet.grad_output
-        return (
-            torch.cat([packet.input for packet in packets], dim=0),
-            torch.cat([packet.grad_output for packet in packets], dim=0),
-        )
-
     def _compute_clip_coef_from_packets(self, *, max_grad_norm: float, packets_by_key: dict[str, list[_AsyncFactorPacket]]) -> float:
         total_norm_sq = 0.0
         for packets in packets_by_key.values():
@@ -239,6 +241,54 @@ class _AsyncLoRABase:
             event.record(stream)
         return input_work, grad_output_work, grad_norm_sq, event
 
+    @staticmethod
+    def _packet_gradient_factors(
+        packets: list[_AsyncFactorPacket],
+        *,
+        target_device: torch.device,
+        target_dtype: torch.dtype,
+        input_scale: float = 1.0,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        factors: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for packet in packets:
+            input_factor = packet.input
+            grad_output_factor = packet.grad_output
+            if input_factor.device != target_device or input_factor.dtype != target_dtype:
+                input_factor = input_factor.to(device=target_device, dtype=target_dtype)
+            if grad_output_factor.device != target_device or grad_output_factor.dtype != target_dtype:
+                grad_output_factor = grad_output_factor.to(device=target_device, dtype=target_dtype)
+            if input_scale != 1.0:
+                input_factor = input_factor.mul(input_scale)
+            factors.append((input_factor, grad_output_factor.T))
+        return factors
+
+    @staticmethod
+    def _distributed_sum_via_reduce_scatter(vector: torch.Tensor) -> torch.Tensor:
+        if not (dist.is_initialized() and dist.get_world_size() > 1):
+            return vector
+        world_size = dist.get_world_size()
+        flat = vector.contiguous().view(-1)
+        numel = int(flat.numel())
+        shard_size = int(math.ceil(numel / world_size))
+        padded_numel = shard_size * world_size
+        if padded_numel == numel:
+            padded = flat
+        else:
+            padded = torch.zeros(padded_numel, device=flat.device, dtype=flat.dtype)
+            padded[:numel].copy_(flat)
+        try:
+            shard = torch.empty(shard_size, device=flat.device, dtype=flat.dtype)
+            dist.reduce_scatter_tensor(shard, padded, op=dist.ReduceOp.SUM)
+            gathered = torch.empty_like(padded)
+            dist.all_gather_into_tensor(gathered, shard)
+            reduced_flat = gathered[:numel]
+            return reduced_flat.view_as(vector)
+        except Exception:
+            # Fallback for backends/environments without reduce_scatter_tensor support.
+            reduced = vector.clone()
+            dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
+            return reduced
+
     def _finalize_packet(self, packet: _AsyncFactorPacket, *, device: torch.device) -> None:
         if packet.event is not None and device.type == "cuda":
             torch.cuda.current_stream(device=device).wait_event(packet.event)
@@ -246,12 +296,20 @@ class _AsyncLoRABase:
             handle.wait()
 
     def _gather_ready_packets(self) -> dict[str, list[_AsyncFactorPacket]]:
+        pending_packets: list[tuple[str, str, list[_AsyncFactorPacket]]] = []
+        with self._hook_lock:
+            for name, module in self.lora_modules.items():
+                key = getattr(module, PSILORA_MODULE_KEY, name)
+                packet_queue = self._async_packets.get(key)
+                if not packet_queue:
+                    continue
+                packets = list(packet_queue)
+                packet_queue.clear()
+                pending_packets.append((name, key, packets))
+
         packets_by_key: dict[str, list[_AsyncFactorPacket]] = {}
-        for name, module in self.lora_modules.items():
-            key = getattr(module, PSILORA_MODULE_KEY, name)
-            packets = self._async_packets.pop(key, [])
-            if not packets:
-                continue
+        for name, key, packets in pending_packets:
+            module = self.lora_modules[name]
             weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=name)
             for packet in packets:
                 self._finalize_packet(packet, device=weight_in.device)
@@ -274,9 +332,22 @@ class _AsyncLoRABase:
         if input_tensor is None:
             return
 
-        packet = self._build_async_packet(module=module, key=key, input_tensor=input_tensor, grad_output_tensor=grad_output_tensor)
+        packet = self._build_async_packet(
+            module=module,
+            key=key,
+            input_tensor=input_tensor,
+            grad_output_tensor=grad_output_tensor,
+        )
+        dropped_packet: _AsyncFactorPacket | None = None
         with self._hook_lock:
-            self._async_packets[key].append(packet)
+            packet_queue = self._async_packets[key]
+            if len(packet_queue) >= self._async_packet_queue_size:
+                dropped_packet = packet_queue.popleft()
+                self._async_packets_dropped += 1
+            packet_queue.append(packet)
+        if dropped_packet is not None:
+            weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=key)
+            self._finalize_packet(dropped_packet, device=weight_in.device)
         weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=key)
         weight_in.grad = None
         weight_out.grad = None
@@ -307,6 +378,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         quartic_kernel: str = "none",
         use_cuda_worker_stream: bool = True,
         no_lora_autograd_grads: bool = False,
+        async_packet_queue_size: int = 8,
     ) -> None:
         super().__init__(
             params,
@@ -329,6 +401,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         self._init_async_runtime(
             use_cuda_worker_stream=use_cuda_worker_stream,
             no_lora_autograd_grads=no_lora_autograd_grads,
+            async_packet_queue_size=async_packet_queue_size,
         )
 
     def _build_async_packet(self, *, module, key: str, input_tensor: torch.Tensor, grad_output_tensor: torch.Tensor) -> _AsyncFactorPacket:
@@ -348,6 +421,111 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             batch_size=int(input_work.shape[0]),
             event=event,
         )
+
+    def _subspace_iteration_step_from_packet_factors(
+        self,
+        *,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        grad_factors: list[tuple[torch.Tensor, torch.Tensor]],
+        lr: float,
+        momentum: float,
+        dampening: float,
+    ) -> None:
+        pstate_in = self.state[weight_in]
+        pstate_out = self.state[weight_out]
+        buf_factor_in = pstate_in["momentum_factor"]
+        buf_factor_out = pstate_out["momentum_factor"]
+        prox_reg = (
+            lr * self.defaults["prox_reg"]
+            if self.defaults["scale_prox_reg_with_lr"]
+            else self.defaults["prox_reg"]
+        )
+
+        factors = [(weight_in, weight_out), *grad_factors, (buf_factor_in, buf_factor_out)]
+        coefficients = [1.0]
+        coefficients.extend([-lr * (1.0 - dampening)] * len(grad_factors))
+        coefficients.append(-lr * momentum)
+        weight_in_t, weight_out_t = low_rank_sum(
+            factors=factors,
+            coefficients=coefficients,
+            num_iters=self.defaults["lookahead_iters"],
+            prox_reg=prox_reg,
+        )
+        copy_update_and_maybe_shrink_(
+            weight_in,
+            weight_out,
+            weight_in_t,
+            weight_out_t,
+            self.defaults["quartic_kernel"],
+        )
+
+    def _update_lowrank_momentum_from_packet_factors(
+        self,
+        *,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        grad_factors: list[tuple[torch.Tensor, torch.Tensor]],
+        lr: float,
+        momentum: float,
+        dampening: float,
+    ) -> None:
+        pstate_in = self.state[weight_in]
+        pstate_out = self.state[weight_out]
+        buf_factor_in = pstate_in["momentum_factor"]
+        buf_factor_out = pstate_out["momentum_factor"]
+        prox_reg_momentum = (
+            lr * self.defaults["prox_reg_momentum"]
+            if self.defaults["scale_prox_reg_with_lr"]
+            else self.defaults["prox_reg_momentum"]
+        )
+
+        if not self.defaults["use_momentum_residual"]:
+            factors = [(buf_factor_in, buf_factor_out), *grad_factors]
+            coefficients = [momentum]
+            coefficients.extend([1.0 - dampening] * len(grad_factors))
+            buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+                factors=factors,
+                coefficients=coefficients,
+                num_iters=self.defaults["lookahead_iters"],
+                prox_reg=prox_reg_momentum,
+            )
+            buf_factor_in.copy_(buf_factor_in_next)
+            buf_factor_out.copy_(buf_factor_out_next)
+            return
+
+        res_factor_in = pstate_in["momentum_residual_factor"]
+        res_factor_out = pstate_out["momentum_residual_factor"]
+        factors = [(buf_factor_in, buf_factor_out), *grad_factors, (res_factor_in, res_factor_out)]
+        coefficients = [momentum]
+        coefficients.extend([1.0 - dampening] * len(grad_factors))
+        coefficients.append(1.0)
+        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+            factors=factors,
+            coefficients=coefficients,
+            num_iters=self.defaults["lookahead_iters"],
+            prox_reg=prox_reg_momentum,
+        )
+
+        residual_factors = [
+            (res_factor_in, res_factor_out),
+            (buf_factor_in, buf_factor_out),
+            *grad_factors,
+            (buf_factor_in_next, buf_factor_out_next),
+        ]
+        residual_coefficients = [1.0, momentum]
+        residual_coefficients.extend([1.0] * len(grad_factors))
+        residual_coefficients.append(-1.0)
+        res_factor_in_next, res_factor_out_next = low_rank_sum(
+            factors=residual_factors,
+            coefficients=residual_coefficients,
+            num_iters=self.defaults["lookahead_iters"],
+            prox_reg=prox_reg_momentum,
+        )
+        buf_factor_in.copy_(buf_factor_in_next)
+        buf_factor_out.copy_(buf_factor_out_next)
+        res_factor_in.copy_(res_factor_in_next)
+        res_factor_out.copy_(res_factor_out_next)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -376,34 +554,29 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             if not packets:
                 continue
 
-            input_tensor, grad_output_tensor = self._merge_packets_for_step(packets)
-
             weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=name)
-            input_factor = input_tensor.to(device=weight_in.device, dtype=weight_in.dtype)
-            grad_output_factor = grad_output_tensor.to(device=weight_in.device, dtype=weight_in.dtype)
-            if clip_coef != 1.0:
-                input_factor = input_factor.mul(clip_coef)
-
-            self._init_buffers(weight_in, weight_out)
-            self.subspace_iteration_step(
-                weight_in,
-                weight_out,
-                input_factor,
-                grad_output_factor,
-                lr,
-                momentum=momentum,
-                dampening=dampening,
-                grad_scale=1.0,
+            grad_factors = self._packet_gradient_factors(
+                packets,
+                target_device=weight_in.device,
+                target_dtype=weight_in.dtype,
+                input_scale=clip_coef,
             )
-            self.update_lowrank_momentum(
-                weight_in,
-                weight_out,
-                input_factor,
-                grad_output_factor,
-                lr,
+            self._init_buffers(weight_in, weight_out)
+            self._subspace_iteration_step_from_packet_factors(
+                weight_in=weight_in,
+                weight_out=weight_out,
+                grad_factors=grad_factors,
+                lr=lr,
                 momentum=momentum,
                 dampening=dampening,
-                grad_scale=1.0,
+            )
+            self._update_lowrank_momentum_from_packet_factors(
+                weight_in=weight_in,
+                weight_out=weight_out,
+                grad_factors=grad_factors,
+                lr=lr,
+                momentum=momentum,
+                dampening=dampening,
             )
 
         for _, param in self.other_parameters.items():
@@ -446,6 +619,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         num_tolerated_failed_metric_refreshes: int = 3,
         use_cuda_worker_stream: bool = True,
         no_lora_autograd_grads: bool = False,
+        async_packet_queue_size: int = 8,
     ) -> None:
         super().__init__(
             params,
@@ -479,6 +653,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         self._init_async_runtime(
             use_cuda_worker_stream=use_cuda_worker_stream,
             no_lora_autograd_grads=no_lora_autograd_grads,
+            async_packet_queue_size=async_packet_queue_size,
         )
 
     def _validate_async_supported_config(self) -> None:
@@ -489,10 +664,6 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             raise NotImplementedError("ScaledPSILoraAsyncOptimizer currently supports only `scaled_momentum_mode=normal`.")
         if not bool(group["kfac_metric"]):
             raise NotImplementedError("ScaledPSILoraAsyncOptimizer currently supports only `kfac_metric=True`.")
-        if group.get("metric_comm_mode") == "reduce_scatter":
-            raise NotImplementedError(
-                "ScaledPSILoraAsyncOptimizer does not support `metric_comm_mode=reduce_scatter` yet."
-            )
 
     def _build_async_packet(self, *, module, key: str, input_tensor: torch.Tensor, grad_output_tensor: torch.Tensor) -> _AsyncFactorPacket:
         weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=key)
@@ -508,9 +679,13 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         metric_input_stat = input_work.square().sum(dim=0)
         metric_output_stat = grad_output_work.square().sum(dim=0)
         comm_handles: list[object] = []
-        if dist.is_initialized() and comm_mode in {"auto", "all_reduce"}:
-            comm_handles.append(dist.all_reduce(metric_input_stat, op=dist.ReduceOp.SUM, async_op=True))
-            comm_handles.append(dist.all_reduce(metric_output_stat, op=dist.ReduceOp.SUM, async_op=True))
+        if dist.is_initialized():
+            if comm_mode in {"auto", "all_reduce"}:
+                comm_handles.append(dist.all_reduce(metric_input_stat, op=dist.ReduceOp.SUM, async_op=True))
+                comm_handles.append(dist.all_reduce(metric_output_stat, op=dist.ReduceOp.SUM, async_op=True))
+            elif comm_mode == "reduce_scatter":
+                metric_input_stat = self._distributed_sum_via_reduce_scatter(metric_input_stat)
+                metric_output_stat = self._distributed_sum_via_reduce_scatter(metric_output_stat)
         return _AsyncFactorPacket(
             input=input_work,
             grad_output=grad_output_work,
@@ -573,6 +748,85 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         metric_in.mul_(beta2).add_(input_stat, alpha=(1.0 - beta2) * input_avg_factor * (clip_coef ** 2))
         metric_out.mul_(beta2).add_(output_stat, alpha=(1.0 - beta2) * avg_factor)
 
+    def _update_lowrank_exp_avg_from_packet_factors(
+        self,
+        *,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        grad_factors: list[tuple[torch.Tensor, torch.Tensor]],
+    ) -> None:
+        group = self.param_groups[0]
+        beta1, _ = group["betas"]
+        buf_factor_in = self.state[weight_in]["momentum_factor"]
+        buf_factor_out = self.state[weight_out]["momentum_factor"]
+        prox_reg = (
+            group["lr"] * self.defaults["prox_reg"]
+            if self.defaults["scale_prox_reg_with_lr"]
+            else self.defaults["prox_reg"]
+        )
+        factors = [(buf_factor_in, buf_factor_out), *grad_factors]
+        coefficients = [beta1]
+        coefficients.extend([1.0 - beta1] * len(grad_factors))
+        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+            factors=factors,
+            coefficients=coefficients,
+            num_iters=group["lookahead_iters"],
+            prox_reg=prox_reg,
+            output_dtype=torch.float32 if self._uses_fp32_path(group) else None,
+        )
+        buf_factor_in.copy_(buf_factor_in_next)
+        buf_factor_out.copy_(buf_factor_out_next)
+
+    def _apply_scaled_update_from_packet_factors(
+        self,
+        *,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        grad_factors: list[tuple[torch.Tensor, torch.Tensor]],
+        metric_in: torch.Tensor,
+        metric_out: torch.Tensor,
+        beta1: float,
+        lr_step: float,
+    ) -> None:
+        group = self.param_groups[0]
+        prox_reg = (
+            group["lr"] * self.defaults["prox_reg"]
+            if self.defaults["scale_prox_reg_with_lr"]
+            else self.defaults["prox_reg"]
+        )
+        prox_reg = max(prox_reg, 1e-5)
+
+        buf_factor_in = self.state[weight_in]["momentum_factor"]
+        buf_factor_out = self.state[weight_out]["momentum_factor"]
+        factors = [(weight_in, weight_out), *grad_factors, (buf_factor_in, buf_factor_out)]
+        coefficients = [1.0]
+        coefficients.extend([-lr_step * (1.0 - beta1)] * len(grad_factors))
+        coefficients.append(-lr_step * beta1)
+        weight_in_t, weight_out_t = scaled_low_rank_sum(
+            factors=factors,
+            coefficients=coefficients,
+            metrics=(metric_in, metric_out),
+            num_iters=self.defaults["lookahead_iters"],
+            prox_reg=prox_reg,
+        )
+
+        copy_update_and_maybe_shrink_(
+            weight_in,
+            weight_out,
+            weight_in_t,
+            weight_out_t,
+            metric_in=metric_in,
+            metric_out=metric_out,
+            shrinkage_type=self.defaults["quartic_kernel"],
+            shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
+        )
+        if beta1 > 0.0:
+            self._update_lowrank_exp_avg_from_packet_factors(
+                weight_in=weight_in,
+                weight_out=weight_out,
+                grad_factors=grad_factors,
+            )
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = None
@@ -619,9 +873,12 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
                 clip_coef=clip_coef,
             )
 
-            input_tensor, grad_output_tensor = self._merge_packets_for_step(packets)
-            if clip_coef != 1.0:
-                input_tensor = input_tensor.mul(clip_coef)
+            grad_factors = self._packet_gradient_factors(
+                packets,
+                target_device=weight_in.device,
+                target_dtype=torch.float32,
+                input_scale=clip_coef,
+            )
 
             if use_preconditioner:
                 metric_in, metric_out = self._get_preconditioner_metrics(
@@ -634,11 +891,10 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             self._runtime_stats["metric_time_s"] += float(time.perf_counter() - metric_start)
 
             projection_start = time.perf_counter()
-            self._apply_scaled_update(
+            self._apply_scaled_update_from_packet_factors(
                 weight_in=weight_in,
                 weight_out=weight_out,
-                input=input_tensor,
-                grad_output=grad_output_tensor,
+                grad_factors=grad_factors,
                 metric_in=metric_in,
                 metric_out=metric_out,
                 beta1=beta1,

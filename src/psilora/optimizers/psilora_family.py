@@ -4,9 +4,7 @@ import torch.nn as nn
 from ..utils import _solve, low_rank_sum
 from .base import PSILoraOptimizerBase
 from .common import (
-    PSILORA_MODULE_KEY,
     copy_update_and_maybe_shrink_,
-    logger,
     resolve_prox_reg,
     resolve_rank_budget,
 )
@@ -118,24 +116,11 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             clip_coef = self.clip_grads_(max_grad_norm)
 
         # PSI-LoRA + momentum step
-        for name, module in self.lora_modules.items():
-            # Get (and clear out) input and grad_output
-            key = getattr(module, PSILORA_MODULE_KEY, name)
-            input = self.inputs.pop(key, None)
-            grad_output = self.grad_outputs.pop(key, None)
-            self.is_stale_grad_outputs[key] = True
-
-            weight_in, weight_out = self.get_lora_weights(module)
-
-            if input is None or grad_output is None:
-                self._record_fallback_step()
-                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
-                self.sgd_step_(weight_in, lr)
-                self.sgd_step_(weight_out, lr)
-                continue
-            
-            input = input.to(device=weight_in.device, dtype=weight_in.dtype)
-            grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
+        for record in self._iter_layer_records(lr_step=lr):
+            weight_in = record["weight_in"]
+            weight_out = record["weight_out"]
+            input = record["input"].to(device=weight_in.device, dtype=weight_in.dtype)
+            grad_output = record["grad_output"].to(device=weight_in.device, dtype=weight_in.dtype)
             self._init_buffers(weight_in, weight_out)
 
             # Combined subspace-iteration update is the only supported path.
@@ -314,23 +299,11 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
             clip_coef = self.clip_grads_(max_grad_norm)
 
         # PSI-LoRA + momentum step
-        for name, module in self.lora_modules.items():
-            key = getattr(module, PSILORA_MODULE_KEY, name)
-            input = self.inputs.pop(key, None)
-            grad_output = self.grad_outputs.pop(key, None)
-            self.is_stale_grad_outputs[key] = True
-
-            weight_in, weight_out = self.get_lora_weights(module)
-
-            if input is None or grad_output is None:
-                self._record_fallback_step()
-                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
-                self.sgd_step_(weight_in, lr)
-                self.sgd_step_(weight_out, lr)
-                continue
-
-            input = input.to(device=weight_in.device, dtype=weight_in.dtype)
-            grad_output = grad_output.to(device=weight_in.device, dtype=weight_in.dtype)
+        for record in self._iter_layer_records(lr_step=lr):
+            weight_in = record["weight_in"]
+            weight_out = record["weight_out"]
+            input = record["input"].to(device=weight_in.device, dtype=weight_in.dtype)
+            grad_output = record["grad_output"].to(device=weight_in.device, dtype=weight_in.dtype)
 
             # Preconditioned low-rank gradient descent
             weight_in_t, weight_out_t = low_rank_sum(

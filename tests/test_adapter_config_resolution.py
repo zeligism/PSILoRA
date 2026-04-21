@@ -220,15 +220,14 @@ def test_validate_adapter_flags_enforces_scaled_psilora_async_runtime_constraint
             )
         )
 
-    with pytest.raises(ValueError, match="psilora_metric_comm_mode"):
-        validate_adapter_flags(
-            _make_training_args(
-                adapter_method="lora",
-                adapter_optimizer="scaled_psilora_async",
-                psilora_kfac_metric=True,
-                psilora_metric_comm_mode="reduce_scatter",
-            )
+    validate_adapter_flags(
+        _make_training_args(
+            adapter_method="lora",
+            adapter_optimizer="scaled_psilora_async",
+            psilora_kfac_metric=True,
+            psilora_metric_comm_mode="reduce_scatter",
         )
+    )
 
 
 def test_validate_adapter_flags_rejects_invalid_svdlora_runtime_knobs() -> None:
