@@ -63,6 +63,9 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - trim state size for scaled PSI-LoRA metrics and momentum buffers
     - fuse repeated small ops and avoid needless fp32 round-trips
   - [ ] Check whether hook registration itself is a measurable tax versus computing the needed low-rank statistics directly from LoRA gradients.
+  - [ ] Async follow-up: avoid materializing concatenated factor matrices for multi-packet steps by accumulating equivalent sufficient statistics directly from packets (keeps memory flatter and removes `torch.cat` overhead when gradient accumulation > 1).
+  - [ ] Async follow-up: add a bounded multi-slot packet queue so hook-side packet staging can continue while `step()` consumes previous packets (true overlap of backward and optimizer-side projection).
+  - [ ] Async follow-up: revisit `metric_comm_mode=reduce_scatter` support for `scaled_psilora_async` to reduce communication volume at larger world sizes.
   - [x] Added an explicit before/after profiling report for this optimization pass (toy + HF GLUE, methods `psilora`/`scaled_psilora`) under `output/profile_benchmark/bottleneck6_before/` and `output/profile_benchmark/bottleneck6_after/`.
   - [x] Replace async-in-scaled path with a separate async optimizer family.
     - Added `PSILoraAsyncOptimizer` and `ScaledPSILoraAsyncOptimizer` in `src/psilora/optimizers/async_family.py`.

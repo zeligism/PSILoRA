@@ -175,11 +175,88 @@ class _AsyncLoRABase:
             self._async_streams[device] = stream
         return stream
 
+    @staticmethod
+    def _merge_packets_for_step(packets: list[_AsyncFactorPacket]) -> tuple[torch.Tensor, torch.Tensor]:
+        if len(packets) == 1:
+            packet = packets[0]
+            return packet.input, packet.grad_output
+        return (
+            torch.cat([packet.input for packet in packets], dim=0),
+            torch.cat([packet.grad_output for packet in packets], dim=0),
+        )
+
+    def _compute_clip_coef_from_packets(self, *, max_grad_norm: float, packets_by_key: dict[str, list[_AsyncFactorPacket]]) -> float:
+        total_norm_sq = 0.0
+        for packets in packets_by_key.values():
+            for packet in packets:
+                if torch.is_tensor(packet.grad_norm_sq):
+                    total_norm_sq += float(packet.grad_norm_sq.item())
+                else:
+                    total_norm_sq += float(packet.grad_norm_sq)
+
+        for _, param in self.other_parameters.items():
+            if param.grad is not None:
+                total_norm_sq += float(param.grad.square().sum().item())
+
+        total_norm = total_norm_sq ** 0.5
+        clip_coef = max_grad_norm / (total_norm + 1e-6)
+        return min(clip_coef, 1.0)
+
+    def _scale_other_parameter_grads(self, clip_coef: float) -> None:
+        if clip_coef == 1.0:
+            return
+        for _, param in self.other_parameters.items():
+            if param.grad is not None:
+                param.grad.mul_(clip_coef)
+
+    def _stage_packet_factors(
+        self,
+        *,
+        input_tensor: torch.Tensor,
+        grad_output_tensor: torch.Tensor,
+        target_device: torch.device,
+        stream: torch.cuda.Stream | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.cuda.Event | None]:
+        if stream is None:
+            input_work = input_tensor.to(device=target_device, dtype=torch.float32)
+            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32)
+            grad_norm_sq = (grad_output_work.T @ input_work).square().sum()
+            return input_work, grad_output_work, grad_norm_sq, None
+
+        event = torch.cuda.Event()
+        stream.wait_stream(torch.cuda.current_stream(device=target_device))
+        with torch.cuda.stream(stream):
+            # Always stage dedicated copies on the worker stream to avoid aliasing
+            # source hook tensors and to keep stream ordering explicit.
+            input_work = input_tensor.to(device=target_device, dtype=torch.float32, copy=True)
+            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32, copy=True)
+            grad_norm_sq = (grad_output_work.T @ input_work).square().sum()
+            # Keep source hook tensors alive until worker-stream copies finish.
+            if input_tensor.device.type == "cuda":
+                input_tensor.record_stream(stream)
+            if grad_output_tensor.device.type == "cuda":
+                grad_output_tensor.record_stream(stream)
+            event.record(stream)
+        return input_work, grad_output_work, grad_norm_sq, event
+
     def _finalize_packet(self, packet: _AsyncFactorPacket, *, device: torch.device) -> None:
         if packet.event is not None and device.type == "cuda":
             torch.cuda.current_stream(device=device).wait_event(packet.event)
         for handle in packet.comm_handles:
             handle.wait()
+
+    def _gather_ready_packets(self) -> dict[str, list[_AsyncFactorPacket]]:
+        packets_by_key: dict[str, list[_AsyncFactorPacket]] = {}
+        for name, module in self.lora_modules.items():
+            key = getattr(module, PSILORA_MODULE_KEY, name)
+            packets = self._async_packets.pop(key, [])
+            if not packets:
+                continue
+            weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=name)
+            for packet in packets:
+                self._finalize_packet(packet, device=weight_in.device)
+            packets_by_key[key] = packets
+        return packets_by_key
 
     @torch.no_grad()
     def _save_grad_output(self, module, grad_input, grad_output):
@@ -255,36 +332,15 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         )
 
     def _build_async_packet(self, *, module, key: str, input_tensor: torch.Tensor, grad_output_tensor: torch.Tensor) -> _AsyncFactorPacket:
-        del key
-        weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=self._get_module_key(module))
+        weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=key)
         target_device = weight_in.device
         stream = self._get_worker_stream(target_device)
-
-        if stream is None:
-            input_work = input_tensor.to(device=target_device, dtype=torch.float32)
-            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32)
-            grad_norm_sq = (grad_output_work.T @ input_work).square().sum()
-            return _AsyncFactorPacket(
-                input=input_work,
-                grad_output=grad_output_work,
-                grad_norm_sq=grad_norm_sq,
-                batch_size=int(input_work.shape[0]),
-            )
-
-        event = torch.cuda.Event()
-        stream.wait_stream(torch.cuda.current_stream(device=target_device))
-        with torch.cuda.stream(stream):
-            # Always stage dedicated copies on the worker stream to avoid aliasing
-            # source hook tensors and to keep stream ordering explicit.
-            input_work = input_tensor.to(device=target_device, dtype=torch.float32, copy=True)
-            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32, copy=True)
-            grad_norm_sq = (grad_output_work.T @ input_work).square().sum()
-            # Keep source hook tensors alive until worker-stream copies finish.
-            if input_tensor.device.type == "cuda":
-                input_tensor.record_stream(stream)
-            if grad_output_tensor.device.type == "cuda":
-                grad_output_tensor.record_stream(stream)
-            event.record(stream)
+        input_work, grad_output_work, grad_norm_sq, event = self._stage_packet_factors(
+            input_tensor=input_tensor,
+            grad_output_tensor=grad_output_tensor,
+            target_device=target_device,
+            stream=stream,
+        )
         return _AsyncFactorPacket(
             input=input_work,
             grad_output=grad_output_work,
@@ -292,36 +348,6 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             batch_size=int(input_work.shape[0]),
             event=event,
         )
-
-    def _compute_clip_coef_from_packets(self, *, max_grad_norm: float, packets_by_key: dict[str, list[_AsyncFactorPacket]]) -> float:
-        total_norm_sq = 0.0
-        for packets in packets_by_key.values():
-            for packet in packets:
-                if torch.is_tensor(packet.grad_norm_sq):
-                    total_norm_sq += float(packet.grad_norm_sq.item())
-                else:
-                    total_norm_sq += float(packet.grad_norm_sq)
-
-        for _, param in self.other_parameters.items():
-            if param.grad is not None:
-                total_norm_sq += float(param.grad.square().sum().item())
-
-        total_norm = total_norm_sq ** 0.5
-        clip_coef = max_grad_norm / (total_norm + 1e-6)
-        return min(clip_coef, 1.0)
-
-    def _gather_ready_packets(self) -> dict[str, list[_AsyncFactorPacket]]:
-        packets_by_key: dict[str, list[_AsyncFactorPacket]] = {}
-        for name, module in self.lora_modules.items():
-            key = getattr(module, PSILORA_MODULE_KEY, name)
-            packets = self._async_packets.pop(key, [])
-            if not packets:
-                continue
-            weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=name)
-            for packet in packets:
-                self._finalize_packet(packet, device=weight_in.device)
-            packets_by_key[key] = packets
-        return packets_by_key
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -342,9 +368,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         clip_coef = 1.0
         if max_grad_norm > 0.0:
             clip_coef = self._compute_clip_coef_from_packets(max_grad_norm=max_grad_norm, packets_by_key=packets_by_key)
-            for _, param in self.other_parameters.items():
-                if param.grad is not None:
-                    param.grad.mul_(clip_coef)
+            self._scale_other_parameter_grads(clip_coef)
 
         for name, module in self.lora_modules.items():
             key = getattr(module, PSILORA_MODULE_KEY, name)
@@ -352,8 +376,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             if not packets:
                 continue
 
-            input_tensor = torch.cat([packet.input for packet in packets], dim=0)
-            grad_output_tensor = torch.cat([packet.grad_output for packet in packets], dim=0)
+            input_tensor, grad_output_tensor = self._merge_packets_for_step(packets)
 
             weight_in, weight_out = self._get_pinned_lora_weights(module=module, module_name=name)
             input_factor = input_tensor.to(device=weight_in.device, dtype=weight_in.dtype)
@@ -472,52 +495,22 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             )
 
     def _build_async_packet(self, *, module, key: str, input_tensor: torch.Tensor, grad_output_tensor: torch.Tensor) -> _AsyncFactorPacket:
-        del key
-        weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=self._get_module_key(module))
+        weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=key)
         target_device = weight_in.device
         comm_mode = self.param_groups[0].get("metric_comm_mode", "auto")
         stream = self._get_worker_stream(target_device)
-
-        if stream is None:
-            input_work = input_tensor.to(device=target_device, dtype=torch.float32)
-            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32)
-            grad_norm_sq = (grad_output_work.T @ input_work).square().sum()
-            metric_input_stat = input_work.square().sum(dim=0)
-            metric_output_stat = grad_output_work.square().sum(dim=0)
-            comm_handles: list[object] = []
-            if dist.is_initialized() and comm_mode in {"auto", "all_reduce"}:
-                comm_handles.append(dist.all_reduce(metric_input_stat, op=dist.ReduceOp.SUM, async_op=True))
-                comm_handles.append(dist.all_reduce(metric_output_stat, op=dist.ReduceOp.SUM, async_op=True))
-            return _AsyncFactorPacket(
-                input=input_work,
-                grad_output=grad_output_work,
-                grad_norm_sq=grad_norm_sq,
-                batch_size=int(input_work.shape[0]),
-                metric_input_stat=metric_input_stat,
-                metric_output_stat=metric_output_stat,
-                comm_handles=tuple(comm_handles),
-            )
-
-        event = torch.cuda.Event()
-        stream.wait_stream(torch.cuda.current_stream(device=target_device))
-        with torch.cuda.stream(stream):
-            # Always stage dedicated copies on the worker stream to avoid aliasing
-            # source hook tensors and to keep stream ordering explicit.
-            input_work = input_tensor.to(device=target_device, dtype=torch.float32, copy=True)
-            grad_output_work = grad_output_tensor.to(device=target_device, dtype=torch.float32, copy=True)
-            grad_norm_sq = (grad_output_work.T @ input_work).square().sum()
-            metric_input_stat = input_work.square().sum(dim=0)
-            metric_output_stat = grad_output_work.square().sum(dim=0)
-            comm_handles: list[object] = []
-            if dist.is_initialized() and comm_mode in {"auto", "all_reduce"}:
-                comm_handles.append(dist.all_reduce(metric_input_stat, op=dist.ReduceOp.SUM, async_op=True))
-                comm_handles.append(dist.all_reduce(metric_output_stat, op=dist.ReduceOp.SUM, async_op=True))
-            # Keep source hook tensors alive until worker-stream copies finish.
-            if input_tensor.device.type == "cuda":
-                input_tensor.record_stream(stream)
-            if grad_output_tensor.device.type == "cuda":
-                grad_output_tensor.record_stream(stream)
-            event.record(stream)
+        input_work, grad_output_work, grad_norm_sq, event = self._stage_packet_factors(
+            input_tensor=input_tensor,
+            grad_output_tensor=grad_output_tensor,
+            target_device=target_device,
+            stream=stream,
+        )
+        metric_input_stat = input_work.square().sum(dim=0)
+        metric_output_stat = grad_output_work.square().sum(dim=0)
+        comm_handles: list[object] = []
+        if dist.is_initialized() and comm_mode in {"auto", "all_reduce"}:
+            comm_handles.append(dist.all_reduce(metric_input_stat, op=dist.ReduceOp.SUM, async_op=True))
+            comm_handles.append(dist.all_reduce(metric_output_stat, op=dist.ReduceOp.SUM, async_op=True))
         return _AsyncFactorPacket(
             input=input_work,
             grad_output=grad_output_work,
@@ -528,36 +521,6 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             comm_handles=tuple(comm_handles),
             event=event,
         )
-
-    def _gather_ready_packets(self) -> dict[str, list[_AsyncFactorPacket]]:
-        packets_by_key: dict[str, list[_AsyncFactorPacket]] = {}
-        for name, module in self.lora_modules.items():
-            key = getattr(module, PSILORA_MODULE_KEY, name)
-            packets = self._async_packets.pop(key, [])
-            if not packets:
-                continue
-            weight_in, _ = self._get_pinned_lora_weights(module=module, module_name=name)
-            for packet in packets:
-                self._finalize_packet(packet, device=weight_in.device)
-            packets_by_key[key] = packets
-        return packets_by_key
-
-    def _compute_clip_coef_from_packets(self, *, max_grad_norm: float, packets_by_key: dict[str, list[_AsyncFactorPacket]]) -> float:
-        total_norm_sq = 0.0
-        for packets in packets_by_key.values():
-            for packet in packets:
-                if torch.is_tensor(packet.grad_norm_sq):
-                    total_norm_sq += float(packet.grad_norm_sq.item())
-                else:
-                    total_norm_sq += float(packet.grad_norm_sq)
-
-        for _, param in self.other_parameters.items():
-            if param.grad is not None:
-                total_norm_sq += float(param.grad.square().sum().item())
-
-        total_norm = total_norm_sq ** 0.5
-        clip_coef = max_grad_norm / (total_norm + 1e-6)
-        return min(clip_coef, 1.0)
 
     def _apply_diagonal_metric_packet(
         self,
@@ -573,13 +536,21 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         if group["beta2_warmup"]:
             beta2 = min(beta2, 1 - 1 / (step_val + 1))
 
-        input_stat = torch.zeros_like(self.state[weight_in]["metric"])
-        output_stat = torch.zeros_like(self.state[weight_out]["metric"])
-        batch_size = 0
-        for packet in packets:
-            input_stat.add_(packet.metric_input_stat)
-            output_stat.add_(packet.metric_output_stat)
-            batch_size += int(packet.batch_size)
+        if not packets:
+            return
+        batch_size = sum(int(packet.batch_size) for packet in packets)
+        input_stat = packets[0].metric_input_stat
+        output_stat = packets[0].metric_output_stat
+        if input_stat is None or output_stat is None:
+            raise RuntimeError("Scaled async packet metric stats are required but missing.")
+        if len(packets) > 1:
+            input_stat = input_stat.clone()
+            output_stat = output_stat.clone()
+            for packet in packets[1:]:
+                if packet.metric_input_stat is None or packet.metric_output_stat is None:
+                    raise RuntimeError("Scaled async packet metric stats are required but missing.")
+                input_stat.add_(packet.metric_input_stat)
+                output_stat.add_(packet.metric_output_stat)
 
         if dist.is_initialized():
             world_size = dist.get_world_size()
@@ -625,9 +596,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         clip_coef = 1.0
         if max_grad_norm > 0.0:
             clip_coef = self._compute_clip_coef_from_packets(max_grad_norm=max_grad_norm, packets_by_key=packets_by_key)
-            for _, param in self.other_parameters.items():
-                if param.grad is not None:
-                    param.grad.mul_(clip_coef)
+            self._scale_other_parameter_grads(clip_coef)
 
         perform_amortized = self._should_perform_amortized(group, step_val)
         use_preconditioner = self._should_use_preconditioner(group, step_val)
@@ -650,8 +619,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
                 clip_coef=clip_coef,
             )
 
-            input_tensor = torch.cat([packet.input for packet in packets], dim=0)
-            grad_output_tensor = torch.cat([packet.grad_output for packet in packets], dim=0)
+            input_tensor, grad_output_tensor = self._merge_packets_for_step(packets)
             if clip_coef != 1.0:
                 input_tensor = input_tensor.mul(clip_coef)
 
