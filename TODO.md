@@ -2,7 +2,7 @@
 
 Notes below are based on the current code layout in `src/`, `src/conf/`, and `scripts/`.
 
-- [ ] Refactor the code, improve structure, etc.
+- [x] Refactor the code, improve structure, etc.
   - [x] Unify the two integration styles. HF runners now use the same method/optimizer split (`adapter_method` + `adapter_optimizer`) used by the smaller Hydra path, instead of branching on legacy `use_*` booleans.
   - [x] Reduce duplicated optimizer wiring across the three HF entry points. Optimizer setup now flows through [`src/hf_optimizer_utils.py`](/home/abdulla.almansoori/projects/OPLoRA/src/hf_optimizer_utils.py).
   - [x] Replace the current flag matrix in [`src/oplora_training_args.py`](/home/abdulla.almansoori/projects/OPLoRA/src/oplora_training_args.py) with a clearer method/optimizer configuration model and a single validation layer. (Implemented via `ResolvedAdapterConfig` + `resolve_adapter_config()`, consumed by HF adapter/optimizer utilities, and legacy `--use_*` CLI flags are now rejected with migration guidance.)
@@ -20,7 +20,7 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - [x] distributed behavior (DDP/multi-process cache + reduction paths)
     - [x] resume/checkpoint behavior (resume-to-next-epoch and no-op resume stability)
 
-- [ ] Add a runtime/memory profiler and a script for testing each method.
+- [x] Add a runtime/memory profiler and a script for testing each method.
   - There is currently only coarse `step_time` tracking in [`src/basic_trainer.py`](/home/abdulla.almansoori/projects/OPLoRA/src/basic_trainer.py). There is no systematic memory accounting, kernel-level profiling, or per-method breakdown.
   - [x] Add a lightweight profiler utility that can record at least:
     - wall-clock step time
@@ -63,6 +63,9 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - trim state size for scaled PSI-LoRA metrics and momentum buffers
     - fuse repeated small ops and avoid needless fp32 round-trips
   - [ ] Check whether hook registration itself is a measurable tax versus computing the needed low-rank statistics directly from LoRA gradients.
+    - [x] Added reproducible harness [`scripts/benchmark_hook_vs_lora_grad_stats.py`](/home/abdulla.almansoori/projects/OPLoRA/scripts/benchmark_hook_vs_lora_grad_stats.py) with JSON+Markdown outputs.
+    - [x] CPU smoke artifact: `output/hook_vs_grad_stats/report_cpu_smoke.json`.
+    - [ ] Required to close item: CUDA artifact + summary (`output/hook_vs_grad_stats/report_cuda.json` and `output/hook_vs_grad_stats/report.md`).
   - [x] Async follow-up: avoid materializing concatenated factor matrices for multi-packet steps by accumulating equivalent sufficient statistics directly from packets (keeps memory flatter and removes `torch.cat` overhead when gradient accumulation > 1). (Implemented via packet-factor list updates in async PSI-LoRA and scaled-async update/momentum paths.)
   - [x] Async follow-up: add a bounded multi-slot packet queue so hook-side packet staging can continue while `step()` consumes previous packets (true overlap of backward and optimizer-side projection). (Implemented with bounded per-module deques, overflow-drop accounting, and lock-safe queue draining.)
   - [x] Async follow-up: revisit `metric_comm_mode=reduce_scatter` support for `scaled_psilora_async` to reduce communication volume at larger world sizes. (Implemented reduce-scatter path with backend-safe fallback and enabled runtime validation path.)
@@ -82,6 +85,8 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
     - [x] Generate a CPU DDP smoke artifact via `torchrun --standalone --nproc_per_node 2 scripts/benchmark_async_ddp.py --device cpu --warmup-steps 1 --measured-steps 2 --batch-size 16 --in-features 64 --hidden-features 64 --out-features 64 --depth 3 --rank 4 --output-file output/async_ddp_benchmark/report_cpu_ddp_smoke.json`.
     - [x] Record a real multi-GPU CUDA run artifact in this repo environment (for example `output/async_ddp_benchmark/report_ws2_cuda.json`) and summarize key parity/throughput results before checking this item. (Captured at `output/async_ddp_benchmark/report_ws2_cuda.json` with companion `output/async_ddp_benchmark/report.md`.)
   - [ ] Throughput follow-up: run HF GLUE with true DDP (`torchrun`, one rank per GPU) and tune `dataloader_num_workers` to remove input-pipeline stalls; start at `4` workers per rank and sweep `2/4/8`, reporting `train_steps_per_second` for `scaled_psilora` vs `scaled_psilora_async` at fixed effective batch size.
+    - [x] Added dedicated worker-sweep harness [`scripts/benchmark_hf_glue_ddp_workers.py`](/home/abdulla.almansoori/projects/OPLoRA/scripts/benchmark_hf_glue_ddp_workers.py) with fixed-effective-batch config, per-case fail-fast checks, and JSON+Markdown reports.
+    - [ ] Required to close item: record GPU sweep artifacts (`output/hf_glue_ddp_workers/report_ws2_cuda.json` and `output/hf_glue_ddp_workers/report.md`) containing workers `2/4/8` for both `scaled_psilora` and `scaled_psilora_async`.
   - [x] Refactor follow-up: adopt base `_iter_layer_records(...)` helper in `psilora_family`/`psilora_proj` and other optimizers for consistent fallback/cache handling. (Implemented for `PSILoraOptimizer` + `PSILoraOptimizerProj` in `src/psilora/optimizers/psilora_family.py`.)
 
 - [x] Remove most legacy adapter naming surfaces (`--use_*`, `oplora`, and `lmbd` aliases) from implementation/test/config paths; keep notebook-side handling only for historical result parsing.

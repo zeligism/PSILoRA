@@ -168,6 +168,42 @@ Parity defaults are strict (`--parity-rel-threshold 1e-4`, `--parity-abs-thresho
 
 For HF cases, cache env paths are validated before execution (`HF_HOME`, `HF_DATASETS_CACHE`, `TRANSFORMERS_CACHE`). If a configured path is not writable, the harness fails fast with a clear diagnostic instead of overriding your environment.
 
+Use [`scripts/benchmark_hook_vs_lora_grad_stats.py`](scripts/benchmark_hook_vs_lora_grad_stats.py) to measure hook-factor collection overhead against direct LoRA-grad stats:
+
+```bash
+python scripts/benchmark_hook_vs_lora_grad_stats.py \
+  --device cpu \
+  --output-file output/hook_vs_grad_stats/report_cpu_smoke.json
+
+python scripts/benchmark_hook_vs_lora_grad_stats.py \
+  --device cuda \
+  --output-file output/hook_vs_grad_stats/report_cuda.json
+```
+
+Outputs:
+
+- JSON report: `output/hook_vs_grad_stats/report_*.json`
+- Markdown summary: `output/hook_vs_grad_stats/report.md` (default sibling to `--output-file`)
+
+Use [`scripts/benchmark_hf_glue_ddp_workers.py`](scripts/benchmark_hf_glue_ddp_workers.py) for true-DDP HF GLUE throughput sweeps across dataloader worker counts:
+
+```bash
+python scripts/benchmark_hf_glue_ddp_workers.py \
+  --task-name mnli \
+  --methods scaled_psilora,scaled_psilora_async \
+  --workers 2,4,8 \
+  --nproc-per-node 2 \
+  --per-device-train-batch-size 8 \
+  --gradient-accumulation-steps 1 \
+  --max-steps 50 \
+  --output-file output/hf_glue_ddp_workers/report_ws2_cuda.json
+```
+
+Outputs:
+
+- JSON report: `output/hf_glue_ddp_workers/report_ws2_cuda.json`
+- Markdown summary: `output/hf_glue_ddp_workers/report.md` (default sibling to `--output-file`)
+
 Use [`scripts/run_lm_eval.sh`](scripts/run_lm_eval.sh) to evaluate saved GPT-2 checkpoints or adapters with `lm_eval`.
 
 ```bash

@@ -8,6 +8,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -260,6 +261,12 @@ def parse_args() -> argparse.Namespace:
         )
     )
     parser.add_argument("--output-file", type=Path, default=REPO_ROOT / "output" / "hook_vs_grad_stats" / "report.json")
+    parser.add_argument(
+        "--markdown-output-file",
+        type=Path,
+        default=None,
+        help="Optional markdown summary path. Defaults to sibling `report.md` next to --output-file.",
+    )
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--warmup-steps", type=int, default=10)
     parser.add_argument("--measured-steps", type=int, default=30)
@@ -271,6 +278,66 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     return parser.parse_args()
+
+
+def _default_markdown_output_file(output_file: Path) -> Path:
+    return output_file.with_name("report.md")
+
+
+def _build_markdown_report(report: dict[str, Any]) -> str:
+    hook_mode = report["modes"]["hook_factors"]
+    grad_mode = report["modes"]["lora_grad_stats"]
+    deltas = report["deltas"]
+
+    lines: list[str] = []
+    lines.append("# Hook vs LoRA Grad Stats Benchmark")
+    lines.append("")
+    lines.append("## Run Metadata")
+    lines.append("")
+    lines.append(f"- Status: `{report.get('status', 'ok')}`")
+    lines.append(f"- Command: `{report['command']}`")
+    lines.append(f"- Seed: `{report['seed']}`")
+    lines.append(f"- Device: `{report['config']['device']}`")
+    lines.append(
+        "- Shape: "
+        f"`batch={report['config']['batch_size']}`, "
+        f"`in={report['config']['in_features']}`, "
+        f"`hidden={report['config']['hidden_features']}`, "
+        f"`out={report['config']['out_features']}`, "
+        f"`depth={report['config']['depth']}`, "
+        f"`rank={report['config']['rank']}`"
+    )
+    lines.append(
+        f"- Warmup/Measured Steps: `{report['config']['warmup_steps']}` / `{report['config']['measured_steps']}`"
+    )
+    lines.append("")
+    lines.append("## Mode Results")
+    lines.append("")
+    lines.append("| Mode | Backward Mean (s) | Stats Mean (s) | Step Mean (s) |")
+    lines.append("|---|---:|---:|---:|")
+    lines.append(
+        "| hook_factors | "
+        f"{hook_mode['backward_time_s']['mean']:.6f} | "
+        f"{hook_mode['stats_time_s']['mean']:.6f} | "
+        f"{hook_mode['step_time_s']['mean']:.6f} |"
+    )
+    lines.append(
+        "| lora_grad_stats | "
+        f"{grad_mode['backward_time_s']['mean']:.6f} | "
+        f"{grad_mode['stats_time_s']['mean']:.6f} | "
+        f"{grad_mode['step_time_s']['mean']:.6f} |"
+    )
+    lines.append("")
+    lines.append("## Overheads")
+    lines.append("")
+    lines.append(
+        f"- Backward overhead (hook vs grad): `{deltas['backward_time_overhead_pct_hook_vs_grad']:.2f}%`"
+    )
+    lines.append(
+        f"- Step overhead (hook vs grad): `{deltas['step_time_overhead_pct_hook_vs_grad']:.2f}%`"
+    )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def main() -> int:
@@ -315,6 +382,7 @@ def main() -> int:
 
     report = {
         "benchmark": "hook_vs_lora_grad_stats",
+        "status": "ok",
         "seed": cfg.seed,
         "config": {
             "warmup_steps": cfg.warmup_steps,
@@ -338,8 +406,19 @@ def main() -> int:
         },
     }
 
+    markdown_output_file = (
+        args.markdown_output_file
+        if args.markdown_output_file is not None
+        else _default_markdown_output_file(args.output_file)
+    )
+    report["artifacts"] = {
+        "json": str(args.output_file),
+        "markdown": str(markdown_output_file),
+    }
     args.output_file.parent.mkdir(parents=True, exist_ok=True)
+    markdown_output_file.parent.mkdir(parents=True, exist_ok=True)
     args.output_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    markdown_output_file.write_text(_build_markdown_report(report), encoding="utf-8")
 
     print(
         "Hook-vs-grad stats benchmark complete | "
@@ -347,7 +426,8 @@ def main() -> int:
         f"hook_step_mean={hook_step_mean:.6f}s | "
         f"grad_step_mean={grad_step_mean:.6f}s | "
         f"step_overhead={report['deltas']['step_time_overhead_pct_hook_vs_grad']:.2f}% | "
-        f"report={args.output_file}"
+        f"report={args.output_file} | "
+        f"markdown={markdown_output_file}"
     )
     return 0
 
