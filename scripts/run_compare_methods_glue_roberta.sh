@@ -10,7 +10,7 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0 1)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
-METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "psilora" "psilora_async" "psilora_proj" "scaled_psilora" "scaled_psilora_async" "precond_lora")
+METHODS=("lora" "lora_one" "lora_pro" "full" "svdlora" "psilora" "psilora_proj" "scaled_psilora" "precond_lora")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
