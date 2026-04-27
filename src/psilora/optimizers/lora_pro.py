@@ -54,9 +54,13 @@ class LoRAProOptimizerBase(PSILoraOptimizerBase):
 
     @staticmethod
     def _solve_sylvester(left: torch.Tensor, right: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
-        size = left.shape[0]
-        eye = torch.eye(size, dtype=left.dtype, device=left.device)
-        system = torch.kron(eye, left) + torch.kron(right.T, eye)
+        rows, cols = rhs.shape
+        eye_rows = torch.eye(rows, dtype=left.dtype, device=left.device)
+        eye_cols = torch.eye(cols, dtype=left.dtype, device=left.device)
+        system = torch.kron(left.contiguous(), eye_cols) + torch.kron(
+            eye_rows,
+            right.transpose(-2, -1).contiguous(),
+        )
         rhs_vec = rhs.reshape(-1, 1)
         try:
             solution = torch.linalg.solve(system, rhs_vec)
