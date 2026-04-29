@@ -34,6 +34,9 @@ PSILORA_HPARAM_DEFAULTS = {
     "psilora_beta1": 0.9,
     "psilora_beta2": 0.999,
     "psilora_kfac_metric": False,
+    "psilora_metric_type": "diagonal",
+    "psilora_lowrank_diag_scale": 1.0,
+    "psilora_lowrank_power_mode": "additive",
     "psilora_metric_power": 0.5,
     "psilora_precondition_frequency": 1,
     "psilora_start_preconditioning_step": -1,
@@ -67,6 +70,10 @@ REMOVED_ADAPTER_RUNTIME_FLAGS = {
     ),
     "psilora_rank_mult": (
         "`--psilora_rank_mult` was removed; use `--psilora_rank_multiplier`."
+    ),
+    "psilora_lowrank_metric_update": (
+        "`--psilora_lowrank_metric_update` was removed; scaled PSI-LoRA low-rank metrics now always "
+        "use the LoRSum PSD factor plus diagonal-floor update."
     ),
 }
 
@@ -127,6 +134,9 @@ class ResolvedPSILoRAHyperparams:
     beta1: float
     beta2: float
     kfac_metric: bool
+    metric_type: str
+    lowrank_diag_scale: float
+    lowrank_power_mode: str
     metric_power: float
     rank_multiplier: float
     momentum_rank_multiplier: float
@@ -198,6 +208,27 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         beta2=float(getattr(training_args, "psilora_beta2", PSILORA_HPARAM_DEFAULTS["psilora_beta2"])),
         kfac_metric=bool(
             getattr(training_args, "psilora_kfac_metric", PSILORA_HPARAM_DEFAULTS["psilora_kfac_metric"])
+        ),
+        metric_type=_normalize_choice(
+            getattr(training_args, "psilora_metric_type", PSILORA_HPARAM_DEFAULTS["psilora_metric_type"]),
+            field_name="psilora_metric_type",
+            choices=("diagonal", "dense", "lowrank"),
+        ),
+        lowrank_diag_scale=float(
+            getattr(
+                training_args,
+                "psilora_lowrank_diag_scale",
+                PSILORA_HPARAM_DEFAULTS["psilora_lowrank_diag_scale"],
+            )
+        ),
+        lowrank_power_mode=_normalize_choice(
+            getattr(
+                training_args,
+                "psilora_lowrank_power_mode",
+                PSILORA_HPARAM_DEFAULTS["psilora_lowrank_power_mode"],
+            ),
+            field_name="psilora_lowrank_power_mode",
+            choices=("whitened", "additive"),
         ),
         metric_power=float(
             getattr(training_args, "psilora_metric_power", PSILORA_HPARAM_DEFAULTS["psilora_metric_power"])
@@ -442,7 +473,26 @@ def validate_adapter_flags(training_args):
         0.0 <= psilora_hparams.metric_power <= 1.0
     ):
         raise ValueError("`--psilora_metric_power` must be between 0 and 1 for scaled PSI-LoRA.")
+    if adapter_config.optimizer in {"scaled_psilora", "scaled_psilora_async"}:
+        if psilora_hparams.metric_type not in {"diagonal", "dense", "lowrank"}:
+            raise ValueError("`--psilora_metric_type` must be one of: diagonal, dense, lowrank.")
+        if psilora_hparams.lowrank_diag_scale < 0.0:
+            raise ValueError("`--psilora_lowrank_diag_scale` must be >= 0.")
+        if psilora_hparams.lowrank_power_mode not in {"whitened", "additive"}:
+            raise ValueError("`--psilora_lowrank_power_mode` must be one of: whitened, additive.")
+        if psilora_hparams.metric_type == "lowrank" and not psilora_hparams.kfac_metric:
+            raise ValueError("`--psilora_metric_type lowrank` requires `--psilora_kfac_metric true`.")
+        if (
+            psilora_hparams.metric_type == "lowrank"
+            and psilora_hparams.damping <= 0.0
+            and psilora_hparams.metric_power > 0.0
+        ):
+            raise ValueError("`--psilora_metric_type lowrank` requires positive `--psilora_damping`.")
     if adapter_config.optimizer == "scaled_psilora_async":
+        if psilora_hparams.metric_type != "diagonal":
+            raise ValueError(
+                "`--adapter_optimizer scaled_psilora_async` currently requires `--psilora_metric_type diagonal`."
+            )
         if not psilora_hparams.kfac_metric:
             raise ValueError(
                 "`--adapter_optimizer scaled_psilora_async` currently requires `--psilora_kfac_metric true`."
@@ -563,6 +613,32 @@ class PSILoRATrainingArguments(TrainingArguments):
     )
     psilora_kfac_metric: bool = field(
         default=False, metadata={"help": "Whether to use KFAC metric for scaled PSI-LoRA"}
+    )
+    psilora_metric_type: str = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_metric_type"],
+        metadata={
+            "help": "Scaled PSI-LoRA metric representation: `diagonal`, `dense`, or `lowrank`.",
+            "choices": ("diagonal", "dense", "lowrank"),
+        },
+    )
+    psilora_lowrank_diag_scale: float = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_lowrank_diag_scale"],
+        metadata={
+            "help": (
+                "Multiplier on the exact diagonal EMA floor for scaled PSI-LoRA low-rank metrics. "
+                "Use 1.0 for the stable diagonal floor, or 0.0 for a damping-only ablation."
+            )
+        },
+    )
+    psilora_lowrank_power_mode: str = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_lowrank_power_mode"],
+        metadata={
+            "help": (
+                "Low-rank metric fractional-power approximation: `whitened` uses the diagonal-whitened "
+                "correction, while `additive` uses D^p + (C.T @ C)^p without whitening."
+            ),
+            "choices": ("whitened", "additive"),
+        },
     )
     psilora_metric_power: float = field(
         default=0.5, metadata={"help": "Fractional power for scaled PSI-LoRA metric (0 to 1)"}

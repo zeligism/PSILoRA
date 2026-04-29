@@ -10,7 +10,12 @@ from src.psilora.optimizers import (
     ScaledPSILoraAsyncOptimizer,
     ScaledPSILoraOptimizer,
 )
-from src.psilora.utils import low_rank_sum, scaled_low_rank_sum
+from src.psilora.utils import (
+    DiagLowRankMetricPower,
+    low_rank_sum,
+    row_gram_low_rank_factorization,
+    scaled_low_rank_sum,
+)
 
 
 def _clone_lora_linear(model: LoRALinear) -> LoRALinear:
@@ -804,6 +809,462 @@ def test_scaled_psilora_metric_rank_multiplier_controls_lowrank_metric_rank() ->
     assert metric_out.shape[0] == expected_metric_rank
 
 
+@pytest.mark.parametrize("power_mode", ["whitened", "additive"])
+def test_diag_lowrank_metric_power_zero_factor_matches_diagonal(power_mode: str) -> None:
+    torch.manual_seed(1002)
+    factor = torch.zeros(3, 5)
+    diag = torch.rand(5).add(0.2)
+    rows = torch.randn(4, 5)
+    columns = torch.randn(5, 2)
+    power = 0.5
+
+    metric = DiagLowRankMetricPower(factor, diag=diag, power=power, power_mode=power_mode)
+    diag_power = diag.pow(power)
+
+    assert torch.allclose(metric.mul_right(rows), rows * diag_power.view(1, -1), atol=1e-6, rtol=1e-6)
+    assert torch.allclose(metric.mul_left(columns), diag_power.view(-1, 1) * columns, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(
+        metric.solve_right(rows),
+        rows * diag_power.reciprocal().view(1, -1),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    assert torch.allclose(metric.to_dense(), torch.diag(diag_power), atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("power_mode", ["whitened", "additive"])
+def test_diag_lowrank_metric_power_one_matches_dense_and_woodbury_inverse(power_mode: str) -> None:
+    torch.manual_seed(1003)
+    factor = torch.randn(4, 5)
+    diag = torch.rand(5).add(0.3)
+    rows = torch.randn(3, 5)
+    columns = torch.randn(5, 2)
+
+    metric = DiagLowRankMetricPower(factor, diag=diag, power=1.0, power_mode=power_mode)
+    dense = torch.diag(diag) + factor.T @ factor
+
+    assert torch.allclose(metric.to_dense(), dense, atol=2e-5, rtol=2e-5)
+    assert torch.allclose(metric.mul_right(rows), rows @ dense, atol=2e-5, rtol=2e-5)
+    assert torch.allclose(metric.mul_left(columns), dense @ columns, atol=2e-5, rtol=2e-5)
+    assert torch.allclose(metric.solve_right(rows), torch.linalg.solve(dense, rows.T).T, atol=2e-5, rtol=2e-5)
+    assert torch.allclose(metric.solve_left(columns), torch.linalg.solve(dense, columns), atol=2e-5, rtol=2e-5)
+
+
+def test_diag_lowrank_metric_power_additive_uses_unwhitened_fractional_correction() -> None:
+    torch.manual_seed(1004)
+    factor = torch.randn(3, 5)
+    diag = torch.rand(5).add(0.3)
+    rows = torch.randn(4, 5)
+    power = 0.5
+
+    metric = DiagLowRankMetricPower(factor, diag=diag, power=power, power_mode="additive")
+    eigenvalues, vh, _ = row_gram_low_rank_factorization(factor)
+    expected_dense = torch.diag(diag.pow(power))
+    expected_dense = expected_dense.add((vh.T * eigenvalues.pow(power).view(1, -1)) @ vh)
+
+    assert metric._woodbury_cholesky.numel() > 0
+    assert torch.allclose(metric.to_dense(), expected_dense, atol=2e-5, rtol=2e-5)
+    assert torch.allclose(metric.mul_right(rows), rows @ expected_dense, atol=2e-5, rtol=2e-5)
+    assert torch.allclose(metric.solve_right(rows), torch.linalg.solve(expected_dense, rows.T).T, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("metric_power", [1.0, 0.5, 0.25])
+def test_scaled_psilora_lowrank_metric_powers_stay_finite(metric_power: float) -> None:
+    torch.manual_seed(8181)
+    model = LoRALinear(in_features=6, out_features=5, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=1,
+        prox_reg=1e-2,
+        betas=(0.2, 0.8),
+        damping=0.1,
+        metric_type="lowrank",
+        kfac_metric=True,
+        metric_power=metric_power,
+        metric_rank_multiplier=3.0,
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    batches = [(torch.randn(8, 6), torch.randn(8, 5)) for _ in range(3)]
+    _run_scaled_steps(model=model, optimizer=optimizer, batches=batches)
+
+    state_tensors = [
+        model.lora_A,
+        model.lora_B,
+        optimizer.state[model.lora_A]["metric_A"],
+        optimizer.state[model.lora_A]["metric_B"],
+        optimizer.state[model.lora_B]["metric_A"],
+        optimizer.state[model.lora_B]["metric_B"],
+    ]
+    for tensor in state_tensors:
+        assert torch.isfinite(tensor).all()
+    assert torch.allclose(
+        optimizer.state[model.lora_A]["metric_B"],
+        optimizer.state[model.lora_A]["metric_A"].T,
+        atol=0.0,
+        rtol=0.0,
+    )
+    assert torch.isfinite(optimizer.state[model.lora_A]["metric_diag"]).all()
+    assert torch.isfinite(optimizer.state[model.lora_B]["metric_diag"]).all()
+
+
+@pytest.mark.parametrize("metric_rank_multiplier", [2.0, 4.0])
+def test_scaled_psilora_lowrank_lorsum_glue_like_settings_stay_finite(metric_rank_multiplier: float) -> None:
+    torch.manual_seed(8282)
+    model = LoRALinear(in_features=8, out_features=6, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.2,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.9, 0.99),
+        damping=1e-5,
+        metric_type="lowrank",
+        kfac_metric=True,
+        metric_power=0.5,
+        metric_rank_multiplier=metric_rank_multiplier,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    batches = [(torch.randn(10, 8), torch.randn(10, 6)) for _ in range(4)]
+    _run_scaled_steps(model=model, optimizer=optimizer, batches=batches)
+
+    for tensor in [
+        model.lora_A,
+        model.lora_B,
+        optimizer.state[model.lora_A]["metric_A"],
+        optimizer.state[model.lora_A]["metric_B"],
+        optimizer.state[model.lora_A]["metric_diag"],
+        optimizer.state[model.lora_B]["metric_A"],
+        optimizer.state[model.lora_B]["metric_B"],
+        optimizer.state[model.lora_B]["metric_diag"],
+    ]:
+        assert torch.isfinite(tensor).all()
+
+
+def test_scaled_psilora_lowrank_additive_power_mode_stays_finite() -> None:
+    torch.manual_seed(8293)
+    model = LoRALinear(in_features=8, out_features=6, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.2,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.9, 0.99),
+        damping=1e-5,
+        metric_type="lowrank",
+        lowrank_diag_scale=0.5,
+        lowrank_power_mode="additive",
+        kfac_metric=True,
+        metric_power=0.5,
+        metric_rank_multiplier=2.0,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    batches = [(torch.randn(10, 8), torch.randn(10, 6)) for _ in range(3)]
+    _run_scaled_steps(model=model, optimizer=optimizer, batches=batches)
+
+    for tensor in [
+        model.lora_A,
+        model.lora_B,
+        optimizer.state[model.lora_A]["metric_A"],
+        optimizer.state[model.lora_B]["metric_A"],
+    ]:
+        assert torch.isfinite(tensor).all()
+
+
+def test_scaled_psilora_lowrank_lorsum_diagonal_floor_uses_metric_diag() -> None:
+    torch.manual_seed(8383)
+    model = LoRALinear(in_features=6, out_features=5, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.0, 0.8),
+        damping=1e-5,
+        metric_type="lowrank",
+        kfac_metric=True,
+        metric_power=0.5,
+        metric_rank_multiplier=2.0,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    inputs = torch.randn(9, 6)
+    targets = torch.randn(9, 5)
+    loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+    loss.backward()
+
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+    cached_input = optimizer.inputs[module_key].detach().clone().to(torch.float32)
+    cached_grad_output = optimizer.grad_outputs[module_key].detach().clone().to(torch.float32)
+    optimizer._init_buffers(model.lora_A, model.lora_B)
+    optimizer.update_stats_and_get_preconditioner_metrics(
+        model.lora_A,
+        model.lora_B,
+        cached_input,
+        cached_grad_output,
+    )
+
+    for pstate in [optimizer.state[model.lora_A], optimizer.state[model.lora_B]]:
+        metric_diag = pstate["metric_diag"]
+        lowrank_diag = pstate["metric_A"].square().sum(dim=0)
+        diag_floor = optimizer._lowrank_metric_diag_floor(
+            pstate,
+            damping=1e-5,
+            diag_scale=optimizer.param_groups[0]["lowrank_diag_scale"],
+        )
+        effective_diag = diag_floor + lowrank_diag
+
+        assert torch.allclose(diag_floor, metric_diag + 1e-5, atol=1e-7, rtol=1e-6)
+        assert torch.all(effective_diag >= metric_diag + 1e-5 - 1e-6)
+        assert torch.all(effective_diag[metric_diag > 1e-8] > 1e-5)
+
+
+def test_scaled_psilora_lowrank_diag_scale_controls_metric_diag_term() -> None:
+    torch.manual_seed(8394)
+    model = LoRALinear(in_features=6, out_features=5, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.0, 0.8),
+        damping=1e-5,
+        metric_type="lowrank",
+        lowrank_diag_scale=0.25,
+        kfac_metric=True,
+        metric_power=0.5,
+        metric_rank_multiplier=2.0,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    optimizer._init_buffers(model.lora_A, model.lora_B)
+    pstate = optimizer.state[model.lora_A]
+    pstate["metric_diag"].copy_(torch.linspace(1.0, 2.0, pstate["metric_diag"].numel()))
+
+    scaled_floor = optimizer._lowrank_metric_diag_floor(pstate, damping=1e-5, diag_scale=0.25)
+    damping_only_floor = optimizer._lowrank_metric_diag_floor(pstate, damping=1e-5, diag_scale=0.0)
+
+    assert torch.allclose(scaled_floor, pstate["metric_diag"] * 0.25 + 1e-5, atol=1e-7, rtol=1e-6)
+    assert torch.allclose(damping_only_floor, torch.full_like(pstate["metric_diag"], 1e-5))
+
+
+def test_scaled_psilora_lowrank_lorsum_correction_leaves_zero_initialization() -> None:
+    torch.manual_seed(8395)
+    model = LoRALinear(in_features=6, out_features=5, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.0, 0.8),
+        damping=1e-5,
+        metric_type="lowrank",
+        lowrank_diag_scale=0.0,
+        kfac_metric=True,
+        metric_power=0.5,
+        metric_rank_multiplier=2.0,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    _run_scaled_steps(
+        model=model,
+        optimizer=optimizer,
+        batches=[(torch.randn(9, 6), torch.randn(9, 5))],
+    )
+
+    metric_in_A = optimizer.state[model.lora_A]["metric_A"]
+    metric_out_A = optimizer.state[model.lora_B]["metric_A"]
+    assert torch.count_nonzero(metric_in_A) > 0
+    assert torch.count_nonzero(metric_out_A) > 0
+    assert torch.allclose(optimizer.state[model.lora_A]["metric_B"], metric_in_A.T, atol=0.0, rtol=0.0)
+    assert torch.allclose(optimizer.state[model.lora_B]["metric_B"], metric_out_A.T, atol=0.0, rtol=0.0)
+
+
+def test_scaled_psilora_lowrank_lorsum_initializes_as_diagonal_baseline() -> None:
+    torch.manual_seed(8434)
+    model = LoRALinear(in_features=6, out_features=5, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.9, 0.99),
+        damping=0.1,
+        init_metric_scale=1.0,
+        metric_type="lowrank",
+        kfac_metric=True,
+        metric_power=0.5,
+        metric_rank_multiplier=2.0,
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    optimizer._init_buffers(model.lora_A, model.lora_B)
+    pstate_in = optimizer.state[model.lora_A]
+    pstate_out = optimizer.state[model.lora_B]
+
+    assert torch.count_nonzero(pstate_in["metric_A"]) == 0
+    assert torch.count_nonzero(pstate_out["metric_A"]) == 0
+    assert torch.allclose(pstate_in["metric_diag"], torch.ones_like(pstate_in["metric_diag"]))
+    assert torch.allclose(pstate_out["metric_diag"], torch.ones_like(pstate_out["metric_diag"]))
+
+    metric_in, metric_out = optimizer._get_preconditioner_metrics(
+        model.lora_A,
+        model.lora_B,
+        perform_amortized=True,
+    )
+    rows = torch.randn(3, model.lora_A.shape[1])
+    columns = torch.randn(model.lora_B.shape[0], 2)
+    expected_scale = (1.0 + 0.1) ** 0.5
+    assert torch.allclose(metric_in.mul_right(rows), rows * expected_scale, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(metric_out.mul_left(columns), columns * expected_scale, atol=1e-6, rtol=1e-6)
+
+
+def test_scaled_psilora_lowrank_factor_refresh_obeys_precondition_frequency() -> None:
+    torch.manual_seed(8484)
+    model = LoRALinear(in_features=6, out_features=5, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.2, 0.8),
+        damping=1e-5,
+        metric_type="lowrank",
+        kfac_metric=True,
+        metric_power=0.5,
+        metric_rank_multiplier=2.0,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        precondition_frequency=3,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    batches = [(torch.randn(8, 6), torch.randn(8, 5)) for _ in range(4)]
+    _run_scaled_steps(model=model, optimizer=optimizer, batches=batches[:3])
+    metric_A_after_refresh = optimizer.state[model.lora_A]["metric_A"].clone()
+    metric_diag_after_refresh = optimizer.state[model.lora_A]["metric_diag"].clone()
+
+    _run_scaled_steps(model=model, optimizer=optimizer, batches=batches[3:])
+
+    assert torch.allclose(
+        optimizer.state[model.lora_A]["metric_A"],
+        metric_A_after_refresh,
+        atol=0.0,
+        rtol=0.0,
+    )
+    assert not torch.allclose(
+        optimizer.state[model.lora_A]["metric_diag"],
+        metric_diag_after_refresh,
+        atol=0.0,
+        rtol=0.0,
+    )
+    assert optimizer.get_runtime_metrics()["metric_skipped"] > 0
+
+
+def test_scaled_psilora_lowrank_metric_diag_matches_exact_kfac_diagonal() -> None:
+    torch.manual_seed(9090)
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.0, 0.0),
+        damping=0.1,
+        init_metric_scale=0.0,
+        metric_type="lowrank",
+        kfac_metric=True,
+        metric_power=0.5,
+        metric_rank_multiplier=3.0,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    inputs = torch.randn(7, 5)
+    targets = torch.randn(7, 4)
+    loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+    loss.backward()
+
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+    cached_input = optimizer.inputs[module_key].detach().clone().to(torch.float32)
+    cached_grad_output = optimizer.grad_outputs[module_key].detach().clone().to(torch.float32)
+    optimizer._init_buffers(model.lora_A, model.lora_B)
+    optimizer.update_stats_and_get_preconditioner_metrics(
+        model.lora_A,
+        model.lora_B,
+        cached_input,
+        cached_grad_output,
+    )
+
+    batch_size = cached_input.shape[0]
+    expected_metric_in_diag = cached_input.square().sum(dim=0) / batch_size
+    expected_metric_out_diag = cached_grad_output.square().sum(dim=0) * batch_size
+    metric_in_A = optimizer.state[model.lora_A]["metric_A"]
+    metric_out_A = optimizer.state[model.lora_B]["metric_A"]
+
+    assert torch.allclose(
+        optimizer.state[model.lora_A]["metric_diag"],
+        expected_metric_in_diag,
+        atol=2e-5,
+        rtol=2e-5,
+    )
+    assert torch.allclose(
+        optimizer.state[model.lora_B]["metric_diag"],
+        expected_metric_out_diag,
+        atol=2e-5,
+        rtol=2e-5,
+    )
+    assert torch.isfinite(metric_in_A).all()
+    assert torch.isfinite(metric_out_A).all()
+    assert torch.allclose(optimizer.state[model.lora_A]["metric_B"], metric_in_A.T, atol=0.0, rtol=0.0)
+    assert torch.allclose(optimizer.state[model.lora_B]["metric_B"], metric_out_A.T, atol=0.0, rtol=0.0)
+
+
+def test_scaled_psilora_lowrank_rejects_unsupported_metric_settings() -> None:
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    with pytest.raises(NotImplementedError, match="kfac_metric=True"):
+        ScaledPSILoraOptimizer(
+            model.parameters(),
+            model_context=model,
+            metric_type="lowrank",
+            kfac_metric=False,
+        )
+    with pytest.raises(ValueError, match="positive `damping`"):
+        ScaledPSILoraOptimizer(
+            model.parameters(),
+            model_context=model,
+            metric_type="lowrank",
+            kfac_metric=True,
+            damping=0.0,
+            metric_power=0.5,
+        )
+
+
 def test_scaled_psilora_precondition_cadence_refreshes_on_schedule() -> None:
     torch.manual_seed(7)
     model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
@@ -973,7 +1434,8 @@ def test_scaled_psilora_async_matches_sync_reference_on_fixed_seed() -> None:
     assert (delta_out / ref_out).item() < 0.5 or delta_out.item() < 2e-3
 
 
-def test_scaled_psilora_async_unsupported_matrix_fails_fast() -> None:
+@pytest.mark.parametrize("metric_type", ["dense", "lowrank"])
+def test_scaled_psilora_async_unsupported_matrix_fails_fast(metric_type: str) -> None:
     model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
     with pytest.raises(NotImplementedError, match="metric_type=diagonal"):
         ScaledPSILoraAsyncOptimizer(
@@ -984,7 +1446,7 @@ def test_scaled_psilora_async_unsupported_matrix_fails_fast() -> None:
             prox_reg=1e-2,
             betas=(0.9, 0.99),
             damping=1e-5,
-            metric_type="dense",
+            metric_type=metric_type,
             kfac_metric=True,
             metric_power=0.5,
             loss_reduction="mean",

@@ -42,6 +42,12 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
             "3.5",
             "--psilora_metric_rank_multiplier",
             "4.5",
+            "--psilora_metric_type",
+            "lowrank",
+            "--psilora_lowrank_diag_scale",
+            "0.25",
+            "--psilora_lowrank_power_mode",
+            "additive",
             "--scaled_psilora_momentum_mode",
             "fista",
             "--psilora_scale_prox_reg_with_lr",
@@ -55,6 +61,9 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
     assert args.psilora_rank_multiplier == 2.5
     assert args.psilora_momentum_rank_multiplier == 3.5
     assert args.psilora_metric_rank_multiplier == 4.5
+    assert args.psilora_metric_type == "lowrank"
+    assert args.psilora_lowrank_diag_scale == 0.25
+    assert args.psilora_lowrank_power_mode == "additive"
     assert args.scaled_psilora_momentum_mode == "fista"
     assert args.psilora_scale_prox_reg_with_lr is False
     assert args.lora_pro_eps == 1e-7
@@ -97,12 +106,19 @@ def test_resolve_psilora_hyperparams_prefers_dedicated_rank_multiplier_overrides
             "6.0",
             "--psilora_metric_rank_multiplier",
             "7.0",
+            "--psilora_metric_type",
+            "dense",
+            "--psilora_lowrank_diag_scale",
+            "0.5",
         ]
     )
     resolved = resolve_psilora_hyperparams(args)
     assert resolved.rank_multiplier == 2.0
     assert resolved.momentum_rank_multiplier == 6.0
     assert resolved.metric_rank_multiplier == 7.0
+    assert resolved.metric_type == "dense"
+    assert resolved.lowrank_diag_scale == 0.5
+    assert resolved.lowrank_power_mode == "additive"
 
 
 def test_psilora_training_args_reject_removed_prox_alias() -> None:
@@ -122,6 +138,11 @@ def test_psilora_training_args_reject_removed_prox_alias() -> None:
 def test_psilora_training_args_reject_removed_rank_mult_alias() -> None:
     with pytest.raises(ValueError, match="psilora_rank_mult"):
         reject_legacy_adapter_cli_flags(["--psilora_rank_mult=3.0"])
+
+
+def test_psilora_training_args_reject_removed_lowrank_metric_update_flag() -> None:
+    with pytest.raises(ValueError, match="psilora_lowrank_metric_update"):
+        reject_legacy_adapter_cli_flags(["--psilora_lowrank_metric_update=unused"])
 
 
 def test_psilora_training_args_accept_svdlora_projection_runtime_knobs() -> None:

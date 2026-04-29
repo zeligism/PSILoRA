@@ -38,6 +38,9 @@ def _make_training_args(**overrides):
         psilora_beta1=0.9,
         psilora_beta2=0.999,
         psilora_kfac_metric=False,
+        psilora_metric_type="diagonal",
+        psilora_lowrank_diag_scale=1.0,
+        psilora_lowrank_power_mode="additive",
         psilora_metric_power=0.5,
         psilora_rank_multiplier=1.0,
         psilora_momentum_rank_multiplier=None,
@@ -141,6 +144,9 @@ def test_scaled_psilora_kwargs_use_params_and_model_context() -> None:
     assert optimizer_kwargs["prox_reg"] == pytest.approx(args.psilora_prox_reg)
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
     assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
+    assert optimizer_kwargs["metric_type"] == "diagonal"
+    assert optimizer_kwargs["lowrank_diag_scale"] == pytest.approx(1.0)
+    assert optimizer_kwargs["lowrank_power_mode"] == "additive"
     assert "rank_multiplier" not in optimizer_kwargs
     assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
     assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
@@ -212,6 +218,10 @@ def test_scaled_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
         optim="sgd",
         psilora_prox_reg=3e-2,
         psilora_rank_multiplier=2.0,
+        psilora_metric_type="lowrank",
+        psilora_lowrank_diag_scale=0.25,
+        psilora_lowrank_power_mode="additive",
+        psilora_kfac_metric=True,
         psilora_scale_prox_reg_with_lr=False,
     )
     model = torch.nn.Linear(4, 3)
@@ -221,6 +231,9 @@ def test_scaled_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
     assert optimizer_kwargs["prox_reg"] == pytest.approx(3e-2)
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(2.0)
     assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(2.0)
+    assert optimizer_kwargs["metric_type"] == "lowrank"
+    assert optimizer_kwargs["lowrank_diag_scale"] == pytest.approx(0.25)
+    assert optimizer_kwargs["lowrank_power_mode"] == "additive"
     assert optimizer_kwargs["scale_prox_reg_with_lr"] is False
 
 
@@ -280,6 +293,8 @@ def test_hf_async_psilora_variants_build_supported_optimizer_kwargs(
     else:
         assert optimizer_kwargs["no_lora_autograd_grads"] is True
         assert optimizer_kwargs["metric_type"] == "diagonal"
+        assert optimizer_kwargs["lowrank_diag_scale"] == pytest.approx(1.0)
+        assert optimizer_kwargs["lowrank_power_mode"] == "additive"
         assert optimizer_kwargs["kfac_metric"] is True
         assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
 

@@ -194,6 +194,62 @@ def _scaled_metric_reduce_worker(rank: int, world_size: int, init_file: str, out
     dist.destroy_process_group()
 
 
+def _scaled_lowrank_metric_reduce_worker(rank: int, world_size: int, init_file: str, output_dir: str) -> None:
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    torch.manual_seed(29)
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.05,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.0, 0.0),
+        damping=1e-3,
+        init_metric_scale=0.0,
+        metric_type="lowrank",
+        kfac_metric=True,
+        metric_power=1.0,
+        metric_rank_multiplier=2.0,
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    inputs = torch.randn(6, 4) + float(rank)
+    loss = model(inputs).pow(2).mean()
+    loss.backward()
+
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+    cached_input = optimizer.inputs[module_key].detach().to(torch.float32)
+    cached_grad_output = optimizer.grad_outputs[module_key].detach().to(torch.float32)
+    local_metric_in = cached_input.T @ cached_input / cached_input.shape[0]
+    local_metric_out = cached_grad_output.T @ cached_grad_output * cached_input.shape[0]
+
+    optimizer.step()
+
+    metric_in_A = optimizer.state[model.lora_A]["metric_A"].detach().cpu()
+    metric_out_A = optimizer.state[model.lora_B]["metric_A"].detach().cpu()
+    payload = {
+        "local_metric_in": local_metric_in.cpu(),
+        "local_metric_out": local_metric_out.cpu(),
+        "fallback_step_count": optimizer.fallback_step_count,
+        "metric_in_correction": metric_in_A.T @ metric_in_A,
+        "metric_out_correction": metric_out_A.T @ metric_out_A,
+        "metric_in_diag": optimizer.state[model.lora_A]["metric_diag"].detach().cpu(),
+        "metric_out_diag": optimizer.state[model.lora_B]["metric_diag"].detach().cpu(),
+    }
+    torch.save(payload, Path(output_dir) / f"rank_{rank}.pt")
+    dist.destroy_process_group()
+
+
 def _build_tiny_local_clm_assets(root: Path) -> tuple[Path, Path, Path]:
     pytest.importorskip("transformers")
     pytest.importorskip("tokenizers")
@@ -303,6 +359,37 @@ def test_scaled_psilora_metric_reduction_matches_across_ranks(tmp_path: Path) ->
     assert rank1["fallback_step_count"] == 0
     assert torch.allclose(rank0["metric_in"], rank1["metric_in"], atol=1e-6, rtol=0.0)
     assert torch.allclose(rank0["metric_out"], rank1["metric_out"], atol=1e-6, rtol=0.0)
+
+
+def test_scaled_psilora_lowrank_metric_reduction_matches_across_ranks(tmp_path: Path) -> None:
+    _require_gloo()
+
+    init_file = tmp_path / "scaled_lowrank_init"
+    init_file.touch()
+    output_dir = tmp_path / "scaled_lowrank_reduce"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    _run_distributed_worker(
+        _scaled_lowrank_metric_reduce_worker,
+        world_size=2,
+        init_file=init_file,
+        output_dir=output_dir,
+    )
+
+    rank0 = torch.load(output_dir / "rank_0.pt", map_location="cpu")
+    rank1 = torch.load(output_dir / "rank_1.pt", map_location="cpu")
+    expected_metric_in = (rank0["local_metric_in"] + rank1["local_metric_in"]) / 2.0
+    expected_metric_out = (rank0["local_metric_out"] + rank1["local_metric_out"]) / 2.0
+
+    assert not torch.allclose(rank0["local_metric_in"], rank1["local_metric_in"], atol=1e-6, rtol=0.0)
+    assert rank0["fallback_step_count"] == 0
+    assert rank1["fallback_step_count"] == 0
+    assert torch.allclose(rank0["metric_in_correction"], rank1["metric_in_correction"], atol=2e-5, rtol=2e-5)
+    assert torch.allclose(rank0["metric_out_correction"], rank1["metric_out_correction"], atol=2e-5, rtol=2e-5)
+    assert torch.allclose(rank0["metric_in_diag"], rank1["metric_in_diag"], atol=2e-5, rtol=2e-5)
+    assert torch.allclose(rank0["metric_out_diag"], rank1["metric_out_diag"], atol=2e-5, rtol=2e-5)
+    assert torch.allclose(rank0["metric_in_diag"], expected_metric_in.diag(), atol=2e-5, rtol=2e-5)
+    assert torch.allclose(rank0["metric_out_diag"], expected_metric_out.diag(), atol=2e-5, rtol=2e-5)
 
 
 def test_hf_clm_scaled_psilora_ddp_smoke(tmp_path: Path) -> None:

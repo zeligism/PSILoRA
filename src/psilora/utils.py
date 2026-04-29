@@ -54,6 +54,247 @@ def _solve_sqrt(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     return _solve(sqrtm_newton_schulz(A), B)
 
 
+def row_gram_low_rank_factorization(
+    factor: torch.Tensor,
+    *,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return eigenvalues, right singular vectors, and compressed rows via small row Gram.
+
+    For a row factor ``F`` with shape ``(rows, dim)``, this computes the
+    nonzero spectral components of ``F.T @ F`` without running an SVD on
+    ``F``. The returned compressed rows equal ``diag(S) @ Vh`` from the SVD
+    of ``F`` and can be truncated directly.
+    """
+    if factor.ndim != 2:
+        raise ValueError(f"`factor` must be 2D, got shape {tuple(factor.shape)}.")
+    if factor.numel() == 0:
+        empty_values = torch.empty(0, device=factor.device, dtype=factor.dtype)
+        empty_vh = torch.empty(0, factor.shape[1], device=factor.device, dtype=factor.dtype)
+        return empty_values, empty_vh, empty_vh
+
+    factor = _to_dtype(factor)
+    row_gram = factor @ factor.T
+    row_gram = 0.5 * (row_gram + row_gram.T)
+    eigenvalues, row_basis = torch.linalg.eigh(row_gram)
+    order = torch.argsort(eigenvalues, descending=True)
+    eigenvalues = eigenvalues[order].clamp_min(0.0)
+    row_basis = row_basis[:, order]
+    keep = eigenvalues > eps
+    if not bool(keep.any()):
+        empty_values = torch.empty(0, device=factor.device, dtype=factor.dtype)
+        empty_vh = torch.empty(0, factor.shape[1], device=factor.device, dtype=factor.dtype)
+        return empty_values, empty_vh, empty_vh
+
+    eigenvalues = eigenvalues[keep]
+    row_basis = row_basis[:, keep]
+    compressed_rows = row_basis.T @ factor
+    singular_values = eigenvalues.sqrt().clamp_min(eps ** 0.5)
+    vh = compressed_rows / singular_values.view(-1, 1)
+    return eigenvalues, vh, compressed_rows
+
+
+class DiagLowRankMetricPower:
+    """Diagonal-floor plus low-rank metric power without dense materialization.
+
+    ``power_mode="whitened"`` represents the approximate
+    transformed metric ``D ** (p/2) @ (I + Z.T @ Z) ** p @ D ** (p/2)``,
+    where ``Z = C @ D ** (-1/2)`` and the raw metric is ``D + C.T @ C``.
+    The default ``power_mode="additive"`` uses the non-whitened approximation
+    ``D ** p + (C.T @ C) ** p`` with a Woodbury inverse.
+    """
+
+    POWER_MODES = ("whitened", "additive")
+
+    def __init__(
+        self,
+        factor: torch.Tensor,
+        *,
+        diag: torch.Tensor,
+        power: float,
+        power_mode: str = "additive",
+        eps: float = 1e-12,
+    ) -> None:
+        if factor.ndim != 2:
+            raise ValueError(f"`factor` must be 2D, got shape {tuple(factor.shape)}.")
+        if diag.ndim != 1:
+            raise ValueError(f"`diag` must be 1D, got shape {tuple(diag.shape)}.")
+        if factor.shape[1] != diag.shape[0]:
+            raise ValueError(
+                f"Metric dimension mismatch: factor dim {factor.shape[1]} vs diag dim {diag.shape[0]}."
+            )
+        if not (0.0 <= float(power) <= 1.0):
+            raise ValueError(f"`power` must be between 0 and 1, got {power}.")
+        if power_mode not in self.POWER_MODES:
+            raise ValueError(f"`power_mode` must be one of {self.POWER_MODES}, got {power_mode!r}.")
+
+        self.factor = _to_dtype(factor.detach()).clone().contiguous()
+        self.diag = _to_dtype(diag.detach()).clone().contiguous()
+        self.power = float(power)
+        self.power_mode = str(power_mode)
+        self.eps = float(eps)
+        self.dimension = int(self.diag.shape[0])
+
+        if self.power > 0.0 and bool((self.diag <= 0.0).any()):
+            raise ValueError("Diagonal-floor low-rank metric powers require positive diagonal entries.")
+
+        if self.power == 0.0:
+            diag_ones = torch.ones_like(self.diag)
+            self._diag_half = diag_ones
+            self._diag_inv_half = diag_ones
+            self._diag_power = diag_ones
+            self._diag_inv_power = diag_ones
+        else:
+            half_power = 0.5 * self.power
+            self._diag_half = self.diag.pow(half_power)
+            self._diag_inv_half = self.diag.pow(-half_power)
+            self._diag_power = self.diag.pow(self.power)
+            self._diag_inv_power = self.diag.pow(-self.power)
+
+        if self.power == 0.0 or self.factor.numel() == 0:
+            self._eigenvalues = torch.empty(0, device=self.diag.device, dtype=self.diag.dtype)
+            self._vh = torch.empty(0, self.dimension, device=self.diag.device, dtype=self.diag.dtype)
+        else:
+            if self.power_mode == "whitened":
+                spectral_factor = self.factor * self.diag.rsqrt().view(1, -1)
+            else:
+                spectral_factor = self.factor
+            self._eigenvalues, self._vh, _ = row_gram_low_rank_factorization(
+                spectral_factor,
+                eps=self.eps,
+            )
+
+        self._correction = self._correction_terms(inverse=False)
+        self._inv_correction = self._correction_terms(inverse=True)
+        self._woodbury_matrix = self._build_woodbury_matrix()
+        self._woodbury_cholesky = self._factor_woodbury_matrix()
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.dimension, self.dimension)
+
+    @property
+    def ndim(self) -> int:
+        return 2
+
+    @property
+    def device(self) -> torch.device:
+        return self.diag.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.diag.dtype
+
+    def _correction_terms(self, *, inverse: bool) -> torch.Tensor:
+        if self.power == 0.0 or self._eigenvalues.numel() == 0:
+            return torch.empty(0, device=self.diag.device, dtype=self.diag.dtype)
+        if self.power_mode == "whitened":
+            exponent = -self.power if inverse else self.power
+            return self._eigenvalues.add(1.0).pow(exponent).sub(1.0)
+        if inverse:
+            return torch.empty(0, device=self.diag.device, dtype=self.diag.dtype)
+        return self._eigenvalues.pow(self.power)
+
+    def _build_woodbury_matrix(self) -> torch.Tensor:
+        if self.power_mode != "additive" or self.power == 0.0 or self._eigenvalues.numel() == 0:
+            return torch.empty(0, 0, device=self.diag.device, dtype=self.diag.dtype)
+        lowrank_power_inv = self._eigenvalues.pow(-self.power)
+        middle = torch.diag(lowrank_power_inv)
+        middle = middle.add((self._vh * self._diag_inv_power.view(1, -1)) @ self._vh.T)
+        return middle
+
+    def _factor_woodbury_matrix(self, eps: float = 1e-6) -> torch.Tensor:
+        if self._woodbury_matrix.numel() == 0:
+            return torch.empty(0, 0, device=self.diag.device, dtype=self.diag.dtype)
+        I = torch.eye(
+            self._woodbury_matrix.shape[0],
+            device=self.diag.device,
+            dtype=self.diag.dtype,
+        )
+        chol, info = torch.linalg.cholesky_ex(self._woodbury_matrix + I.mul(eps))
+        if int(info) == 0:
+            return chol
+        return torch.empty(0, 0, device=self.diag.device, dtype=self.diag.dtype)
+
+    def _solve_woodbury(self, rhs: torch.Tensor) -> torch.Tensor:
+        if self._woodbury_cholesky.numel() > 0:
+            return torch.cholesky_solve(rhs, self._woodbury_cholesky)
+        return _solve(self._woodbury_matrix, rhs)
+
+    def _apply_whitened_rows(self, rows: torch.Tensor, correction: torch.Tensor) -> torch.Tensor:
+        if correction.numel() == 0:
+            return rows
+        projected = rows @ self._vh.T
+        return rows.add((projected * correction.view(1, -1)) @ self._vh)
+
+    def _apply_to_rows(self, rows: torch.Tensor, *, inverse: bool) -> torch.Tensor:
+        if rows.shape[-1] != self.dimension:
+            raise ValueError(
+                f"Metric dimension mismatch: expected trailing dim {self.dimension}, got {rows.shape[-1]}."
+            )
+        if self.power == 0.0:
+            return rows
+
+        if self.power_mode == "additive":
+            return self._apply_additive_to_rows(rows, inverse=inverse)
+
+        scale = self._diag_inv_half if inverse else self._diag_half
+        correction = self._inv_correction if inverse else self._correction
+        out = rows * scale.view(1, -1)
+        out = self._apply_whitened_rows(out, correction)
+        return out * scale.view(1, -1)
+
+    def _apply_additive_to_rows(self, rows: torch.Tensor, *, inverse: bool) -> torch.Tensor:
+        if not inverse:
+            out = rows * self._diag_power.view(1, -1)
+            if self._correction.numel() == 0:
+                return out
+            projected = rows @ self._vh.T
+            return out.add((projected * self._correction.view(1, -1)) @ self._vh)
+
+        out = rows * self._diag_inv_power.view(1, -1)
+        if self._woodbury_matrix.numel() == 0:
+            return out
+        projected = out @ self._vh.T
+        middle_solve = self._solve_woodbury(projected.T).T
+        correction = (middle_solve @ self._vh) * self._diag_inv_power.view(1, -1)
+        return out.sub(correction)
+
+    def mul_right(self, rows: torch.Tensor) -> torch.Tensor:
+        """Return ``rows @ metric``."""
+        return self._apply_to_rows(rows, inverse=False)
+
+    def solve_right(self, rows: torch.Tensor) -> torch.Tensor:
+        """Return ``rows @ metric^{-1}``."""
+        return self._apply_to_rows(rows, inverse=True)
+
+    def mul_left(self, columns: torch.Tensor) -> torch.Tensor:
+        """Return ``metric @ columns``."""
+        return self.mul_right(columns.T).T
+
+    def solve_left(self, columns: torch.Tensor) -> torch.Tensor:
+        """Return ``metric^{-1} @ columns``."""
+        return self.solve_right(columns.T).T
+
+    def to_dense(self) -> torch.Tensor:
+        """Materialize the transformed metric for tests/debug paths."""
+        eye = torch.eye(self.dimension, device=self.diag.device, dtype=self.diag.dtype)
+        if self.power == 0.0:
+            return eye
+        if self.power_mode == "additive":
+            dense = torch.diag(self._diag_power)
+            if self._correction.numel() == 0:
+                return dense
+            return dense.add((self._vh.T * self._correction.view(1, -1)) @ self._vh)
+        core = eye
+        if self._correction.numel() > 0:
+            core = core.add((self._vh.T * self._correction.view(1, -1)) @ self._vh)
+        return (self._diag_half.view(-1, 1) * core) * self._diag_half.view(1, -1)
+
+
+MetricLike = torch.Tensor | DiagLowRankMetricPower
+
+
 # @torch.jit.script
 def sqrtm_newton_schulz(A: torch.Tensor, num_iters: int = 6, eps: float = 1e-6) -> torch.Tensor:
     # return naive_sqrtm(A)  # for debugging
@@ -206,11 +447,49 @@ def low_rank_sum(
         return weight_in_t.to(dtype=weight_in_dtype), weight_out_t.to(dtype=weight_out_dtype)
     return weight_in_t.to(dtype=output_dtype), weight_out_t.to(dtype=output_dtype)
 
+def _prepare_metric(metric: MetricLike) -> MetricLike:
+    if isinstance(metric, DiagLowRankMetricPower):
+        return metric
+    return _to_dtype(metric)
+
+
+def _metric_solve_right(metric: MetricLike, rows: torch.Tensor) -> torch.Tensor:
+    if isinstance(metric, DiagLowRankMetricPower):
+        return metric.solve_right(rows)
+    if metric.ndim == 1:
+        return rows * metric.reciprocal().view(1, -1)
+    return _solve(metric, rows.T).T
+
+
+def _metric_solve_left(metric: MetricLike, columns: torch.Tensor) -> torch.Tensor:
+    if isinstance(metric, DiagLowRankMetricPower):
+        return metric.solve_left(columns)
+    if metric.ndim == 1:
+        return metric.reciprocal().view(-1, 1) * columns
+    return _solve(metric, columns)
+
+
+def _metric_mul_right(metric: MetricLike, rows: torch.Tensor) -> torch.Tensor:
+    if isinstance(metric, DiagLowRankMetricPower):
+        return metric.mul_right(rows)
+    if metric.ndim == 1:
+        return rows * metric.view(1, -1)
+    return rows @ metric
+
+
+def _metric_mul_left(metric: MetricLike, columns: torch.Tensor) -> torch.Tensor:
+    if isinstance(metric, DiagLowRankMetricPower):
+        return metric.mul_left(columns)
+    if metric.ndim == 1:
+        return metric.view(-1, 1) * columns
+    return metric @ columns
+
+
 # @torch.jit.script
 def scaled_low_rank_sum(
     factors: list[tuple[torch.Tensor, torch.Tensor]],
     coefficients: list[float],
-    metrics: tuple[torch.Tensor, torch.Tensor],
+    metrics: tuple[MetricLike, MetricLike],
     start_turn: str = "in",
     num_iters: int = 1,
     prox_reg: float = 0.0,
@@ -233,7 +512,7 @@ def scaled_low_rank_sum(
     device = weight_in.device
 
     factors = [(_to_dtype(f_in), _to_dtype(f_out)) for f_in, f_out in factors]
-    metrics = (_to_dtype(metrics[0]), _to_dtype(metrics[1]))
+    metrics = (_prepare_metric(metrics[0]), _prepare_metric(metrics[1]))
 
     if num_iters == 0:
         num_iters = 1
@@ -249,23 +528,14 @@ def scaled_low_rank_sum(
     eye_r = torch.eye(weight_in_t.shape[0], device=device, dtype=weight_in_t.dtype)
     metric_in, metric_out = metrics
 
-    # Precompute preconditioned and scaled factors
-    if metric_in.ndim == 1:
-        pfactors = [
-            (
-                factor_in * metric_in.reciprocal().view(1, -1),
-                metric_out.reciprocal().view(-1, 1) * factor_out,
-            )
-            for factor_in, factor_out in factors[1:]
-        ]
-    else:
-        pfactors = [
-            (
-                _solve(metric_in, factor_in.T).T,
-                _solve(metric_out, factor_out),
-            )
-            for factor_in, factor_out in factors[1:]
-        ]
+    # Precompute preconditioned factors.
+    pfactors = [
+        (
+            _metric_solve_right(metric_in, factor_in),
+            _metric_solve_left(metric_out, factor_out),
+        )
+        for factor_in, factor_out in factors[1:]
+    ]
     pfactors = [None] + pfactors  # add dummy for the first factor to match length
 
     # --- Main loop --- #
@@ -274,10 +544,7 @@ def scaled_low_rank_sum(
         if start_turn == "in" and t % 2 == 0 or start_turn == "out" and t % 2 == 1:
             # ---------- Weight in ---------- #
             # Compute scaled weight_out_t
-            if metric_out.ndim == 1:
-                sweight_out_t = metric_out.view(-1, 1) * weight_out_t
-            else:
-                sweight_out_t = metric_out @ weight_out_t
+            sweight_out_t = _metric_mul_left(metric_out, weight_out_t)
             # Compute update
             pivot = weight_in.mul(prox_reg_in)
             pivot.add_((sweight_out_t.T @ weight_out) @ weight_in, alpha=coefficients[0])
@@ -298,10 +565,7 @@ def scaled_low_rank_sum(
         else:
             # ---------- Weight out ---------- #
             # Compute scaled weight_in_t
-            if metric_in.ndim == 1:
-                sweight_in_t = weight_in_t * metric_in.view(1, -1)
-            else:
-                sweight_in_t = weight_in_t @ metric_in
+            sweight_in_t = _metric_mul_right(metric_in, weight_in_t)
             # Compute update
             pivot = weight_out.mul(prox_reg_out)
             pivot.add_(weight_out @ (weight_in @ sweight_in_t.T), alpha=coefficients[0])

@@ -11,7 +11,9 @@ optimizer:
   betas: ${psilora_betas}
   kfac_metric: true
   metric_power: 0.5
-  metric_type: diagonal  # dense, diagonal, or lowrank
+  metric_type: ${psilora_metric_type}  # dense, diagonal, or lowrank
+  lowrank_diag_scale: ${psilora_lowrank_diag_scale}
+  lowrank_power_mode: ${psilora_lowrank_power_mode}
   loss_reduction: ${oc.select:task.loss_fn.reduction,mean}
   momentum_rank_multiplier: ${psilora_momentum_rank_multiplier}
   metric_rank_multiplier: ${psilora_metric_rank_multiplier}

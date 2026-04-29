@@ -4,7 +4,14 @@ import torch.distributed as dist
 import torch.nn as nn
 import warnings
 
-from ..utils import distributed_mean_reduce_, low_rank_sum, scaled_low_rank_sum
+from ..utils import (
+    DiagLowRankMetricPower,
+    MetricLike,
+    distributed_mean_reduce_,
+    low_rank_sum,
+    row_gram_low_rank_factorization,
+    scaled_low_rank_sum,
+)
 from .base import PSILoraOptimizerBase
 from .common import (
     PreparedStepFactors,
@@ -24,6 +31,7 @@ from .common import (
 
 class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
     METRIC_TYPES = ("dense", "diagonal", "lowrank")
+    LOWRANK_POWER_MODES = ("whitened", "additive")
 
     def __init__(
         self,
@@ -37,6 +45,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         damping: float = 0.1,
         max_grad_norm: float = 0.0,
         metric_type: str = "lowrank",
+        lowrank_diag_scale: float = 1.0,
+        lowrank_power_mode: str = "additive",
         init_metric_scale: float = 1.0,
         kfac_metric: bool = True,
         metric_power: float = 1.0,
@@ -65,12 +75,21 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         assert lookahead_iters >= 0
         assert resolved_prox_reg >= 0.0
         assert metric_type in self.METRIC_TYPES
+        assert lowrank_diag_scale >= 0.0
+        assert lowrank_power_mode in self.LOWRANK_POWER_MODES
         assert 0.0 <= metric_power <= 1.0
         assert scaled_momentum_mode in {"normal", "fista", "naive"}
         assert precondition_frequency >= 1
         assert start_preconditioning_step >= -1
         assert metric_comm_mode in {"auto", "all_reduce", "reduce_scatter"}
         assert num_tolerated_failed_metric_refreshes >= 0
+        if metric_type == "lowrank":
+            if not kfac_metric:
+                raise NotImplementedError("Scaled PSI-LoRA low-rank metrics require `kfac_metric=True`.")
+            if damping <= 0.0 and metric_power > 0.0:
+                raise ValueError(
+                    "Scaled PSI-LoRA low-rank metrics require positive `damping` when `metric_power > 0`."
+                )
         if scaled_momentum_mode == "naive":
             warnings.warn(
                 "Scaled PSI-LoRA `scaled_momentum_mode=naive` is deprecated and may be removed in a future release.",
@@ -105,6 +124,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             damping=damping,
             max_grad_norm=max_grad_norm,
             metric_type=metric_type,
+            lowrank_diag_scale=lowrank_diag_scale,
+            lowrank_power_mode=lowrank_power_mode,
             init_metric_scale=init_metric_scale,
             kfac_metric=kfac_metric,
             metric_power=metric_power,
@@ -245,6 +266,151 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         metric_out = torch.ones(weight_out.shape[0], device=weight_out.device, dtype=torch.float32)
         return metric_in, metric_out
 
+    @staticmethod
+    def _init_psd_metric_factor(
+        *,
+        rank: int,
+        dimension: int,
+        init_scale: float,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return a fixed-shape factor C such that C.T @ C approximates init_scale * I."""
+        if init_scale < 0.0:
+            raise ValueError("Low-rank metric `init_metric_scale` must be non-negative.")
+        factor = torch.zeros(rank, dimension, device=device, dtype=torch.float32)
+        diag_len = min(rank, dimension)
+        if diag_len > 0 and init_scale > 0.0:
+            idx = torch.arange(diag_len, device=device)
+            factor[idx, idx] = init_scale ** 0.5
+        return factor
+
+    @staticmethod
+    def _copy_lowrank_metric_factor_(pstate: dict, factor: torch.Tensor) -> None:
+        """Copy a PSD metric factor into fixed-shape state and refresh the compatibility mirror."""
+        metric_A = pstate["metric_A"]
+        metric_B = pstate["metric_B"]
+        metric_A.zero_()
+        rows = min(metric_A.shape[0], factor.shape[0])
+        if rows > 0:
+            metric_A[:rows].copy_(factor[:rows].to(device=metric_A.device, dtype=metric_A.dtype))
+        metric_B.copy_(metric_A.T)
+
+    @staticmethod
+    def _seed_lowrank_metric_factor(current: torch.Tensor, *, rank: int) -> torch.Tensor:
+        """Return a fixed-rank PSD seed from the current scaled K-FAC factor."""
+        out = torch.zeros(rank, current.shape[1], device=current.device, dtype=torch.float32)
+        if rank == 0 or current.numel() == 0:
+            return out
+        if current.shape[0] <= rank:
+            out[: current.shape[0]].copy_(current)
+            return out
+        _, _, compressed_rows = row_gram_low_rank_factorization(current)
+        rows = min(rank, compressed_rows.shape[0])
+        if rows > 0:
+            out[:rows].copy_(compressed_rows[:rows])
+        return out
+
+    @staticmethod
+    def _all_gather_padded_metric_rows(factor: torch.Tensor) -> torch.Tensor:
+        """Gather variable-row metric factors from all ranks and concatenate valid rows."""
+        if not (dist.is_available() and dist.is_initialized()):
+            return factor
+        world_size = dist.get_world_size()
+        if world_size <= 1:
+            return factor
+
+        local_rows = torch.tensor([factor.shape[0]], device=factor.device, dtype=torch.long)
+        row_counts = [torch.zeros_like(local_rows) for _ in range(world_size)]
+        dist.all_gather(row_counts, local_rows)
+        row_counts_int = [int(count.item()) for count in row_counts]
+        max_rows = max(row_counts_int)
+
+        padded = torch.zeros(max_rows, factor.shape[1], device=factor.device, dtype=factor.dtype)
+        if factor.shape[0] > 0:
+            padded[: factor.shape[0]].copy_(factor)
+        gathered = [torch.empty_like(padded) for _ in range(world_size)]
+        dist.all_gather(gathered, padded)
+        return torch.cat(
+            [rank_factor[:rows] for rank_factor, rows in zip(gathered, row_counts_int) if rows > 0],
+            dim=0,
+        )
+
+    def _update_lowrank_metric_diag(
+        self,
+        *,
+        pstate: dict,
+        local_factor: torch.Tensor,
+        beta2: float,
+        stat_coefficient: float,
+    ) -> None:
+        """Update the exact diagonal EMA backing the LoRSum low-rank metric floor."""
+        metric_diag = pstate["metric_diag"]
+        stat = local_factor.to(device=metric_diag.device, dtype=torch.float32).square().sum(dim=0)
+        metric_diag.mul_(beta2).add_(stat, alpha=stat_coefficient)
+        if dist.is_available() and dist.is_initialized():
+            distributed_mean_reduce_(metric_diag)
+
+    def _update_lowrank_metric_factor_lorsum(
+        self,
+        *,
+        pstate: dict,
+        local_factor: torch.Tensor,
+        beta2: float,
+        stat_coefficient: float,
+        group: dict,
+    ) -> None:
+        """Update one low-rank K-FAC metric factor via LoRSum and re-symmetrize it."""
+        metric_A = pstate["metric_A"]
+        metric_B = pstate["metric_B"]
+
+        current = local_factor.to(device=metric_A.device, dtype=torch.float32)
+        if stat_coefficient > 0.0:
+            current = current.mul(stat_coefficient ** 0.5)
+        else:
+            current = current[:0]
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            current = current.mul(dist.get_world_size() ** -0.5)
+            current = self._all_gather_padded_metric_rows(current)
+
+        if current.numel() > 0 and not bool(torch.count_nonzero(metric_A)):
+            seed = self._seed_lowrank_metric_factor(current, rank=metric_A.shape[0])
+            self._copy_lowrank_metric_factor_(pstate, seed)
+            return
+
+        metric_prox_reg = (
+            group["lr"] * group["prox_reg"]
+            if group["scale_prox_reg_with_lr"]
+            else group["prox_reg"]
+        )
+        metric_prox_reg = max(metric_prox_reg, 1e-8)  # TODO: remove this hacky floor, replace with tunable arg
+        next_A, next_B = low_rank_sum(
+            factors=[
+                (metric_A, metric_B),
+                (current, current.T),
+            ],
+            coefficients=[beta2, 1.0],
+            num_iters=max(1, int(group["lookahead_iters"])),
+            prox_reg=metric_prox_reg,
+            output_dtype=torch.float32,
+        )
+        psd_factor = 0.5 * (next_A + next_B.T)
+        self._copy_lowrank_metric_factor_(pstate, psd_factor)
+
+    @staticmethod
+    def _lowrank_metric_diag_floor(
+        pstate: dict,
+        *,
+        damping: float,
+        diag_scale: float,
+    ) -> torch.Tensor:
+        """Return the positive diagonal baseline for the LoRSum low-rank metric.
+
+        Keep the exact diagonal EMA intact. Subtracting ``diag(C.T @ C)`` from
+        dense LoRSum factors made the nullspace fallback much smaller than the
+        stable diagonal metric on GLUE.
+        """
+        return pstate["metric_diag"].mul(float(diag_scale)).add(float(damping))
+
     def _ensure_fp32_state(self, weight_in, weight_out) -> None:
         """Normalize metric/momentum state buffers to fp32 on local device."""
         workspace = self._tensor_workspace()
@@ -304,7 +470,15 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         pstate_out = self.state[weight_out]
         group = self.param_groups[0]
 
-        if "metric" in pstate_in and "metric" in pstate_out:
+        if group["metric_type"] == "lowrank":
+            if (
+                "metric_A" in pstate_in
+                and "metric_A" in pstate_out
+                and "metric_diag" in pstate_in
+                and "metric_diag" in pstate_out
+            ):
+                return
+        elif "metric" in pstate_in and "metric" in pstate_out:
             return
 
         init_scale = group["init_metric_scale"]
@@ -324,10 +498,30 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 base_rank=weight_in.shape[0],
                 rank_multiplier=group["metric_rank_multiplier"],
             )
-            pstate_in["metric_A"] = torch.randn(metric_rank, weight_in.shape[1]).to(weight_in)
-            pstate_in["metric_B"] = pstate_in["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
-            pstate_out["metric_A"] = torch.randn(metric_rank, weight_out.shape[0]).to(weight_out)
-            pstate_out["metric_B"] = pstate_out["metric_A"].T.clone().detach().mul(init_scale / metric_rank)
+            pstate_in["metric_diag"] = torch.ones(
+                weight_in.shape[1],
+                device=weight_in.device,
+                dtype=torch.float32,
+            ).mul_(init_scale)
+            pstate_out["metric_diag"] = torch.ones(
+                weight_out.shape[0],
+                device=weight_out.device,
+                dtype=torch.float32,
+            ).mul_(init_scale)
+            pstate_in["metric_A"] = self._init_psd_metric_factor(
+                rank=metric_rank,
+                dimension=weight_in.shape[1],
+                init_scale=0.0,
+                device=weight_in.device,
+            )
+            pstate_in["metric_B"] = pstate_in["metric_A"].T.clone()
+            pstate_out["metric_A"] = self._init_psd_metric_factor(
+                rank=metric_rank,
+                dimension=weight_out.shape[0],
+                init_scale=0.0,
+                device=weight_out.device,
+            )
+            pstate_out["metric_B"] = pstate_out["metric_A"].T.clone()
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
 
@@ -429,6 +623,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         grad_output: torch.Tensor,
         *,
         step_val: int,
+        refresh_lowrank_factor: bool = True,
     ) -> None:
         """Accumulate EMA raw metric statistics for dense/diagonal/low-rank variants."""
         group = self.param_groups[0]
@@ -477,43 +672,42 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 distributed_mean_reduce_(metric_out)
 
         elif group["metric_type"] == "lowrank":
-            assert group["kfac_metric"], "Low-rank metric only supports K-FAC metric"
-            assert group["metric_power"] == 1.0, "Low-rank metric does not support metric_power"
+            if not group["kfac_metric"]:
+                raise NotImplementedError("Low-rank metric only supports K-FAC metric.")
+            pstate_in = self.state[weight_in]
+            pstate_out = self.state[weight_out]
+            input_stat_coefficient = (1.0 - beta2) / batch_size
+            output_stat_coefficient = (1.0 - beta2) * avg_factor
 
-            metric_in_A, metric_in_B = self.state[weight_in]["metric_A"], self.state[weight_in]["metric_B"]
-            metric_out_A, metric_out_B = self.state[weight_out]["metric_A"], self.state[weight_out]["metric_B"]
-
-            metric_in_A_next, metric_in_B_next = low_rank_sum(
-                factors=[
-                    (metric_in_A, metric_in_B),
-                    (input / (batch_size ** 0.5), input.T / (batch_size ** 0.5)),
-                ],
-                coefficients=[beta2, (1 - beta2)],
-                num_iters=self.defaults["lookahead_iters"],
-                prox_reg=(
-                    group["lr"] * self.defaults["prox_reg"]
-                    if self.defaults["scale_prox_reg_with_lr"]
-                    else self.defaults["prox_reg"]
-                ),
+            self._update_lowrank_metric_diag(
+                pstate=pstate_in,
+                local_factor=input,
+                beta2=beta2,
+                stat_coefficient=input_stat_coefficient,
             )
-            metric_out_A_next, metric_out_B_next = low_rank_sum(
-                factors=[
-                    (metric_out_A, metric_out_B),
-                    (grad_output * avg_factor ** 0.5, grad_output.T * avg_factor ** 0.5),
-                ],
-                coefficients=[beta2, (1 - beta2)],
-                num_iters=self.defaults["lookahead_iters"],
-                prox_reg=(
-                    group["lr"] * self.defaults["prox_reg"]
-                    if self.defaults["scale_prox_reg_with_lr"]
-                    else self.defaults["prox_reg"]
-                ),
+            self._update_lowrank_metric_diag(
+                pstate=pstate_out,
+                local_factor=grad_output,
+                beta2=beta2,
+                stat_coefficient=output_stat_coefficient,
             )
+            if not refresh_lowrank_factor:
+                return
 
-            metric_in_A.copy_(metric_in_A_next)
-            metric_in_B.copy_(metric_in_B_next)
-            metric_out_A.copy_(metric_out_A_next)
-            metric_out_B.copy_(metric_out_B_next)
+            self._update_lowrank_metric_factor_lorsum(
+                pstate=pstate_in,
+                local_factor=input,
+                beta2=beta2,
+                stat_coefficient=input_stat_coefficient,
+                group=group,
+            )
+            self._update_lowrank_metric_factor_lorsum(
+                pstate=pstate_out,
+                local_factor=grad_output,
+                beta2=beta2,
+                stat_coefficient=output_stat_coefficient,
+                group=group,
+            )
 
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
@@ -524,7 +718,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         weight_out: torch.Tensor,
         *,
         perform_amortized: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[MetricLike, MetricLike]:
         """Return transformed preconditioner metrics, reusing cache when cadence allows."""
         group = self.param_groups[0]
         if group["metric_type"] == "dense":
@@ -603,16 +797,37 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 self._runtime_stats["metric_skipped"] += 1
                 return cache_in, cache_out
 
-            metric_in_A, metric_in_B = pstate_in["metric_A"], pstate_in["metric_B"]
-            metric_out_A, metric_out_B = pstate_out["metric_A"], pstate_out["metric_B"]
-            metric_in = metric_in_B @ metric_in_A
-            metric_out = metric_out_B @ metric_out_A
-            eye_in = torch.eye(metric_in.shape[0]).mul(group["damping"]).to(metric_in)
-            eye_out = torch.eye(metric_out.shape[0]).mul(group["damping"]).to(metric_out)
-            metric_in_t = metric_in.add(eye_in)
-            metric_out_t = metric_out.add(eye_out)
+            try:
+                metric_in_t = DiagLowRankMetricPower(
+                    pstate_in["metric_A"],
+                    diag=self._lowrank_metric_diag_floor(
+                        pstate_in,
+                        damping=group["damping"],
+                        diag_scale=group["lowrank_diag_scale"],
+                    ),
+                    power=group["metric_power"],
+                    power_mode=group["lowrank_power_mode"],
+                )
+                metric_out_t = DiagLowRankMetricPower(
+                    pstate_out["metric_A"],
+                    diag=self._lowrank_metric_diag_floor(
+                        pstate_out,
+                        damping=group["damping"],
+                        diag_scale=group["lowrank_diag_scale"],
+                    ),
+                    power=group["metric_power"],
+                    power_mode=group["lowrank_power_mode"],
+                )
+            except Exception:
+                self._metric_refresh_failures += 1
+                if cache_in is not None and cache_out is not None:
+                    if self._metric_refresh_failures <= group["num_tolerated_failed_metric_refreshes"]:
+                        self._runtime_stats["metric_skipped"] += 1
+                        return cache_in, cache_out
+                raise
             pstate_in["metric_transformed"] = metric_in_t
             pstate_out["metric_transformed"] = metric_out_t
+            self._metric_refresh_failures = 0
             self._runtime_stats["metric_refresh"] += 1
             return metric_in_t, metric_out_t
 
@@ -624,7 +839,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         weight_out: torch.Tensor,
         input: torch.Tensor,
         grad_output: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[MetricLike, MetricLike]:
         """Legacy helper retained for tests/manual reference paths."""
         group = self.param_groups[0]
         step_val = int(group.get("step", 0))
@@ -635,6 +850,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             input,
             grad_output,
             step_val=step_val,
+            refresh_lowrank_factor=True,
         )
         return self._get_preconditioner_metrics(
             weight_in,
@@ -706,6 +922,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             input,
             grad_output,
             step_val=step_val,
+            refresh_lowrank_factor=perform_amortized,
         )
 
         if not use_preconditioner:
@@ -741,8 +958,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         weight_out: torch.Tensor,
         input: torch.Tensor,
         grad_output: torch.Tensor,
-        metric_in: torch.Tensor,
-        metric_out: torch.Tensor,
+        metric_in: MetricLike,
+        metric_out: MetricLike,
         beta1: float,
         lr_step: float,
     ) -> None:
@@ -753,7 +970,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             if self.defaults["scale_prox_reg_with_lr"]
             else self.defaults["prox_reg"]
         )
-        prox_reg = max(prox_reg, 1e-5)
+        prox_reg = max(prox_reg, 1e-5)  # TODO: remove this hacky floor, replace with tunable arg
 
         if group["scaled_momentum_mode"] == "fista":
             pstate_in = self.state[weight_in]

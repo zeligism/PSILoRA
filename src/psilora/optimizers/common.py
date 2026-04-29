@@ -218,7 +218,12 @@ def copy_update_and_maybe_shrink_(
         weight_in.copy_(weight_in_t)
         weight_out.copy_(weight_out_t)
         return 1
-    elif shrinkage_type == "scalar":
+    if metrics is not None:
+        metrics = tuple(
+            metric.to_dense() if hasattr(metric, "to_dense") else metric
+            for metric in metrics
+        )
+    if shrinkage_type == "scalar":
         return scalar_quartic_shrinkage_(
             (weight_in, weight_out),
             (weight_in_t, weight_out_t),

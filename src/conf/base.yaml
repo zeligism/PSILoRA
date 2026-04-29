@@ -48,6 +48,9 @@ psilora_iters: 1
 psilora_prox_reg: 1e-3
 psilora_damping: 0.1
 psilora_betas: [0.9, 0.999]
+psilora_metric_type: diagonal
+psilora_lowrank_diag_scale: 1.0
+psilora_lowrank_power_mode: additive
 psilora_rank_multiplier: 1
 psilora_momentum_rank_multiplier: ${psilora_rank_multiplier}
 psilora_metric_rank_multiplier: ${psilora_rank_multiplier}
