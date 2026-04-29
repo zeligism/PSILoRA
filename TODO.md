@@ -98,3 +98,4 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
 
 - [x] Hard-break legacy naming migration (`lmbd`/`OPLORA` removal) across core code, HF wiring, configs, scripts, and tests.
 - [x] Rename `lmbd` to canonical `prox_reg` in implementation interfaces (including optimizer signatures and runtime knobs) and remove transition aliases.
+- [ ] Remove shared `psilora_rank_multiplier`.

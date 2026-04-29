@@ -9,6 +9,7 @@ EXPERIMENT="compare_momentum_rank_linear_stochastic"
 RUN_CMD="python -m src.run batch_size=64 momentum=0.75"
 EXTRA_ARGS="$*"
 
+# TODO: test <1
 # Baseline method arguments
 SVDLORA_ARGS="method=svdlora optimizer=sgd lr=0.1"
 PSILORA_1_RANKMULT_1_ARGS="method=lora optimizer=psilora psilora_iters=1 psilora_rank_multiplier=1 lr=0.1"
