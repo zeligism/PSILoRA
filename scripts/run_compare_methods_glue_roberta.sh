@@ -218,7 +218,8 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --psilora_kfac_metric "true" \
               --psilora_metric_power "0.5" \
               --psilora_metric_type lowrank \
-              --psilora_metric_rank_multiplier "1" \
+              --psilora_metric_rank_multiplier "1e-10" \
+              --psilora_momentum_rank_multiplier "1e-10" \
               --psilora_precondition_frequency "1" \
               --learning_rate_for_non_lora "1e-4"
             )
