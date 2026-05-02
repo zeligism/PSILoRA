@@ -10,7 +10,7 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
-METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "psilora" "psilora_proj" "scaled_psilora" "scaled_psilora_lite" "precond_lora")
+METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "psilora" "psilora_proj" "scaled_psilora" "scaled_psilora_lite" "f3_psilora" "precond_lora")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -241,6 +241,19 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --psilora_metric_power "0.5" \
               --psilora_metric_type diagonal \
               --psilora_momentum_rank_multiplier "1e-10" \
+              --learning_rate_for_non_lora "1e-4"
+            )
+            ;;
+          "f3_psilora")
+            lrs=(0.5)
+            method_args=(
+              "${sgd_args[@]}"
+              --adapter_method lora \
+              --adapter_optimizer f3_psilora \
+              --lora_rank "$lora_rank" \
+              --lora_alpha "$lora_rank" \
+              --psilora_beta1 "0.9" \
+              --psilora_beta2 "0.99" \
               --learning_rate_for_non_lora "1e-4"
             )
             ;;

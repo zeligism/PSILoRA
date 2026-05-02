@@ -3,6 +3,7 @@ import logging
 from psilora.optimizers import (
     AdamWWithLoRAPro,
     AdamWWithPreconditionedLora,
+    F3PSILoraOptimizer,
     PSILoraAsyncOptimizer,
     PSILoraOptimizer,
     PSILoraOptimizerFISTA,
@@ -131,7 +132,32 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         "psilora_fista": PSILoraOptimizerFISTA,
         "scaled_psilora": ScaledPSILoraOptimizer,
         "scaled_psilora_async": ScaledPSILoraAsyncOptimizer,
+        "f3_psilora": F3PSILoraOptimizer,
     }[psilora_variant]
+
+    if psilora_variant == "f3_psilora":
+        _validate_f3_psilora_factory_args(training_args, psilora_hparams)
+        return (
+            optimizer_cls,
+            {
+                "params": model.parameters(),
+                "model_context": model,
+                "lr": training_args.learning_rate,
+                "prox_reg": psilora_hparams.prox_reg,
+                "betas": (psilora_hparams.beta1, psilora_hparams.beta2),
+                "damping": psilora_hparams.damping,
+                "max_grad_norm": training_args.max_grad_norm,
+                "scale_prox_reg_with_lr": psilora_hparams.scale_prox_reg_with_lr,
+                "loss_reduction": "mean",
+                "adam_args_for_other_parameters": {
+                    "lr": training_args.learning_rate_for_non_lora,
+                    "weight_decay": training_args.weight_decay,
+                },
+                "no_lora_autograd_grads": bool(
+                    getattr(training_args, "psilora_async_no_lora_autograd_grads", True)
+                ),
+            },
+        )
 
     optimizer_kwargs = {
         "params": model.parameters(),
@@ -179,5 +205,29 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
                 "quartic_kernel": "none",
             }
         )
-
     return optimizer_cls, optimizer_kwargs
+
+
+def _validate_f3_psilora_factory_args(training_args, psilora_hparams) -> None:
+    if psilora_hparams.lookahead_iters not in {0, 1}:
+        raise ValueError(
+            "`f3_psilora` hardcodes `psilora_iters=0`; remove `--psilora_lookahead_iters` or set it to 0."
+        )
+    if psilora_hparams.metric_type != "diagonal":
+        raise ValueError("`f3_psilora` hardcodes a diagonal Fisher metric.")
+    if psilora_hparams.scaled_momentum_mode != "normal":
+        raise ValueError("`f3_psilora` hardcodes normal momentum.")
+    if psilora_hparams.metric_power != 0.5:
+        raise ValueError("`f3_psilora` hardcodes the square-root Fisher path.")
+    if psilora_hparams.precondition_frequency != 1:
+        raise ValueError("`f3_psilora` does not use preconditioner cadence arguments.")
+    if psilora_hparams.start_preconditioning_step != -1:
+        raise ValueError("`f3_psilora` does not use preconditioner cadence arguments.")
+    if psilora_hparams.metric_comm_mode != "auto":
+        raise ValueError("`f3_psilora` does not use metric communication mode arguments.")
+    if float(getattr(training_args, "psilora_rank_multiplier", 1.0)) != 1.0:
+        raise ValueError("`f3_psilora` does not use rank multiplier arguments.")
+    if getattr(training_args, "psilora_momentum_rank_multiplier", None) is not None:
+        raise ValueError("`f3_psilora` does not use rank multiplier arguments.")
+    if getattr(training_args, "psilora_metric_rank_multiplier", None) is not None:
+        raise ValueError("`f3_psilora` does not use rank multiplier arguments.")

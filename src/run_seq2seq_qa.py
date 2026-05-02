@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 import datasets
 import evaluate
 import numpy as np
+import torch
 from datasets import load_dataset
 from trainer_seq2seq_qa import QuestionAnsweringSeq2SeqTrainer
 
@@ -63,6 +64,15 @@ from psilora_training_args import (
 require_version("datasets>=1.8.0", "To fix: pip install -r examples/pytorch/question-answering/requirements.txt")
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_torch_dtype(dtype_name: str | None):
+    if dtype_name in (None, "auto"):
+        return dtype_name
+    try:
+        return getattr(torch, dtype_name)
+    except AttributeError as exc:
+        raise ValueError(f"Unknown torch dtype: {dtype_name!r}") from exc
 
 
 @dataclass
@@ -109,6 +119,16 @@ class ModelArguments:
                 " This option should only be set to `True` for repositories you trust and in which you have read the"
                 " code, as it will execute code present on the Hub on your local machine."
             )
+        },
+    )
+    dtype: str | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Override the default torch dtype used to load pretrained model weights. "
+                "Use `bfloat16`, `float16`, `float32`, or `auto`."
+            ),
+            "choices": ["auto", "bfloat16", "float16", "float32"],
         },
     )
 
@@ -406,6 +426,7 @@ def main():
         revision=model_args.model_revision,
         token=model_args.token,
         trust_remote_code=model_args.trust_remote_code,
+        torch_dtype=_resolve_torch_dtype(model_args.dtype),
     )
 
     model = wrap_hf_model_with_lora(

@@ -35,7 +35,11 @@ def _make_training_args(**overrides):
     return SimpleNamespace(**defaults)
 
 
-def test_wrap_hf_model_registers_async_no_grad_custom_module_when_flag_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("adapter_optimizer", ["psilora_async", "f3_psilora"])
+def test_wrap_hf_model_registers_async_no_grad_custom_module_when_flag_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    adapter_optimizer: str,
+) -> None:
     captured: dict = {}
 
     def fake_get_peft_model(model, peft_config):
@@ -45,7 +49,10 @@ def test_wrap_hf_model_registers_async_no_grad_custom_module_when_flag_enabled(m
 
     monkeypatch.setattr("hf_adapter_utils.get_peft_model", fake_get_peft_model)
 
-    args = _make_training_args(psilora_async_no_lora_autograd_grads=True)
+    args = _make_training_args(
+        adapter_optimizer=adapter_optimizer,
+        psilora_async_no_lora_autograd_grads=True,
+    )
     model = torch.nn.Linear(4, 3)
     wrapped = wrap_hf_model_with_lora(
         model,

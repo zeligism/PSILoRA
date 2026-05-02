@@ -12,6 +12,7 @@ from hf_optimizer_utils import (
 from psilora_training_args import is_sgd_optimizer, resolve_adapter_config
 from psilora.optimizers import (
     AdamWWithLoRAPro,
+    F3PSILoraOptimizer,
     PSILoraAsyncOptimizer,
     PSILoraOptimizer,
     SGDWithPreconditionedLora,
@@ -32,9 +33,9 @@ def _make_training_args(**overrides):
         adam_epsilon=1e-8,
         adapter_method="full",
         adapter_optimizer="default",
-        psilora_prox_reg=1e-2,
+        psilora_prox_reg=1e-5,
         psilora_lookahead_iters=1,
-        psilora_damping=1e-1,
+        psilora_damping=1e-5,
         psilora_beta1=0.9,
         psilora_beta2=0.999,
         psilora_kfac_metric=False,
@@ -70,6 +71,7 @@ def test_is_sgd_optimizer_helper_handles_plain_and_suffixed_names() -> None:
         ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora"}, "lora", "psilora"),
         ({"adapter_method": "lora", "adapter_optimizer": "psilora_async"}, "lora", "psilora"),
         ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora_async"}, "lora", "psilora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "f3_psilora"}, "lora", "psilora"),
     ],
 )
 def test_resolve_adapter_config_exposes_method_and_optimizer_mode(
@@ -150,6 +152,59 @@ def test_scaled_psilora_kwargs_use_params_and_model_context() -> None:
     assert "rank_multiplier" not in optimizer_kwargs
     assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
     assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
+
+
+def test_f3_psilora_kwargs_use_simple_fixed_interface() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="f3_psilora",
+        optim="sgd",
+        psilora_prox_reg=3e-5,
+        psilora_beta1=0.8,
+        psilora_beta2=0.95,
+        psilora_damping=1e-5,
+    )
+    model = torch.nn.Linear(4, 3)
+
+    optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
+
+    assert optimizer_cls is F3PSILoraOptimizer
+    assert tuple(optimizer_kwargs["params"]) == tuple(model.parameters())
+    assert optimizer_kwargs["model_context"] is model
+    assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
+    assert optimizer_kwargs["prox_reg"] == pytest.approx(3e-5)
+    assert optimizer_kwargs["betas"] == pytest.approx((0.8, 0.95))
+    assert optimizer_kwargs["damping"] == pytest.approx(1e-5)
+    assert optimizer_kwargs["no_lora_autograd_grads"] is True
+    assert "lookahead_iters" not in optimizer_kwargs
+    assert "metric_type" not in optimizer_kwargs
+    assert "metric_power" not in optimizer_kwargs
+    assert "kfac_metric" not in optimizer_kwargs
+    assert "scaled_momentum_mode" not in optimizer_kwargs
+    assert "momentum_rank_multiplier" not in optimizer_kwargs
+    assert "metric_rank_multiplier" not in optimizer_kwargs
+
+
+def test_f3_psilora_factory_rejects_conflicting_fixed_path_args() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="f3_psilora",
+        optim="sgd",
+        psilora_lookahead_iters=3,
+    )
+    model = torch.nn.Linear(4, 3)
+
+    with pytest.raises(ValueError, match="psilora_iters=0"):
+        build_hf_optimizer_cls_and_kwargs(args, model)
+
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="f3_psilora",
+        optim="sgd",
+        psilora_metric_power=1.0,
+    )
+    with pytest.raises(ValueError, match="square-root Fisher"):
+        build_hf_optimizer_cls_and_kwargs(args, model)
 
 
 def test_lora_pro_kwargs_use_params_and_model_context() -> None:
@@ -299,7 +354,7 @@ def test_hf_async_psilora_variants_build_supported_optimizer_kwargs(
         assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
 
 
-@pytest.mark.parametrize("optimizer_name", ["psilora_async", "scaled_psilora_async"])
+@pytest.mark.parametrize("optimizer_name", ["psilora_async", "scaled_psilora_async", "f3_psilora"])
 def test_hf_async_psilora_no_lora_autograd_grad_flag_is_configurable(optimizer_name: str) -> None:
     extra_overrides = {"psilora_kfac_metric": True} if optimizer_name == "scaled_psilora_async" else {}
     args = _make_training_args(

@@ -25,6 +25,7 @@ def test_optimizer_config_targets_use_split_optimizer_modules():
         "psilora_proj.yaml": "_target_: src.psilora.optimizers.psilora_family.PSILoraOptimizerProj",
         "scaled_psilora.yaml": "_target_: src.psilora.optimizers.scaled.ScaledPSILoraOptimizer",
         "scaled_psilora_async.yaml": "_target_: src.psilora.optimizers.async_family.ScaledPSILoraAsyncOptimizer",
+        "f3_psilora.yaml": "_target_: src.psilora.optimizers.f3.F3PSILoraOptimizer",
         "psilora_fista.yaml": "_target_: src.psilora.optimizers.experimental.PSILoraOptimizerFISTA",
         "psilora_vr.yaml": "_target_: src.psilora.optimizers.experimental.PSILoraOptimizerVR",
         "sgd_precond_lora.yaml": "_target_: src.psilora.optimizers.preconditioned.SGDWithPreconditionedLora",
@@ -43,12 +44,14 @@ def test_optimizer_module_hard_break_and_new_paths():
     assert hasattr(split_pkg, "PSILoraAsyncOptimizer")
     assert hasattr(split_pkg, "ScaledPSILoraOptimizer")
     assert hasattr(split_pkg, "ScaledPSILoraAsyncOptimizer")
+    assert hasattr(split_pkg, "F3PSILoraOptimizer")
     assert not hasattr(split_pkg, "OPLoraOptimizer")
     assert not hasattr(split_pkg, "ScaledOPLoraOptimizer")
 
     importlib.import_module("src.psilora.optimizers.psilora_family")
     importlib.import_module("src.psilora.optimizers.async_family")
     importlib.import_module("src.psilora.optimizers.scaled")
+    importlib.import_module("src.psilora.optimizers.f3")
     importlib.import_module("src.psilora.optimizers.lora_pro")
     importlib.import_module("src.psilora.optimizers.preconditioned")
     importlib.import_module("src.psilora.optimizers.experimental")

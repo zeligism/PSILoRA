@@ -16,6 +16,7 @@ ADAPTER_OPTIMIZER_CHOICES = (
     "psilora_fista",
     "scaled_psilora",
     "scaled_psilora_async",
+    "f3_psilora",
     "svdlora_fista",
 )
 PSILORA_OPTIMIZER_CHOICES = (
@@ -25,12 +26,13 @@ PSILORA_OPTIMIZER_CHOICES = (
     "psilora_fista",
     "scaled_psilora",
     "scaled_psilora_async",
+    "f3_psilora",
 )
 
 PSILORA_HPARAM_DEFAULTS = {
-    "psilora_prox_reg": 1e-2,
+    "psilora_prox_reg": 1e-5,
     "psilora_lookahead_iters": 1,
-    "psilora_damping": 0.1,
+    "psilora_damping": 1e-5,
     "psilora_beta1": 0.9,
     "psilora_beta2": 0.999,
     "psilora_kfac_metric": False,
@@ -74,6 +76,10 @@ REMOVED_ADAPTER_RUNTIME_FLAGS = {
     "psilora_lowrank_metric_update": (
         "`--psilora_lowrank_metric_update` was removed; scaled PSI-LoRA low-rank metrics now always "
         "use the LoRSum PSD factor plus diagonal-floor update."
+    ),
+    "psilora_factor_accumulation": (
+        "`--psilora_factor_accumulation` was removed; use `--adapter_optimizer f3_psilora` "
+        "for fixed-memory projected gradient accumulation."
     ),
 }
 
@@ -353,6 +359,7 @@ def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
         "psilora_fista",
         "scaled_psilora",
         "scaled_psilora_async",
+        "f3_psilora",
     }:
         raise ValueError(
             f"`--adapter_optimizer {optimizer}` requires `--adapter_method lora`."
@@ -372,6 +379,7 @@ def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
         "psilora_fista",
         "scaled_psilora",
         "scaled_psilora_async",
+        "f3_psilora",
     }:
         raise ValueError(
             f"`--adapter_optimizer {optimizer}` is incompatible with `--adapter_method lora`."
@@ -407,6 +415,31 @@ def is_sgd_optimizer(optim_name) -> bool:
         optim_name = optim_name.value
     normalized = str(optim_name).strip().lower()
     return normalized == "sgd" or normalized.startswith("sgd_")
+
+
+def _validate_f3_psilora_fixed_path(training_args, psilora_hparams: ResolvedPSILoRAHyperparams) -> None:
+    default_lookahead_iters = PSILORA_HPARAM_DEFAULTS["psilora_lookahead_iters"]
+    if psilora_hparams.lookahead_iters not in {0, default_lookahead_iters}:
+        raise ValueError(
+            "`--adapter_optimizer f3_psilora` hardcodes `psilora_lookahead_iters=0`; "
+            "remove `--psilora_lookahead_iters` or set it to 0."
+        )
+    if psilora_hparams.metric_type != "diagonal":
+        raise ValueError("`--adapter_optimizer f3_psilora` hardcodes a diagonal Fisher metric.")
+    if psilora_hparams.scaled_momentum_mode != "normal":
+        raise ValueError("`--adapter_optimizer f3_psilora` hardcodes normal momentum.")
+    if psilora_hparams.precondition_frequency != PSILORA_HPARAM_DEFAULTS["psilora_precondition_frequency"]:
+        raise ValueError("`--adapter_optimizer f3_psilora` does not accept `--psilora_precondition_frequency`.")
+    if psilora_hparams.start_preconditioning_step != PSILORA_HPARAM_DEFAULTS["psilora_start_preconditioning_step"]:
+        raise ValueError("`--adapter_optimizer f3_psilora` does not accept `--psilora_start_preconditioning_step`.")
+    if psilora_hparams.metric_comm_mode != PSILORA_HPARAM_DEFAULTS["psilora_metric_comm_mode"]:
+        raise ValueError("`--adapter_optimizer f3_psilora` does not accept `--psilora_metric_comm_mode`.")
+    if float(getattr(training_args, "psilora_rank_multiplier", 1.0)) != 1.0:
+        raise ValueError("`--adapter_optimizer f3_psilora` does not use `--psilora_rank_multiplier`.")
+    if getattr(training_args, "psilora_momentum_rank_multiplier", None) is not None:
+        raise ValueError("`--adapter_optimizer f3_psilora` does not use `--psilora_momentum_rank_multiplier`.")
+    if getattr(training_args, "psilora_metric_rank_multiplier", None) is not None:
+        raise ValueError("`--adapter_optimizer f3_psilora` does not use `--psilora_metric_rank_multiplier`.")
 
 
 def validate_adapter_flags(training_args):
@@ -468,6 +501,11 @@ def validate_adapter_flags(training_args):
             raise ValueError("`--psilora_start_preconditioning_step` must be >= -1.")
         if psilora_hparams.metric_comm_mode not in {"auto", "all_reduce", "reduce_scatter"}:
             raise ValueError("`--psilora_metric_comm_mode` must be one of: auto, all_reduce, reduce_scatter.")
+
+    if adapter_config.optimizer == "f3_psilora":
+        _validate_f3_psilora_fixed_path(training_args, psilora_hparams)
+        if psilora_hparams.metric_power != PSILORA_HPARAM_DEFAULTS["psilora_metric_power"]:
+            raise ValueError("`--adapter_optimizer f3_psilora` hardcodes the square-root Fisher path.")
 
     if adapter_config.optimizer in {"scaled_psilora", "scaled_psilora_async"} and not (
         0.0 <= psilora_hparams.metric_power <= 1.0
@@ -559,7 +597,7 @@ class PSILoRATrainingArguments(TrainingArguments):
             "help": (
                 "Adapter optimizer variant: `default`, `lora_one`, `lora_pro`, `precond_lora`, "
                 "`psilora`, `psilora_async`, `psilora_proj`, `psilora_fista`, "
-                "`scaled_psilora`, `scaled_psilora_async`, or `svdlora_fista`."
+                "`scaled_psilora`, `scaled_psilora_async`, `f3_psilora`, or `svdlora_fista`."
             ),
             "choices": ADAPTER_OPTIMIZER_CHOICES,
         },
@@ -597,13 +635,14 @@ class PSILoRATrainingArguments(TrainingArguments):
     )
     psilora_prox_reg: Optional[float] = field(
         default=None,
-        metadata={"help": "PSI-LoRA proximal regularization weight (defaults to 1e-2 when omitted)."},
+        metadata={"help": "PSI-LoRA proximal regularization weight (defaults to 1e-5 when omitted)."},
     )
     psilora_lookahead_iters: int = field(
         default=1, metadata={"help": "PSI-LoRA lookahead_iters (>= 0)"}
     )
     psilora_damping: float = field(
-        default=0.1, metadata={"help": "PSI-LoRA damping factor for scaled PSI-LoRA"}
+        default=PSILORA_HPARAM_DEFAULTS["psilora_damping"],
+        metadata={"help": "PSI-LoRA damping factor for scaled PSI-LoRA"},
     )
     psilora_beta1: float = field(
         default=0.9, metadata={"help": "PSI-LoRA beta1 for scaled PSI-LoRA"}

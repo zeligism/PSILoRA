@@ -7,8 +7,8 @@ import torch
 import torch.distributed as dist
 
 from ..lora_access import list_adapter_names, resolve_adapter_name
-from ..utils import low_rank_sum, scaled_low_rank_sum
-from .common import PSILORA_MODULE_KEY, copy_update_and_maybe_shrink_
+from ..utils import low_rank_sum
+from .common import PSILORA_MODULE_KEY, copy_update_and_maybe_shrink_, logger
 from .psilora_family import PSILoraOptimizer
 from .scaled import ScaledPSILoraOptimizer
 
@@ -187,6 +187,24 @@ class _AsyncLoRABase:
             self._async_streams[device] = stream
         return stream
 
+    def _save_input(self, module, input):
+        if not module.training:
+            return
+
+        key = self._get_module_key(module)
+        if len(input) > 1:
+            logger.warning(f"Module {module} received multiple inputs, using the first one.")
+        input_tensor = input[0].detach().reshape(-1, input[0].shape[-1])
+        if not input_tensor.is_contiguous():
+            input_tensor = input_tensor.contiguous()
+
+        with self._hook_lock:
+            # Async optimizers stage one packet per backward pass. With activation
+            # checkpointing, forward hooks can fire again during recomputation before
+            # the backward hook runs, so keep only the latest activation for the packet.
+            self.inputs[key] = input_tensor
+            self.is_stale_grad_outputs[key] = True
+
     def _compute_clip_coef_from_packets(self, *, max_grad_norm: float, packets_by_key: dict[str, list[_AsyncFactorPacket]]) -> float:
         total_norm_sq = 0.0
         for packets in packets_by_key.values():
@@ -320,6 +338,8 @@ class _AsyncLoRABase:
     def _save_grad_output(self, module, grad_input, grad_output):
         del grad_input
         key = self._get_module_key(module)
+        if len(grad_output) > 1:
+            logger.warning(f"Module {module} received multiple grad outputs, using the first one.")
         grad_output_tensor = grad_output[0]
         grad_output_tensor = grad_output_tensor.detach().reshape(-1, grad_output_tensor.shape[-1])
         if not grad_output_tensor.is_contiguous():
@@ -749,8 +769,10 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             avg_factor = float(batch_size)
 
         input_avg_factor = 1.0 / float(batch_size)
+        stat_start = time.perf_counter()
         metric_in.mul_(beta2).add_(input_stat, alpha=(1.0 - beta2) * input_avg_factor * (clip_coef ** 2))
         metric_out.mul_(beta2).add_(output_stat, alpha=(1.0 - beta2) * avg_factor)
+        self._runtime_stats["metric_stat_time_s"] += float(time.perf_counter() - stat_start)
 
     def _update_lowrank_exp_avg_from_packet_factors(
         self,
@@ -759,27 +781,11 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         weight_out: torch.Tensor,
         grad_factors: list[tuple[torch.Tensor, torch.Tensor]],
     ) -> None:
-        group = self.param_groups[0]
-        beta1, _ = group["betas"]
-        buf_factor_in = self.state[weight_in]["momentum_factor"]
-        buf_factor_out = self.state[weight_out]["momentum_factor"]
-        prox_reg = (
-            group["lr"] * self.defaults["prox_reg"]
-            if self.defaults["scale_prox_reg_with_lr"]
-            else self.defaults["prox_reg"]
+        self._update_lowrank_exp_avg_from_factor_list(
+            weight_in=weight_in,
+            weight_out=weight_out,
+            grad_factors=grad_factors,
         )
-        factors = [(buf_factor_in, buf_factor_out), *grad_factors]
-        coefficients = [beta1]
-        coefficients.extend([1.0 - beta1] * len(grad_factors))
-        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
-            factors=factors,
-            coefficients=coefficients,
-            num_iters=group["lookahead_iters"],
-            prox_reg=prox_reg,
-            output_dtype=torch.float32 if self._uses_fp32_path(group) else None,
-        )
-        buf_factor_in.copy_(buf_factor_in_next)
-        buf_factor_out.copy_(buf_factor_out_next)
 
     def _apply_scaled_update_from_packet_factors(
         self,
@@ -792,44 +798,15 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         beta1: float,
         lr_step: float,
     ) -> None:
-        group = self.param_groups[0]
-        prox_reg = (
-            group["lr"] * self.defaults["prox_reg"]
-            if self.defaults["scale_prox_reg_with_lr"]
-            else self.defaults["prox_reg"]
-        )
-        prox_reg = max(prox_reg, 1e-5)
-
-        buf_factor_in = self.state[weight_in]["momentum_factor"]
-        buf_factor_out = self.state[weight_out]["momentum_factor"]
-        factors = [(weight_in, weight_out), *grad_factors, (buf_factor_in, buf_factor_out)]
-        coefficients = [1.0]
-        coefficients.extend([-lr_step * (1.0 - beta1)] * len(grad_factors))
-        coefficients.append(-lr_step * beta1)
-        weight_in_t, weight_out_t = scaled_low_rank_sum(
-            factors=factors,
-            coefficients=coefficients,
-            metrics=(metric_in, metric_out),
-            num_iters=self.defaults["lookahead_iters"],
-            prox_reg=prox_reg,
-        )
-
-        copy_update_and_maybe_shrink_(
-            weight_in,
-            weight_out,
-            weight_in_t,
-            weight_out_t,
+        self._apply_scaled_update_from_factor_list(
+            weight_in=weight_in,
+            weight_out=weight_out,
+            grad_factors=grad_factors,
             metric_in=metric_in,
             metric_out=metric_out,
-            shrinkage_type=self.defaults["quartic_kernel"],
-            shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
+            beta1=beta1,
+            lr_step=lr_step,
         )
-        if beta1 > 0.0:
-            self._update_lowrank_exp_avg_from_packet_factors(
-                weight_in=weight_in,
-                weight_out=weight_out,
-                grad_factors=grad_factors,
-            )
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -891,7 +868,7 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
                     perform_amortized=perform_amortized,
                 )
             else:
-                metric_in, metric_out = self._grafted_metrics(weight_in, weight_out)
+                metric_in, metric_out = self._get_identity_preconditioner_metrics(weight_in, weight_out)
             self._runtime_stats["metric_time_s"] += float(time.perf_counter() - metric_start)
 
             projection_start = time.perf_counter()

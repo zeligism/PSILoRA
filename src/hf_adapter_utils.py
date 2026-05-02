@@ -71,7 +71,7 @@ def _configure_svdlora_projection(training_args) -> None:
 
 def _uses_async_no_grad_custom_modules(training_args, adapter_config) -> bool:
     variant = adapter_config.psilora_variant
-    if variant not in {"psilora_async", "scaled_psilora_async"}:
+    if variant not in {"psilora_async", "scaled_psilora_async", "f3_psilora"}:
         return False
     return bool(getattr(training_args, "psilora_async_no_lora_autograd_grads", True))
 

@@ -92,6 +92,15 @@ MODEL_CONFIG_CLASSES = list(MODEL_FOR_CAUSAL_LM_MAPPING.keys())
 MODEL_TYPES = tuple(conf.model_type for conf in MODEL_CONFIG_CLASSES)
 
 
+def _resolve_torch_dtype(dtype_name: str | None):
+    if dtype_name in (None, "auto"):
+        return dtype_name
+    try:
+        return getattr(torch, dtype_name)
+    except AttributeError as exc:
+        raise ValueError(f"Unknown torch dtype: {dtype_name!r}") from exc
+
+
 @dataclass
 class ModelArguments:
     """
@@ -483,7 +492,7 @@ def main():
         )
 
     if model_args.model_name_or_path:
-        dtype = model_args.dtype if model_args.dtype in ["auto", None] else getattr(torch, model_args.dtype)
+        dtype = _resolve_torch_dtype(model_args.dtype)
         model = AutoModelForCausalLM.from_pretrained(
             model_args.model_name_or_path,
             from_tf=bool(".ckpt" in model_args.model_name_or_path),
@@ -492,7 +501,7 @@ def main():
             revision=model_args.model_revision,
             token=model_args.token,
             trust_remote_code=model_args.trust_remote_code,
-            # dtype=dtype,  # XXX ignore dtype for now as it's not recognized by this version of HF
+            torch_dtype=dtype,
         )
     else:
         model = AutoModelForCausalLM.from_config(config, trust_remote_code=model_args.trust_remote_code)

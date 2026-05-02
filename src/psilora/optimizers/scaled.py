@@ -14,12 +14,12 @@ from ..utils import (
 )
 from .base import PSILoraOptimizerBase
 from .common import (
+    logger,
     PreparedStepFactors,
     TensorWorkspace,
     _apply_matrix_metric_power,
     copy_update_and_maybe_shrink_,
     ensure_state_tensor,
-    logger,
     resolve_prox_reg,
     resolve_rank_budget,
 )
@@ -576,6 +576,91 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 step_val=step_val,
                 perform_amortized=perform_amortized,
                 use_preconditioner=use_preconditioner,
+            )
+
+    def _update_lowrank_exp_avg_from_factor_list(
+        self,
+        *,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        grad_factors: list[tuple[torch.Tensor, torch.Tensor]],
+    ) -> None:
+        group = self.param_groups[0]
+        beta1, _ = group["betas"]
+        buf_factor_in = self.state[weight_in]["momentum_factor"]
+        buf_factor_out = self.state[weight_out]["momentum_factor"]
+        prox_reg = (
+            group["lr"] * self.defaults["prox_reg"]
+            if self.defaults["scale_prox_reg_with_lr"]
+            else self.defaults["prox_reg"]
+        )
+
+        momentum_start = time.perf_counter()
+        factors = [(buf_factor_in, buf_factor_out), *grad_factors]
+        coefficients = [beta1]
+        coefficients.extend([1.0 - beta1] * len(grad_factors))
+        buf_factor_in_next, buf_factor_out_next = low_rank_sum(
+            factors=factors,
+            coefficients=coefficients,
+            num_iters=group["lookahead_iters"],
+            prox_reg=prox_reg,
+            output_dtype=torch.float32 if self._uses_fp32_path(group) else None,
+        )
+        buf_factor_in.copy_(buf_factor_in_next)
+        buf_factor_out.copy_(buf_factor_out_next)
+        self._runtime_stats["momentum_time_s"] += float(time.perf_counter() - momentum_start)
+
+    def _apply_scaled_update_from_factor_list(
+        self,
+        *,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        grad_factors: list[tuple[torch.Tensor, torch.Tensor]],
+        metric_in: MetricLike,
+        metric_out: MetricLike,
+        beta1: float,
+        lr_step: float,
+    ) -> None:
+        group = self.param_groups[0]
+        prox_reg = (
+            group["lr"] * self.defaults["prox_reg"]
+            if self.defaults["scale_prox_reg_with_lr"]
+            else self.defaults["prox_reg"]
+        )
+        prox_reg = max(prox_reg, 1e-5)
+
+        buf_factor_in = self.state[weight_in]["momentum_factor"]
+        buf_factor_out = self.state[weight_out]["momentum_factor"]
+        factors = [(weight_in, weight_out), *grad_factors, (buf_factor_in, buf_factor_out)]
+        coefficients = [1.0]
+        coefficients.extend([-lr_step * (1.0 - beta1)] * len(grad_factors))
+        coefficients.append(-lr_step * beta1)
+
+        projection_solve_start = time.perf_counter()
+        weight_in_t, weight_out_t = scaled_low_rank_sum(
+            factors=factors,
+            coefficients=coefficients,
+            metrics=(metric_in, metric_out),
+            num_iters=self.defaults["lookahead_iters"],
+            prox_reg=prox_reg,
+        )
+        self._runtime_stats["projection_solve_time_s"] += float(time.perf_counter() - projection_solve_start)
+
+        copy_update_and_maybe_shrink_(
+            weight_in,
+            weight_out,
+            weight_in_t,
+            weight_out_t,
+            metric_in=metric_in,
+            metric_out=metric_out,
+            shrinkage_type=self.defaults["quartic_kernel"],
+            shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
+        )
+        if beta1 > 0.0:
+            self._update_lowrank_exp_avg_from_factor_list(
+                weight_in=weight_in,
+                weight_out=weight_out,
+                grad_factors=grad_factors,
             )
 
     def _apply_other_parameter_updates(self, *, group: dict) -> None:

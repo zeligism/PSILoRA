@@ -6,6 +6,7 @@ import torch.nn as nn
 from src.models import LoRALinear
 from src.psilora.optimizers import (
     AdamWWithLoRAPro,
+    F3PSILoraOptimizer,
     PSILORA_MODULE_KEY,
     PSILoraAsyncOptimizer,
     PSILoraOptimizer,
@@ -486,6 +487,67 @@ def test_scaled_psilora_async_multi_packet_step_avoids_concat(monkeypatch: pytes
 
     monkeypatch.setattr(torch, "cat", _cat_should_not_run)
     optimizer.step()
+
+
+def test_scaled_psilora_async_forward_recompute_input_cache_avoids_concat(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = ScaledPSILoraAsyncOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.9, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    _ = model(torch.randn(5, 4))
+
+    def _cat_should_not_run(*args, **kwargs):
+        raise AssertionError("torch.cat should not run when async forward hooks fire before backward")
+
+    monkeypatch.setattr(torch, "cat", _cat_should_not_run)
+    loss = model(torch.randn(5, 4)).pow(2).mean()
+    loss.backward()
+    optimizer.step()
+
+
+def test_f3_psilora_grad_accumulation_avoids_concat(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = F3PSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        prox_reg=1e-2,
+        betas=(0.9, 0.99),
+        damping=1e-5,
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+
+    for _ in range(2):
+        loss = model(torch.randn(5, 4)).pow(2).mean()
+        loss.backward()
+
+    assert module_key in optimizer._f3_accumulators
+    assert optimizer._f3_accumulators[module_key].batch_size == 10
+    assert optimizer._f3_accumulators[module_key].grad_in.shape == model.lora_A.shape
+    assert optimizer._f3_accumulators[module_key].grad_out.shape == model.lora_B.shape
+    assert module_key not in optimizer.inputs
+
+    def _cat_should_not_run(*args, **kwargs):
+        raise AssertionError("torch.cat should not run for f3_psilora accumulation or step")
+
+    monkeypatch.setattr(torch, "cat", _cat_should_not_run)
+    optimizer.step()
+
+    assert module_key not in optimizer._f3_accumulators
 
 
 def test_scaled_psilora_async_no_param_grad_path_disables_lora_param_grads() -> None:

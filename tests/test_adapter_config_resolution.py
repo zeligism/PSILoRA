@@ -29,7 +29,7 @@ def _make_training_args(**overrides):
         target_modules="q_proj,v_proj",
         lora_rank=8,
         lora_alpha=16.0,
-        psilora_prox_reg=1e-2,
+        psilora_prox_reg=1e-5,
         psilora_lookahead_iters=1,
         psilora_rank_multiplier=1.0,
         psilora_momentum_rank_multiplier=None,
@@ -60,6 +60,7 @@ def _make_training_args(**overrides):
         ({"adapter_method": "lora", "adapter_optimizer": "psilora_async"}, "lora", "psilora"),
         ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora"}, "lora", "psilora"),
         ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora_async"}, "lora", "psilora"),
+        ({"adapter_method": "lora", "adapter_optimizer": "f3_psilora"}, "lora", "psilora"),
     ],
 )
 def test_resolve_adapter_config_maps_method_and_family(
@@ -230,6 +231,33 @@ def test_validate_adapter_flags_enforces_scaled_psilora_async_runtime_constraint
     )
 
 
+def test_validate_adapter_flags_enforces_f3_psilora_fixed_interface() -> None:
+    validate_adapter_flags(
+        _make_training_args(
+            adapter_method="lora",
+            adapter_optimizer="f3_psilora",
+        )
+    )
+
+    with pytest.raises(ValueError, match="psilora_lookahead_iters"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="f3_psilora",
+                psilora_lookahead_iters=3,
+            )
+        )
+
+    with pytest.raises(ValueError, match="psilora_rank_multiplier"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="f3_psilora",
+                psilora_rank_multiplier=2.0,
+            )
+        )
+
+
 def test_validate_adapter_flags_rejects_invalid_svdlora_runtime_knobs() -> None:
     with pytest.raises(ValueError, match="svdlora_singular_value_power"):
         validate_adapter_flags(
@@ -271,7 +299,13 @@ def test_validate_adapter_flags_rejects_invalid_svdlora_runtime_knobs() -> None:
 def test_reject_legacy_adapter_cli_flags_reports_removed_runtime_flags() -> None:
     with pytest.raises(ValueError) as err:
         reject_legacy_adapter_cli_flags(
-            ["--psilora_inv_free", "--psilora_momentum_rank=8", "--psilora_rank_mult=2.0"]
+            [
+                "--psilora_inv_free",
+                "--psilora_momentum_rank=8",
+                "--psilora_rank_mult=2.0",
+                "--psilora_factor_accumulation",
+                "packet",
+            ]
         )
 
     message = str(err.value)
@@ -279,3 +313,4 @@ def test_reject_legacy_adapter_cli_flags_reports_removed_runtime_flags() -> None
     assert "--psilora_inv_free" in message
     assert "--psilora_momentum_rank" in message
     assert "--psilora_rank_mult" in message
+    assert "--psilora_factor_accumulation" in message

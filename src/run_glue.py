@@ -26,6 +26,7 @@ from typing import Any, Optional
 import datasets
 import evaluate
 import numpy as np
+import torch
 from datasets import load_dataset
 
 import transformers
@@ -85,6 +86,15 @@ task_to_keys = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_torch_dtype(dtype_name: str | None):
+    if dtype_name in (None, "auto"):
+        return dtype_name
+    try:
+        return getattr(torch, dtype_name)
+    except AttributeError as exc:
+        raise ValueError(f"Unknown torch dtype: {dtype_name!r}") from exc
 
 
 # TODO: remove later
@@ -274,6 +284,16 @@ class ModelArguments:
         default=False,
         metadata={"help": "Will enable to load a pretrained model whose head dimensions are different."},
     )
+    dtype: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Override the default torch dtype used to load pretrained model weights. "
+                "Use `bfloat16`, `float16`, `float32`, or `auto`."
+            ),
+            "choices": ["auto", "bfloat16", "float16", "float32"],
+        },
+    )
 
 
 def main():
@@ -458,6 +478,7 @@ def main():
         token=model_args.token,
         trust_remote_code=model_args.trust_remote_code,
         ignore_mismatched_sizes=model_args.ignore_mismatched_sizes,
+        torch_dtype=_resolve_torch_dtype(model_args.dtype),
     )
 
     model = wrap_hf_model_with_lora(
