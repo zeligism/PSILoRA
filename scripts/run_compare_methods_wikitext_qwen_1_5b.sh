@@ -12,7 +12,7 @@ EXPERIMENT="${EXPERIMENT:-compare_methods_wikitext_qwen2_5_1_5b}"
 MODEL="${MODEL:-Qwen/Qwen2.5-1.5B}"
 TARGET_MODULES="${TARGET_MODULES:-q_proj,v_proj}"
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-32}"
-PER_DEVICE_TRAIN_BATCH_SIZE="${PER_DEVICE_TRAIN_BATCH_SIZE:-1}"
+PER_DEVICE_TRAIN_BATCH_SIZE="${PER_DEVICE_TRAIN_BATCH_SIZE:-8}"
 BLOCK_SIZE="${BLOCK_SIZE:-1024}"
 MAX_STEPS="${MAX_STEPS:-6000}"
 EVAL_STEPS="${EVAL_STEPS:-500}"
@@ -28,7 +28,7 @@ fi
 GRAD_ACCUM=$((GLOBAL_BATCH_SIZE / MICRO_GLOBAL_BATCH))
 
 read -r -a SEEDS <<< "${SEEDS:-0}"
-read -r -a METHODS <<< "${METHODS:-lora lora_pro svdlora_randomized scaled_psilora_lite f3_psilora}"
+read -r -a METHODS <<< "${METHODS:-lora lora_pro svdlora_randomized f3_psilora scaled_psilora scaled_psilora_lite}"
 read -r -a LORA_RANKS <<< "${LORA_RANKS:-8}"
 
 cmd=(
@@ -81,7 +81,7 @@ for seed in "${SEEDS[@]}"; do
     for method in "${METHODS[@]}"; do
       case "${method}" in
         "lora")
-          lrs=(1e-4)
+          lrs=(5e-5 1e-4 2e-4)
           method_args=(
             --adapter_method lora
             --adapter_optimizer default
@@ -91,7 +91,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "lora_pro")
-          lrs=(1e-4)
+          lrs=(5e-5 1e-4 2e-4)
           method_args=(
             --adapter_method lora
             --adapter_optimizer lora_pro
@@ -101,7 +101,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "svdlora_randomized")
-          lrs=(5e-5)
+          lrs=(5e-5 1e-4 2e-4)
           method_args=(
             --adapter_method svdlora
             --adapter_optimizer default
@@ -111,8 +111,8 @@ for seed in "${SEEDS[@]}"; do
             "${adam_args[@]}"
           )
           ;;
-        "f3_psilora")
-          lrs=(0.25 0.5 1.0)
+      "f3_psilora")
+          lrs=(0.5)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora
@@ -124,46 +124,48 @@ for seed in "${SEEDS[@]}"; do
             --learning_rate_for_non_lora 1e-4
           )
           ;;
-        "scaled_psilora_lite")
-          lrs=(0.25 0.5 1.0)
+        "scaled_psilora")
+          lrs=(0.5)
           method_args=(
             "${sgd_args[@]}"
-            --adapter_method lora
-            --adapter_optimizer scaled_psilora
-            --lora_rank "${lora_rank}"
-            --lora_alpha "${lora_rank}"
-            --psilora_lookahead_iters 0
-            --psilora_prox_reg 1e-5
-            --psilora_beta1 0.9
-            --psilora_beta2 0.99
-            --psilora_damping 1e-5
-            --psilora_metric_power 0.5
-            --psilora_kfac_metric true
-            --psilora_metric_type diagonal
-            --psilora_momentum_rank_multiplier 1e-10
-            --learning_rate_for_non_lora 1e-4
+            --adapter_method lora \
+            --adapter_optimizer scaled_psilora \
+            --lora_rank "$lora_rank" \
+            --lora_alpha "$lora_rank" \
+            --psilora_lookahead_iters "0" \
+            --psilora_prox_reg "1e-5" \
+            --psilora_beta1 "0.9" \
+            --psilora_beta2 "0.95" \
+            --psilora_damping "1e-5" \
+            --psilora_kfac_metric "true" \
+            --psilora_metric_power "0.5" \
+            --psilora_metric_type lowrank \
+            --psilora_metric_rank_multiplier "1" \
+            --psilora_momentum_rank_multiplier "1" \
+            --psilora_precondition_frequency "5" \
+            --learning_rate_for_non_lora "1e-4"
           )
           ;;
-        "scaled_psilora_async_lite")
-          lrs=(0.25 0.5 1.0)
-          method_args=(
-            "${sgd_args[@]}"
-            --adapter_method lora
-            --adapter_optimizer scaled_psilora_async
-            --lora_rank "${lora_rank}"
-            --lora_alpha "${lora_rank}"
-            --psilora_lookahead_iters 0
-            --psilora_prox_reg 1e-5
-            --psilora_beta1 0.9
-            --psilora_beta2 0.99
-            --psilora_damping 1e-5
-            --psilora_metric_power 0.5
-            --psilora_kfac_metric true
-            --psilora_metric_type diagonal
-            --psilora_momentum_rank_multiplier 1e-10
-            --learning_rate_for_non_lora 1e-4
-          )
-          ;;
+      "scaled_psilora_lite")
+        lrs=(0.5)
+        method_args=(
+          "${sgd_args[@]}"
+          --adapter_method lora \
+          --adapter_optimizer scaled_psilora \
+          --lora_rank "$lora_rank" \
+          --lora_alpha "$lora_rank" \
+          --psilora_lookahead_iters "0" \
+          --psilora_prox_reg "1e-5" \
+          --psilora_beta1 "0.9" \
+          --psilora_beta2 "0.99" \
+          --psilora_damping "1e-5" \
+          --psilora_kfac_metric "true" \
+          --psilora_metric_power "0.5" \
+          --psilora_metric_type diagonal \
+          --psilora_momentum_rank_multiplier "1e-10" \
+          --learning_rate_for_non_lora "1e-4"
+        )
+        ;;
         *)
           echo "Unknown method: ${method}"
           exit 1
