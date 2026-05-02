@@ -196,7 +196,12 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             "metric_refresh": 0,
             "metric_skipped": 0,
             "metric_time_s": 0.0,
+            "metric_stat_time_s": 0.0,
+            "metric_factor_time_s": 0.0,
+            "metric_transform_time_s": 0.0,
             "projection_time_s": 0.0,
+            "projection_solve_time_s": 0.0,
+            "momentum_time_s": 0.0,
         }
 
     def get_runtime_metrics(self) -> dict[str, float]:
@@ -634,6 +639,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         avg_factor = 1.0 / batch_size if group["loss_reduction"] == "sum" else batch_size
 
         if group["metric_type"] == "dense":
+            stat_start = time.perf_counter()
             metric_in = self.state[weight_in]["metric"]
             metric_out = self.state[weight_out]["metric"]
 
@@ -650,8 +656,10 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             if dist.is_initialized():
                 distributed_mean_reduce_(metric_in)
                 distributed_mean_reduce_(metric_out)
+            self._runtime_stats["metric_stat_time_s"] += float(time.perf_counter() - stat_start)
 
         elif group["metric_type"] == "diagonal":
+            stat_start = time.perf_counter()
             pstate_in = self.state[weight_in]
             pstate_out = self.state[weight_out]
             metric_in = pstate_in["metric"]
@@ -670,6 +678,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             if dist.is_initialized():
                 distributed_mean_reduce_(metric_in)
                 distributed_mean_reduce_(metric_out)
+            self._runtime_stats["metric_stat_time_s"] += float(time.perf_counter() - stat_start)
 
         elif group["metric_type"] == "lowrank":
             if not group["kfac_metric"]:
@@ -679,6 +688,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             input_stat_coefficient = (1.0 - beta2) / batch_size
             output_stat_coefficient = (1.0 - beta2) * avg_factor
 
+            stat_start = time.perf_counter()
             self._update_lowrank_metric_diag(
                 pstate=pstate_in,
                 local_factor=input,
@@ -691,9 +701,11 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 beta2=beta2,
                 stat_coefficient=output_stat_coefficient,
             )
+            self._runtime_stats["metric_stat_time_s"] += float(time.perf_counter() - stat_start)
             if not refresh_lowrank_factor:
                 return
 
+            factor_start = time.perf_counter()
             self._update_lowrank_metric_factor_lorsum(
                 pstate=pstate_in,
                 local_factor=input,
@@ -708,6 +720,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 stat_coefficient=output_stat_coefficient,
                 group=group,
             )
+            self._runtime_stats["metric_factor_time_s"] += float(time.perf_counter() - factor_start)
 
         else:
             raise ValueError(f"Unknown metric type: {group['metric_type']}")
@@ -722,6 +735,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         """Return transformed preconditioner metrics, reusing cache when cadence allows."""
         group = self.param_groups[0]
         if group["metric_type"] == "dense":
+            transform_start = time.perf_counter()
             pstate_in = self.state[weight_in]
             pstate_out = self.state[weight_out]
             cache_in = pstate_in.get("metric_transformed")
@@ -750,9 +764,11 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             pstate_out["metric_transformed"] = metric_out_t
             self._metric_refresh_failures = 0
             self._runtime_stats["metric_refresh"] += 1
+            self._runtime_stats["metric_transform_time_s"] += float(time.perf_counter() - transform_start)
             return metric_in_t, metric_out_t
 
         if group["metric_type"] == "diagonal":
+            transform_start = time.perf_counter()
             pstate_in = self.state[weight_in]
             pstate_out = self.state[weight_out]
             metric_in = pstate_in["metric"]
@@ -786,9 +802,11 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             pstate_in["metric_work_ready"] = True
             pstate_out["metric_work_ready"] = True
             self._runtime_stats["metric_refresh"] += 1
+            self._runtime_stats["metric_transform_time_s"] += float(time.perf_counter() - transform_start)
             return metric_in_work, metric_out_work
 
         if group["metric_type"] == "lowrank":
+            transform_start = time.perf_counter()
             pstate_in = self.state[weight_in]
             pstate_out = self.state[weight_out]
             cache_in = pstate_in.get("metric_transformed")
@@ -829,6 +847,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             pstate_out["metric_transformed"] = metric_out_t
             self._metric_refresh_failures = 0
             self._runtime_stats["metric_refresh"] += 1
+            self._runtime_stats["metric_transform_time_s"] += float(time.perf_counter() - transform_start)
             return metric_in_t, metric_out_t
 
         raise ValueError(f"Unknown metric type: {group['metric_type']}")
@@ -872,6 +891,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         group = self.param_groups[0]
         beta1, _ = group["betas"]
 
+        momentum_start = time.perf_counter()
         buf_factor_in_next, buf_factor_out_next = low_rank_sum(
             factors=[
                 (buf_factor_in, buf_factor_out),
@@ -888,6 +908,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         )
         buf_factor_in.copy_(buf_factor_in_next)
         buf_factor_out.copy_(buf_factor_out_next)
+        self._runtime_stats["momentum_time_s"] += float(time.perf_counter() - momentum_start)
 
     def _step_lora_module_from_factors(
         self,
@@ -1052,6 +1073,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
 
         buf_factor_in = self.state[weight_in]["momentum_factor"]
         buf_factor_out = self.state[weight_out]["momentum_factor"]
+        projection_solve_start = time.perf_counter()
         weight_in_t, weight_out_t = scaled_low_rank_sum(
             factors=[
                 (weight_in, weight_out),
@@ -1063,6 +1085,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             num_iters=self.defaults["lookahead_iters"],
             prox_reg=prox_reg,
         )
+        self._runtime_stats["projection_solve_time_s"] += float(time.perf_counter() - projection_solve_start)
 
         copy_update_and_maybe_shrink_(
             weight_in, weight_out, weight_in_t, weight_out_t,

@@ -528,16 +528,6 @@ def scaled_low_rank_sum(
     eye_r = torch.eye(weight_in_t.shape[0], device=device, dtype=weight_in_t.dtype)
     metric_in, metric_out = metrics
 
-    # Precompute preconditioned factors.
-    pfactors = [
-        (
-            _metric_solve_right(metric_in, factor_in),
-            _metric_solve_left(metric_out, factor_out),
-        )
-        for factor_in, factor_out in factors[1:]
-    ]
-    pfactors = [None] + pfactors  # add dummy for the first factor to match length
-
     # --- Main loop --- #
     weight_in_out, weight_out_out =  weight_in_t, weight_out_t
     for t in range(int(2 * num_iters)):
@@ -549,10 +539,11 @@ def scaled_low_rank_sum(
             pivot = weight_in.mul(prox_reg_in)
             pivot.add_((sweight_out_t.T @ weight_out) @ weight_in, alpha=coefficients[0])
             for j in range(1, len(coefficients)):
-                pfactor_in, _ = pfactors[j]
-                _, factor_out = factors[j]
-                proj_factor = (weight_out_t.T @ factor_out) @ pfactor_in
-                distributed_mean_reduce_(proj_factor)
+                factor_in, factor_out = factors[j]
+                # Contract the sample/rank dimension before applying metric solves.
+                raw_proj_factor = (weight_out_t.T @ factor_out) @ factor_in
+                distributed_mean_reduce_(raw_proj_factor)
+                proj_factor = _metric_solve_right(metric_in, raw_proj_factor)
                 pivot.add_(proj_factor, alpha=coefficients[j])
             # Precondition
             weight_in_out = _solve(
@@ -570,10 +561,11 @@ def scaled_low_rank_sum(
             pivot = weight_out.mul(prox_reg_out)
             pivot.add_(weight_out @ (weight_in @ sweight_in_t.T), alpha=coefficients[0])
             for j in range(1, len(coefficients)):
-                _, pfactor_out = pfactors[j]
-                factor_in, _ = factors[j]
-                proj_factor = pfactor_out @ (factor_in @ weight_in_t.T)
-                distributed_mean_reduce_(proj_factor)
+                factor_in, factor_out = factors[j]
+                # Contract the sample/rank dimension before applying metric solves.
+                raw_proj_factor = factor_out @ (factor_in @ weight_in_t.T)
+                distributed_mean_reduce_(raw_proj_factor)
+                proj_factor = _metric_solve_left(metric_out, raw_proj_factor)
                 pivot.add_(proj_factor, alpha=coefficients[j])
             # Precondition
             weight_out_out = _solve(

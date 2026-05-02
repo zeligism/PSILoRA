@@ -312,6 +312,36 @@ def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() ->
     assert scaled_fp32[1].dtype == torch.float32
 
 
+def test_scaled_low_rank_sum_metric_solve_can_follow_sample_contraction() -> None:
+    torch.manual_seed(73)
+    rank = 3
+    in_features = 7
+    out_features = 5
+    factor_rows = 11
+    weight_in = torch.randn(rank, in_features)
+    weight_out = torch.randn(out_features, rank)
+    factor_in = torch.randn(factor_rows, in_features)
+    factor_out = torch.randn(out_features, factor_rows)
+    metric_in = DiagLowRankMetricPower(
+        torch.randn(2, in_features),
+        diag=torch.rand(in_features).add(0.5),
+        power=0.5,
+    )
+    metric_out = DiagLowRankMetricPower(
+        torch.randn(2, out_features),
+        diag=torch.rand(out_features).add(0.5),
+        power=0.5,
+    )
+
+    precondition_first_in = (weight_out.T @ factor_out) @ metric_in.solve_right(factor_in)
+    contract_first_in = metric_in.solve_right((weight_out.T @ factor_out) @ factor_in)
+    assert torch.allclose(contract_first_in, precondition_first_in, atol=1e-5, rtol=1e-5)
+
+    precondition_first_out = metric_out.solve_left(factor_out) @ (factor_in @ weight_in.T)
+    contract_first_out = metric_out.solve_left(factor_out @ (factor_in @ weight_in.T))
+    assert torch.allclose(contract_first_out, precondition_first_out, atol=1e-5, rtol=1e-5)
+
+
 def test_scaled_psilora_metric_update_uses_clipped_factors() -> None:
     torch.manual_seed(314)
     max_grad_norm = 0.05
