@@ -8,7 +8,7 @@ EXPERIMENT="compare_methods_glue_roberta"
 RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
-SEEDS=(0 1)
+SEEDS=(0)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
 METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "psilora" "psilora_proj" "scaled_psilora" "scaled_psilora_lite" "precond_lora")
 LORA_RANKS=(8)
@@ -203,7 +203,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             )
             ;;
           "scaled_psilora")
-            lrs=(0.2)
+            lrs=(0.5)
             method_args=(
               "${sgd_args[@]}"
               --adapter_method lora \
@@ -211,21 +211,21 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_lookahead_iters "0" \
-              --psilora_prox_reg "1e-3" \
+              --psilora_prox_reg "1e-5" \
               --psilora_beta1 "0.9" \
-              --psilora_beta2 "0.99" \
+              --psilora_beta2 "0.95" \
               --psilora_damping "1e-5" \
               --psilora_kfac_metric "true" \
               --psilora_metric_power "0.5" \
               --psilora_metric_type lowrank \
-              --psilora_metric_rank_multiplier "1e-10" \
-              --psilora_momentum_rank_multiplier "1e-10" \
-              --psilora_precondition_frequency "1" \
+              --psilora_metric_rank_multiplier "1" \
+              --psilora_momentum_rank_multiplier "1" \
+              --psilora_precondition_frequency "5" \
               --learning_rate_for_non_lora "1e-4"
             )
             ;;
           "scaled_psilora_lite")
-            lrs=(0.2)
+            lrs=(0.5)
             method_args=(
               "${sgd_args[@]}"
               --adapter_method lora \
@@ -233,8 +233,8 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_lookahead_iters "0" \
-              --psilora_prox_reg "1e-2" \
-              --psilora_beta1 "0.95" \
+              --psilora_prox_reg "1e-5" \
+              --psilora_beta1 "0.9" \
               --psilora_beta2 "0.95" \
               --psilora_damping "1e-5" \
               --psilora_kfac_metric "true" \
