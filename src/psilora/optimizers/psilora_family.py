@@ -25,6 +25,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
         prox_reg_momentum: float | None = None,
+        min_momentum_prox_reg: float = 0.0,
         momentum: float = 0.0,
         dampening: float = 0.0,
         use_momentum_residual: bool = False,
@@ -41,9 +42,16 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             default=1e-2,
             owner=self.__class__.__name__,
         )
+        resolved_prox_reg_momentum = (
+            resolved_prox_reg
+            if prox_reg_momentum is None
+            else float(prox_reg_momentum)
+        )
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert resolved_prox_reg >= 0.0
+        assert resolved_prox_reg_momentum >= 0.0
+        assert min_momentum_prox_reg >= 0.0
 
         resolved_momentum_rank_multiplier = (
             rank_multiplier
@@ -55,7 +63,8 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             base_lr=lr,
             lookahead_iters=lookahead_iters,
             prox_reg=resolved_prox_reg,
-            prox_reg_momentum=resolved_prox_reg if prox_reg_momentum is None else prox_reg_momentum,
+            prox_reg_momentum=resolved_prox_reg_momentum,
+            min_momentum_prox_reg=float(min_momentum_prox_reg),
             momentum=momentum,
             dampening=dampening,
             use_momentum_residual=use_momentum_residual,
@@ -178,6 +187,10 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 if self.defaults["scale_prox_reg_with_lr"]
                 else self.defaults["prox_reg_momentum"]
             )
+            prox_reg_momentum = max(
+                prox_reg_momentum,
+                self.defaults["min_momentum_prox_reg"],
+            )
             buf_factor_in_next, buf_factor_out_next = low_rank_sum(
                 factors=[
                     (buf_factor_in, buf_factor_out),
@@ -197,6 +210,10 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
                 lr * self.defaults["prox_reg_momentum"]
                 if self.defaults["scale_prox_reg_with_lr"]
                 else self.defaults["prox_reg_momentum"]
+            )
+            prox_reg_momentum = max(
+                prox_reg_momentum,
+                self.defaults["min_momentum_prox_reg"],
             )
             # low_rank_momentum <- alpha * low_rank_momentum + grad_weight + residual
             buf_factor_in_next, buf_factor_out_next = low_rank_sum(
@@ -237,6 +254,7 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
         prox_reg_momentum: float | None = None,
+        min_momentum_prox_reg: float = 0.0,
         momentum: float = 0.0,
         dampening: float = 0.0,
         momentum_rank_multiplier: float | None = None,
@@ -251,15 +269,23 @@ class PSILoraOptimizerProj(PSILoraOptimizerBase):
             default=1e-2,
             owner=self.__class__.__name__,
         )
+        resolved_prox_reg_momentum = (
+            resolved_prox_reg
+            if prox_reg_momentum is None
+            else float(prox_reg_momentum)
+        )
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert resolved_prox_reg >= 0.0
+        assert resolved_prox_reg_momentum >= 0.0
+        assert min_momentum_prox_reg >= 0.0
         del momentum_rank_multiplier, rank_multiplier
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
             prox_reg=resolved_prox_reg,
-            prox_reg_momentum=prox_reg_momentum or resolved_prox_reg,
+            prox_reg_momentum=resolved_prox_reg_momentum,
+            min_momentum_prox_reg=float(min_momentum_prox_reg),
             momentum=momentum,
             dampening=dampening,
             scale_prox_reg_with_lr=scale_prox_reg_with_lr,

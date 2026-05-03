@@ -41,7 +41,11 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
+        update_prox_reg: float | None = None,
+        momentum_prox_reg: float | None = None,
+        metric_prox_reg: float | None = None,
         min_metric_prox_reg: float = 1e-8,
+        min_momentum_prox_reg: float = 0.0,
         min_update_prox_reg: float = 1e-5,
         betas: float = (0.9, 0.999),
         damping: float = 0.1,
@@ -73,10 +77,29 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             default=1e-2,
             owner=self.__class__.__name__,
         )
+        resolved_update_prox_reg = (
+            resolved_prox_reg
+            if update_prox_reg is None
+            else float(update_prox_reg)
+        )
+        resolved_momentum_prox_reg = (
+            resolved_prox_reg
+            if momentum_prox_reg is None
+            else float(momentum_prox_reg)
+        )
+        resolved_metric_prox_reg = (
+            resolved_prox_reg
+            if metric_prox_reg is None
+            else float(metric_prox_reg)
+        )
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert resolved_prox_reg >= 0.0
+        assert resolved_update_prox_reg >= 0.0
+        assert resolved_momentum_prox_reg >= 0.0
+        assert resolved_metric_prox_reg >= 0.0
         assert min_metric_prox_reg >= 0.0
+        assert min_momentum_prox_reg >= 0.0
         assert min_update_prox_reg >= 0.0
         assert metric_type in self.METRIC_TYPES
         assert lowrank_diag_scale >= 0.0
@@ -123,8 +146,12 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,
-            prox_reg=resolved_prox_reg,
+            prox_reg=resolved_update_prox_reg,
+            update_prox_reg=resolved_update_prox_reg,
+            momentum_prox_reg=resolved_momentum_prox_reg,
+            metric_prox_reg=resolved_metric_prox_reg,
             min_metric_prox_reg=min_metric_prox_reg,
+            min_momentum_prox_reg=float(min_momentum_prox_reg),
             min_update_prox_reg=min_update_prox_reg,
             betas=betas,
             damping=damping,
@@ -195,6 +222,13 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         """Return whether this step should apply preconditioned updates."""
         start_step = ScaledPSILoraOptimizer._resolve_start_preconditioning_step(group)
         return step_val >= start_step
+
+    @staticmethod
+    def _resolve_group_prox_reg(group: dict, key: str) -> float:
+        prox_reg = float(group[key])
+        if group["scale_prox_reg_with_lr"]:
+            prox_reg *= float(group["lr"])
+        return prox_reg
 
     def _reset_runtime_stats(self) -> None:
         """Reset per-step runtime counters consumed by the profiler."""
@@ -388,11 +422,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             self._copy_lowrank_metric_factor_(pstate, seed)
             return
 
-        metric_prox_reg = (
-            group["lr"] * group["prox_reg"]
-            if group["scale_prox_reg_with_lr"]
-            else group["prox_reg"]
-        )
+        metric_prox_reg = self._resolve_group_prox_reg(group, "metric_prox_reg")
         metric_prox_reg = max(metric_prox_reg, group["min_metric_prox_reg"])
         next_A, next_B = low_rank_sum(
             factors=[
@@ -595,11 +625,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         beta1, _ = group["betas"]
         buf_factor_in = self.state[weight_in]["momentum_factor"]
         buf_factor_out = self.state[weight_out]["momentum_factor"]
-        prox_reg = (
-            group["lr"] * self.defaults["prox_reg"]
-            if self.defaults["scale_prox_reg_with_lr"]
-            else self.defaults["prox_reg"]
-        )
+        prox_reg = self._resolve_group_prox_reg(group, "momentum_prox_reg")
+        prox_reg = max(prox_reg, group["min_momentum_prox_reg"])
 
         momentum_start = time.perf_counter()
         factors = [(buf_factor_in, buf_factor_out), *grad_factors]
@@ -628,11 +655,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         lr_step: float,
     ) -> None:
         group = self.param_groups[0]
-        prox_reg = (
-            group["lr"] * self.defaults["prox_reg"]
-            if self.defaults["scale_prox_reg_with_lr"]
-            else self.defaults["prox_reg"]
-        )
+        prox_reg = self._resolve_group_prox_reg(group, "update_prox_reg")
         prox_reg = max(prox_reg, self.defaults["min_update_prox_reg"])
 
         buf_factor_in = self.state[weight_in]["momentum_factor"]
@@ -990,10 +1013,9 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             ],
             coefficients=[beta1, 1 - beta1],
             num_iters=group["lookahead_iters"],
-            prox_reg=(
-                group["lr"] * self.defaults["prox_reg"]
-                if self.defaults["scale_prox_reg_with_lr"]
-                else self.defaults["prox_reg"]
+            prox_reg=max(
+                self._resolve_group_prox_reg(group, "momentum_prox_reg"),
+                group["min_momentum_prox_reg"],
             ),
             output_dtype=torch.float32 if self._uses_fp32_path(group) else None,
         )
@@ -1077,11 +1099,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
     ) -> None:
         """Apply scaled PSI-LoRA parameter update for the configured momentum mode."""
         group = self.param_groups[0]
-        prox_reg = (
-            group["lr"] * self.defaults["prox_reg"]
-            if self.defaults["scale_prox_reg_with_lr"]
-            else self.defaults["prox_reg"]
-        )
+        prox_reg = self._resolve_group_prox_reg(group, "update_prox_reg")
         prox_reg = max(prox_reg, self.defaults["min_update_prox_reg"])
 
         if group["scaled_momentum_mode"] == "fista":

@@ -5,7 +5,11 @@ optimizer:
   _partial_: True
   lr: ${lr}
   prox_reg: ${psilora_prox_reg}
+  update_prox_reg: ${psilora_update_prox_reg}
+  momentum_prox_reg: ${psilora_momentum_prox_reg}
+  metric_prox_reg: ${psilora_metric_prox_reg}
   min_metric_prox_reg: ${psilora_min_metric_prox_reg}
+  min_momentum_prox_reg: ${psilora_min_momentum_prox_reg}
   min_update_prox_reg: ${psilora_min_update_prox_reg}
   lookahead_iters: ${psilora_iters}
 

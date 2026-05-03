@@ -36,6 +36,14 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
             "/tmp/psilora-test",
             "--psilora_prox_reg",
             "2.5e-2",
+            "--psilora_update_prox_reg",
+            "3.5e-2",
+            "--psilora_momentum_prox_reg",
+            "4.5e-2",
+            "--psilora_metric_prox_reg",
+            "5.5e-2",
+            "--psilora_min_momentum_prox_reg",
+            "6.5e-2",
             "--psilora_rank_multiplier",
             "2.5",
             "--psilora_momentum_rank_multiplier",
@@ -58,6 +66,10 @@ def test_psilora_training_args_accept_new_runtime_knobs() -> None:
     )
 
     assert args.psilora_prox_reg == 2.5e-2
+    assert args.psilora_update_prox_reg == 3.5e-2
+    assert args.psilora_momentum_prox_reg == 4.5e-2
+    assert args.psilora_metric_prox_reg == 5.5e-2
+    assert args.psilora_min_momentum_prox_reg == 6.5e-2
     assert args.psilora_rank_multiplier == 2.5
     assert args.psilora_momentum_rank_multiplier == 3.5
     assert args.psilora_metric_rank_multiplier == 4.5
@@ -92,6 +104,36 @@ def test_resolve_psilora_hyperparams_reads_canonical_prox_reg() -> None:
     )
     resolved = resolve_psilora_hyperparams(args)
     assert resolved.prox_reg == 4.0
+    assert resolved.update_prox_reg == 4.0
+    assert resolved.momentum_prox_reg == 4.0
+    assert resolved.metric_prox_reg == 4.0
+    assert resolved.min_momentum_prox_reg == 0.0
+
+
+def test_resolve_psilora_hyperparams_uses_dedicated_prox_reg_overrides() -> None:
+    parser = HfArgumentParser((PSILoRATrainingArguments,))
+    (args,) = parser.parse_args_into_dataclasses(
+        args=[
+            "--output_dir",
+            "/tmp/psilora-test",
+            "--psilora_prox_reg",
+            "4.0",
+            "--psilora_update_prox_reg",
+            "0.0",
+            "--psilora_momentum_prox_reg",
+            "5.0",
+            "--psilora_metric_prox_reg",
+            "6.0",
+            "--psilora_min_momentum_prox_reg",
+            "7.0",
+        ]
+    )
+    resolved = resolve_psilora_hyperparams(args)
+    assert resolved.prox_reg == 4.0
+    assert resolved.update_prox_reg == 0.0
+    assert resolved.momentum_prox_reg == 5.0
+    assert resolved.metric_prox_reg == 6.0
+    assert resolved.min_momentum_prox_reg == 7.0
 
 
 def test_resolve_psilora_hyperparams_prefers_dedicated_rank_multiplier_overrides() -> None:

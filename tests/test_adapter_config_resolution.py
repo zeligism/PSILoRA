@@ -30,6 +30,12 @@ def _make_training_args(**overrides):
         lora_rank=8,
         lora_alpha=16.0,
         psilora_prox_reg=1e-5,
+        psilora_update_prox_reg=None,
+        psilora_momentum_prox_reg=None,
+        psilora_metric_prox_reg=None,
+        psilora_min_metric_prox_reg=1e-8,
+        psilora_min_momentum_prox_reg=0.0,
+        psilora_min_update_prox_reg=1e-5,
         psilora_lookahead_iters=1,
         psilora_rank_multiplier=1.0,
         psilora_momentum_rank_multiplier=None,
@@ -120,11 +126,32 @@ def test_reject_legacy_adapter_cli_flags_allows_new_interface() -> None:
 
 
 def test_resolve_psilora_hyperparams_uses_canonical_fields_only() -> None:
-    args = _make_training_args(psilora_prox_reg=3e-2, psilora_lookahead_iters=4, psilora_metric_power=0.25)
+    args = _make_training_args(
+        psilora_prox_reg=3e-2,
+        psilora_update_prox_reg=4e-2,
+        psilora_momentum_prox_reg=5e-2,
+        psilora_metric_prox_reg=6e-2,
+        psilora_min_momentum_prox_reg=7e-2,
+        psilora_lookahead_iters=4,
+        psilora_metric_power=0.25,
+    )
     resolved = resolve_psilora_hyperparams(args)
     assert resolved.prox_reg == pytest.approx(3e-2)
+    assert resolved.update_prox_reg == pytest.approx(4e-2)
+    assert resolved.momentum_prox_reg == pytest.approx(5e-2)
+    assert resolved.metric_prox_reg == pytest.approx(6e-2)
+    assert resolved.min_momentum_prox_reg == pytest.approx(7e-2)
     assert resolved.lookahead_iters == 4
     assert resolved.metric_power == pytest.approx(0.25)
+
+
+def test_resolve_psilora_hyperparams_falls_back_to_shared_prox_reg() -> None:
+    args = _make_training_args(psilora_prox_reg=3e-2)
+    resolved = resolve_psilora_hyperparams(args)
+    assert resolved.update_prox_reg == pytest.approx(3e-2)
+    assert resolved.momentum_prox_reg == pytest.approx(3e-2)
+    assert resolved.metric_prox_reg == pytest.approx(3e-2)
+    assert resolved.min_momentum_prox_reg == pytest.approx(0.0)
 
 
 def test_resolve_psilora_hyperparams_maps_rank_and_new_runtime_knobs() -> None:
@@ -187,6 +214,22 @@ def test_validate_adapter_flags_rejects_invalid_runtime_knobs() -> None:
                 adapter_method="lora",
                 adapter_optimizer="psilora",
                 psilora_metric_rank_multiplier=0.0,
+            )
+        )
+    with pytest.raises(ValueError, match="psilora_metric_prox_reg"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="scaled_psilora",
+                psilora_metric_prox_reg=-1e-3,
+            )
+        )
+    with pytest.raises(ValueError, match="psilora_min_momentum_prox_reg"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="scaled_psilora",
+                psilora_min_momentum_prox_reg=-1e-3,
             )
         )
 

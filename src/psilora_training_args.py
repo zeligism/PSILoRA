@@ -31,7 +31,11 @@ PSILORA_OPTIMIZER_CHOICES = (
 
 PSILORA_HPARAM_DEFAULTS = {
     "psilora_prox_reg": 1e-5,
+    "psilora_update_prox_reg": None,
+    "psilora_momentum_prox_reg": None,
+    "psilora_metric_prox_reg": None,
     "psilora_min_metric_prox_reg": 1e-8,
+    "psilora_min_momentum_prox_reg": 0.0,
     "psilora_min_update_prox_reg": 1e-5,
     "psilora_lookahead_iters": 1,
     "psilora_damping": 1e-5,
@@ -137,7 +141,11 @@ class ResolvedAdapterConfig:
 @dataclass(frozen=True)
 class ResolvedPSILoRAHyperparams:
     prox_reg: float
+    update_prox_reg: float
+    momentum_prox_reg: float
+    metric_prox_reg: float
     min_metric_prox_reg: float
+    min_momentum_prox_reg: float
     min_update_prox_reg: float
     lookahead_iters: int
     damping: float
@@ -208,13 +216,29 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         prox_reg = PSILORA_HPARAM_DEFAULTS["psilora_prox_reg"]
     else:
         prox_reg = float(raw_prox_reg)
+    raw_update_prox_reg = getattr(training_args, "psilora_update_prox_reg", None)
+    raw_momentum_prox_reg = getattr(training_args, "psilora_momentum_prox_reg", None)
+    raw_metric_prox_reg = getattr(training_args, "psilora_metric_prox_reg", None)
+    update_prox_reg = prox_reg if raw_update_prox_reg is None else float(raw_update_prox_reg)
+    momentum_prox_reg = prox_reg if raw_momentum_prox_reg is None else float(raw_momentum_prox_reg)
+    metric_prox_reg = prox_reg if raw_metric_prox_reg is None else float(raw_metric_prox_reg)
     return ResolvedPSILoRAHyperparams(
         prox_reg=float(prox_reg),
+        update_prox_reg=float(update_prox_reg),
+        momentum_prox_reg=float(momentum_prox_reg),
+        metric_prox_reg=float(metric_prox_reg),
         min_metric_prox_reg=float(
             getattr(
                 training_args,
                 "psilora_min_metric_prox_reg",
                 PSILORA_HPARAM_DEFAULTS["psilora_min_metric_prox_reg"],
+            )
+        ),
+        min_momentum_prox_reg=float(
+            getattr(
+                training_args,
+                "psilora_min_momentum_prox_reg",
+                PSILORA_HPARAM_DEFAULTS["psilora_min_momentum_prox_reg"],
             )
         ),
         min_update_prox_reg=float(
@@ -501,6 +525,20 @@ def validate_adapter_flags(training_args):
             raise ValueError("PSI-LoRA adapter optimizers currently require an SGD optimizer.")
         if training_args.weight_decay != 0.0:
             raise ValueError("PSI-LoRA adapter optimizers currently require `--weight_decay 0.0`.")
+        if psilora_hparams.prox_reg < 0:
+            raise ValueError("`--psilora_prox_reg` must be >= 0.")
+        if psilora_hparams.update_prox_reg < 0:
+            raise ValueError("`--psilora_update_prox_reg` must be >= 0 when provided.")
+        if psilora_hparams.momentum_prox_reg < 0:
+            raise ValueError("`--psilora_momentum_prox_reg` must be >= 0 when provided.")
+        if psilora_hparams.metric_prox_reg < 0:
+            raise ValueError("`--psilora_metric_prox_reg` must be >= 0 when provided.")
+        if psilora_hparams.min_metric_prox_reg < 0:
+            raise ValueError("`--psilora_min_metric_prox_reg` must be >= 0.")
+        if psilora_hparams.min_momentum_prox_reg < 0:
+            raise ValueError("`--psilora_min_momentum_prox_reg` must be >= 0.")
+        if psilora_hparams.min_update_prox_reg < 0:
+            raise ValueError("`--psilora_min_update_prox_reg` must be >= 0.")
         if psilora_hparams.lookahead_iters < 0:
             raise ValueError("`--psilora_lookahead_iters` must be >= 0.")
         if training_args.learning_rate_for_non_lora <= 0:
@@ -653,11 +691,27 @@ class PSILoRATrainingArguments(TrainingArguments):
     )
     psilora_prox_reg: Optional[float] = field(
         default=None,
-        metadata={"help": "PSI-LoRA proximal regularization weight (defaults to 1e-5 when omitted)."},
+        metadata={"help": "Shared PSI-LoRA proximal regularization fallback (defaults to 1e-5 when omitted)."},
+    )
+    psilora_update_prox_reg: Optional[float] = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_update_prox_reg"],
+        metadata={"help": "PSI-LoRA update projection proximal regularization. Defaults to `--psilora_prox_reg`."},
+    )
+    psilora_momentum_prox_reg: Optional[float] = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_momentum_prox_reg"],
+        metadata={"help": "PSI-LoRA momentum projection proximal regularization. Defaults to `--psilora_prox_reg`."},
+    )
+    psilora_metric_prox_reg: Optional[float] = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_metric_prox_reg"],
+        metadata={"help": "Scaled PSI-LoRA metric-factor proximal regularization. Defaults to `--psilora_prox_reg`."},
     )
     psilora_min_metric_prox_reg: float = field(
         default=PSILORA_HPARAM_DEFAULTS["psilora_min_metric_prox_reg"],
         metadata={"help": "Minimum proximal regularization used for scaled PSI-LoRA metric factor solves."},
+    )
+    psilora_min_momentum_prox_reg: float = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_min_momentum_prox_reg"],
+        metadata={"help": "Minimum proximal regularization used for PSI-LoRA momentum projection solves."},
     )
     psilora_min_update_prox_reg: float = field(
         default=PSILORA_HPARAM_DEFAULTS["psilora_min_update_prox_reg"],

@@ -386,6 +386,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
         prox_reg_momentum: float | None = None,
+        min_momentum_prox_reg: float = 0.0,
         momentum: float = 0.0,
         dampening: float = 0.0,
         use_momentum_residual: bool = False,
@@ -407,6 +408,7 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             lookahead_iters=lookahead_iters,
             prox_reg=prox_reg,
             prox_reg_momentum=prox_reg_momentum,
+            min_momentum_prox_reg=min_momentum_prox_reg,
             momentum=momentum,
             dampening=dampening,
             use_momentum_residual=use_momentum_residual,
@@ -498,6 +500,10 @@ class PSILoraAsyncOptimizer(_AsyncLoRABase, PSILoraOptimizer):
             lr * self.defaults["prox_reg_momentum"]
             if self.defaults["scale_prox_reg_with_lr"]
             else self.defaults["prox_reg_momentum"]
+        )
+        prox_reg_momentum = max(
+            prox_reg_momentum,
+            self.defaults["min_momentum_prox_reg"],
         )
 
         if not self.defaults["use_momentum_residual"]:
@@ -616,7 +622,11 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
+        update_prox_reg: float | None = None,
+        momentum_prox_reg: float | None = None,
+        metric_prox_reg: float | None = None,
         min_metric_prox_reg: float = 1e-8,
+        min_momentum_prox_reg: float = 0.0,
         min_update_prox_reg: float = 1e-5,
         betas: tuple[float, float] = (0.9, 0.999),
         damping: float = 0.1,
@@ -651,7 +661,11 @@ class ScaledPSILoraAsyncOptimizer(_AsyncLoRABase, ScaledPSILoraOptimizer):
             lr=lr,
             lookahead_iters=lookahead_iters,
             prox_reg=prox_reg,
+            update_prox_reg=update_prox_reg,
+            momentum_prox_reg=momentum_prox_reg,
+            metric_prox_reg=metric_prox_reg,
             min_metric_prox_reg=min_metric_prox_reg,
+            min_momentum_prox_reg=min_momentum_prox_reg,
             min_update_prox_reg=min_update_prox_reg,
             betas=betas,
             damping=damping,

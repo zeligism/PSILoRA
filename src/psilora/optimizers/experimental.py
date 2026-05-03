@@ -26,6 +26,7 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
         prox_reg_momentum: float | None = None,
+        min_momentum_prox_reg: float = 0.0,
         momentum: float = 0.0,
         dampening: float = 0.0,
         use_momentum_residual: bool = False,
@@ -46,7 +47,7 @@ class PSILoraOptimizerFISTA(PSILoraOptimizerBase):
         assert lookahead_iters >= 0
         assert resolved_prox_reg >= 0.0
 
-        del use_momentum_residual, momentum_rank_multiplier, rank_multiplier
+        del prox_reg_momentum, min_momentum_prox_reg, use_momentum_residual, momentum_rank_multiplier, rank_multiplier
         defaults = dict(
             lr=lr,
             lookahead_iters=lookahead_iters,

@@ -1,6 +1,7 @@
 import torch
 import pytest
 
+import src.psilora.optimizers.scaled as scaled_module
 from src.models import LoRALinear
 from src.psilora.optimizers import (
     PSILORA_MODULE_KEY,
@@ -62,6 +63,10 @@ def _freeze_non_lora_params(model: LoRALinear) -> None:
 def _solve_with_jitter(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     eye = torch.eye(matrix.shape[-1], device=matrix.device, dtype=matrix.dtype)
     return torch.linalg.solve(matrix + eye.mul(1e-6), rhs)
+
+
+def _assert_seen_prox_reg(values: list[float], expected: float) -> None:
+    assert any(value == pytest.approx(expected) for value in values)
 
 
 @torch.no_grad()
@@ -372,6 +377,60 @@ def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() ->
     )
     assert scaled_fp32[0].dtype == torch.float32
     assert scaled_fp32[1].dtype == torch.float32
+
+
+def test_scaled_psilora_uses_dedicated_update_momentum_and_metric_prox_regs(monkeypatch) -> None:
+    torch.manual_seed(72)
+    seen_low_rank_prox_regs: list[float] = []
+    seen_scaled_prox_regs: list[float] = []
+
+    original_low_rank_sum = scaled_module.low_rank_sum
+    original_scaled_low_rank_sum = scaled_module.scaled_low_rank_sum
+
+    def capture_low_rank_sum(*args, **kwargs):
+        seen_low_rank_prox_regs.append(float(kwargs["prox_reg"]))
+        return original_low_rank_sum(*args, **kwargs)
+
+    def capture_scaled_low_rank_sum(*args, **kwargs):
+        seen_scaled_prox_regs.append(float(kwargs["prox_reg"]))
+        return original_scaled_low_rank_sum(*args, **kwargs)
+
+    monkeypatch.setattr(scaled_module, "low_rank_sum", capture_low_rank_sum)
+    monkeypatch.setattr(scaled_module, "scaled_low_rank_sum", capture_scaled_low_rank_sum)
+
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    _freeze_non_lora_params(model)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=9e-2,
+        update_prox_reg=1e-3,
+        momentum_prox_reg=2e-6,
+        metric_prox_reg=3e-3,
+        min_metric_prox_reg=0.0,
+        min_momentum_prox_reg=2e-3,
+        min_update_prox_reg=0.0,
+        betas=(0.9, 0.9),
+        damping=1e-4,
+        metric_type="lowrank",
+        kfac_metric=True,
+        metric_power=0.5,
+        loss_reduction="mean",
+        scale_prox_reg_with_lr=False,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+    batches = [
+        (torch.randn(3, 5), torch.randn(3, 4)),
+        (torch.randn(3, 5), torch.randn(3, 4)),
+    ]
+    _run_scaled_steps(model=model, optimizer=optimizer, batches=batches)
+
+    _assert_seen_prox_reg(seen_scaled_prox_regs, 1e-3)
+    _assert_seen_prox_reg(seen_low_rank_prox_regs, 2e-3)
+    _assert_seen_prox_reg(seen_low_rank_prox_regs, 3e-3)
+    assert optimizer.defaults["prox_reg"] == pytest.approx(1e-3)
 
 
 def test_scaled_low_rank_sum_metric_solve_can_follow_sample_contraction() -> None:

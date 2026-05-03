@@ -5,5 +5,5 @@ optimizer:
   _partial_: True
   lr: ${lr}
   momentum: ${momentum}
-  prox_reg: ${psilora_prox_reg}
+  prox_reg: ${psilora_update_prox_reg}
   lookahead_iters: ${psilora_iters}

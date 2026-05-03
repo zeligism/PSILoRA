@@ -34,6 +34,12 @@ def _make_training_args(**overrides):
         adapter_method="full",
         adapter_optimizer="default",
         psilora_prox_reg=1e-5,
+        psilora_update_prox_reg=None,
+        psilora_momentum_prox_reg=None,
+        psilora_metric_prox_reg=None,
+        psilora_min_metric_prox_reg=1e-8,
+        psilora_min_momentum_prox_reg=0.0,
+        psilora_min_update_prox_reg=1e-5,
         psilora_lookahead_iters=1,
         psilora_damping=1e-5,
         psilora_beta1=0.9,
@@ -120,6 +126,8 @@ def test_psilora_kwargs_use_params_and_model_context() -> None:
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
     assert optimizer_kwargs["prox_reg"] == pytest.approx(args.psilora_prox_reg)
+    assert optimizer_kwargs["prox_reg_momentum"] == pytest.approx(args.psilora_prox_reg)
+    assert optimizer_kwargs["min_momentum_prox_reg"] == pytest.approx(0.0)
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
     assert "metric_rank_multiplier" not in optimizer_kwargs
     assert "rank_multiplier" not in optimizer_kwargs
@@ -144,6 +152,10 @@ def test_scaled_psilora_kwargs_use_params_and_model_context() -> None:
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
     assert optimizer_kwargs["prox_reg"] == pytest.approx(args.psilora_prox_reg)
+    assert optimizer_kwargs["update_prox_reg"] == pytest.approx(args.psilora_prox_reg)
+    assert optimizer_kwargs["momentum_prox_reg"] == pytest.approx(args.psilora_prox_reg)
+    assert optimizer_kwargs["metric_prox_reg"] == pytest.approx(args.psilora_prox_reg)
+    assert optimizer_kwargs["min_momentum_prox_reg"] == pytest.approx(0.0)
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
     assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(args.psilora_rank_multiplier)
     assert optimizer_kwargs["metric_type"] == "diagonal"
@@ -160,6 +172,9 @@ def test_f3_psilora_kwargs_use_simple_fixed_interface() -> None:
         adapter_optimizer="f3_psilora",
         optim="sgd",
         psilora_prox_reg=3e-5,
+        psilora_update_prox_reg=4e-5,
+        psilora_momentum_prox_reg=5e-5,
+        psilora_min_momentum_prox_reg=6e-6,
         psilora_beta1=0.8,
         psilora_beta2=0.95,
         psilora_damping=1e-5,
@@ -174,6 +189,9 @@ def test_f3_psilora_kwargs_use_simple_fixed_interface() -> None:
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
     assert optimizer_kwargs["prox_reg"] == pytest.approx(3e-5)
+    assert optimizer_kwargs["update_prox_reg"] == pytest.approx(4e-5)
+    assert optimizer_kwargs["momentum_prox_reg"] == pytest.approx(5e-5)
+    assert optimizer_kwargs["min_momentum_prox_reg"] == pytest.approx(6e-6)
     assert optimizer_kwargs["min_update_prox_reg"] == pytest.approx(7e-6)
     assert optimizer_kwargs["betas"] == pytest.approx((0.8, 0.95))
     assert optimizer_kwargs["damping"] == pytest.approx(1e-5)
@@ -255,6 +273,9 @@ def test_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
         adapter_optimizer="psilora",
         optim="sgd",
         psilora_prox_reg=3e-2,
+        psilora_update_prox_reg=4e-2,
+        psilora_momentum_prox_reg=5e-2,
+        psilora_min_momentum_prox_reg=6e-3,
         psilora_rank_multiplier=2.0,
         psilora_scale_prox_reg_with_lr=False,
     )
@@ -262,7 +283,9 @@ def test_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
 
     _, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
 
-    assert optimizer_kwargs["prox_reg"] == pytest.approx(3e-2)
+    assert optimizer_kwargs["prox_reg"] == pytest.approx(4e-2)
+    assert optimizer_kwargs["prox_reg_momentum"] == pytest.approx(5e-2)
+    assert optimizer_kwargs["min_momentum_prox_reg"] == pytest.approx(6e-3)
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(2.0)
     assert optimizer_kwargs["scale_prox_reg_with_lr"] is False
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
@@ -274,6 +297,10 @@ def test_scaled_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
         adapter_optimizer="scaled_psilora",
         optim="sgd",
         psilora_prox_reg=3e-2,
+        psilora_update_prox_reg=4e-2,
+        psilora_momentum_prox_reg=5e-2,
+        psilora_metric_prox_reg=6e-2,
+        psilora_min_momentum_prox_reg=7e-3,
         psilora_rank_multiplier=2.0,
         psilora_metric_type="lowrank",
         psilora_lowrank_diag_scale=0.25,
@@ -286,6 +313,10 @@ def test_scaled_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
     _, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
 
     assert optimizer_kwargs["prox_reg"] == pytest.approx(3e-2)
+    assert optimizer_kwargs["update_prox_reg"] == pytest.approx(4e-2)
+    assert optimizer_kwargs["momentum_prox_reg"] == pytest.approx(5e-2)
+    assert optimizer_kwargs["metric_prox_reg"] == pytest.approx(6e-2)
+    assert optimizer_kwargs["min_momentum_prox_reg"] == pytest.approx(7e-3)
     assert optimizer_kwargs["momentum_rank_multiplier"] == pytest.approx(2.0)
     assert optimizer_kwargs["metric_rank_multiplier"] == pytest.approx(2.0)
     assert optimizer_kwargs["metric_type"] == "lowrank"
@@ -337,7 +368,16 @@ def test_hf_async_psilora_variants_build_supported_optimizer_kwargs(
     assert tuple(optimizer_kwargs["params"]) == tuple(model.parameters())
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
-    assert optimizer_kwargs["prox_reg"] == pytest.approx(args.psilora_prox_reg)
+    if optimizer_name == "psilora_async":
+        assert optimizer_kwargs["prox_reg"] == pytest.approx(args.psilora_prox_reg)
+        assert optimizer_kwargs["prox_reg_momentum"] == pytest.approx(args.psilora_prox_reg)
+        assert optimizer_kwargs["min_momentum_prox_reg"] == pytest.approx(0.0)
+    else:
+        assert optimizer_kwargs["prox_reg"] == pytest.approx(args.psilora_prox_reg)
+        assert optimizer_kwargs["update_prox_reg"] == pytest.approx(args.psilora_prox_reg)
+        assert optimizer_kwargs["momentum_prox_reg"] == pytest.approx(args.psilora_prox_reg)
+        assert optimizer_kwargs["metric_prox_reg"] == pytest.approx(args.psilora_prox_reg)
+        assert optimizer_kwargs["min_momentum_prox_reg"] == pytest.approx(0.0)
     assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
 
     if optimizer_name == "psilora_async":
