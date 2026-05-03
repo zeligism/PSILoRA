@@ -59,6 +59,11 @@ def _freeze_non_lora_params(model: LoRALinear) -> None:
             param.requires_grad_(False)
 
 
+def _solve_with_jitter(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    eye = torch.eye(matrix.shape[-1], device=matrix.device, dtype=matrix.dtype)
+    return torch.linalg.solve(matrix + eye.mul(1e-6), rhs)
+
+
 @torch.no_grad()
 def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
     group = optimizer.param_groups[0]
@@ -260,6 +265,63 @@ def test_low_rank_sum_does_not_mutate_input_factors() -> None:
     assert torch.allclose(weight_out, before[1], atol=0.0, rtol=0.0)
     assert torch.allclose(grad_factor_in, before[2], atol=0.0, rtol=0.0)
     assert torch.allclose(grad_factor_out, before[3], atol=0.0, rtol=0.0)
+
+
+def test_low_rank_sum_zero_iters_returns_one_shot_solution() -> None:
+    torch.manual_seed(2027)
+    weight_in = torch.randn(3, 6)
+    weight_out = torch.randn(5, 3)
+    grad_factor_in = torch.randn(4, 6)
+    grad_factor_out = torch.randn(5, 4)
+    coefficients = (1.0, -0.17)
+    prox_reg = 3e-2
+
+    next_in, next_out = low_rank_sum(
+        factors=((weight_in, weight_out), (grad_factor_in, grad_factor_out)),
+        coefficients=coefficients,
+        num_iters=0,
+        prox_reg=prox_reg,
+    )
+
+    eye = torch.eye(weight_in.shape[0], dtype=torch.float32)
+    expected_in_pivot = weight_in.mul(prox_reg)
+    expected_in_pivot = expected_in_pivot.add((weight_out.T @ weight_out) @ weight_in, alpha=coefficients[0])
+    expected_in_pivot = expected_in_pivot.add(
+        (weight_out.T @ grad_factor_out) @ grad_factor_in,
+        alpha=coefficients[1],
+    )
+    expected_in = _solve_with_jitter(weight_out.T @ weight_out + eye.mul(prox_reg), expected_in_pivot)
+
+    expected_out_pivot = weight_out.mul(prox_reg)
+    expected_out_pivot = expected_out_pivot.add(weight_out @ (weight_in @ weight_in.T), alpha=coefficients[0])
+    expected_out_pivot = expected_out_pivot.add(
+        grad_factor_out @ (grad_factor_in @ weight_in.T),
+        alpha=coefficients[1],
+    )
+    expected_out = _solve_with_jitter(weight_in @ weight_in.T + eye.mul(prox_reg), expected_out_pivot.T).T
+
+    assert not torch.allclose(next_in, weight_in)
+    assert not torch.allclose(next_out, weight_out)
+    assert torch.allclose(next_in, expected_in, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(next_out, expected_out, atol=1e-6, rtol=1e-6)
+
+
+def test_low_rank_sum_zero_iters_updates_rank_one_momentum_from_zero_output_factor() -> None:
+    torch.manual_seed(2028)
+    momentum_in = torch.randn(1, 6)
+    momentum_out = torch.zeros(5, 1)
+    grad_factor_in = torch.randn(4, 6)
+    grad_factor_out = torch.randn(5, 4)
+
+    _, next_out = low_rank_sum(
+        factors=((momentum_in, momentum_out), (grad_factor_in, grad_factor_out)),
+        coefficients=(0.9, 0.1),
+        num_iters=0,
+        prox_reg=1e-2,
+    )
+
+    assert next_out.norm() > 0.0
+    assert not torch.allclose(next_out, momentum_out)
 
 
 def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() -> None:

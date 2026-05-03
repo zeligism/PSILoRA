@@ -48,7 +48,7 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
     )
 
     lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-    assert len(lines) == 18
+    assert len(lines) == 20
 
     expected_labels = {
         "[toy:full]",
@@ -60,6 +60,7 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
         "[toy:psilora_async]",
         "[toy:scaled_psilora]",
         "[toy:scaled_psilora_async]",
+        "[toy:f3_psilora]",
         "[hf_glue:full]",
         "[hf_glue:lora]",
         "[hf_glue:svdlora]",
@@ -69,6 +70,7 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
         "[hf_glue:psilora_async]",
         "[hf_glue:scaled_psilora]",
         "[hf_glue:scaled_psilora_async]",
+        "[hf_glue:f3_psilora]",
     }
 
     found_labels = {line.split(" ", 1)[0] for line in lines}
@@ -96,6 +98,12 @@ def test_profile_benchmark_dry_run_matrix_and_step_settings() -> None:
         if line.startswith("[hf_glue:scaled_psilora_async]"):
             assert "--adapter_optimizer scaled_psilora_async" in line
             assert "--psilora_kfac_metric true" in line
+        if line.startswith("[toy:f3_psilora]"):
+            assert "optimizer=f3_psilora" in line
+            assert "psilora_betas=[0.9,0.99]" in line
+        if line.startswith("[hf_glue:f3_psilora]"):
+            assert "--adapter_optimizer f3_psilora" in line
+            assert "--psilora_lookahead_iters 0" in line
 
 
 def test_run_case_falls_back_to_regex_when_profile_has_no_structured_fallback(

@@ -33,6 +33,7 @@ DEFAULT_METHODS = (
     "psilora_async",
     "scaled_psilora",
     "scaled_psilora_async",
+    "f3_psilora",
 )
 DEFAULT_FALLBACK_PATTERN = r"Fallback .* step"
 HF_CACHE_ENV_VARS = (
@@ -219,6 +220,13 @@ def _toy_method_args(method: str) -> list[str]:
             "lr=0.05",
             "psilora_iters=1",
         ]
+    if method == "f3_psilora":
+        return [
+            "method=lora",
+            "optimizer=f3_psilora",
+            "lr=0.05",
+            "psilora_betas=[0.9,0.99]",
+        ]
     raise ValueError(f"Unsupported toy method '{method}'.")
 
 
@@ -403,6 +411,35 @@ def _hf_method_args(method: str) -> list[str]:
             "--learning_rate_for_non_lora",
             "1e-3",
         ]
+    if method == "f3_psilora":
+        return [
+            "--optim",
+            "sgd",
+            "--learning_rate",
+            "5e-2",
+            "--momentum",
+            "0.9",
+            "--weight_decay",
+            "0.0",
+            "--max_grad_norm",
+            "1.0",
+            "--adapter_method",
+            "lora",
+            "--adapter_optimizer",
+            "f3_psilora",
+            "--lora_rank",
+            "4",
+            "--lora_alpha",
+            "4",
+            "--psilora_lookahead_iters",
+            "0",
+            "--psilora_beta1",
+            "0.9",
+            "--psilora_beta2",
+            "0.99",
+            "--learning_rate_for_non_lora",
+            "1e-3",
+        ]
     raise ValueError(f"Unsupported HF method '{method}'.")
 
 
@@ -549,6 +586,11 @@ def run_case(case: BenchmarkCase, *, fallback_pattern: re.Pattern[str]) -> dict[
     metric_refresh_mean = float(metrics.get("metric_refresh", {}).get("mean", 0.0))
     metric_skipped_mean = float(metrics.get("metric_skipped", {}).get("mean", 0.0))
     optimizer_wait_time_mean = float(metrics.get("optimizer_wait_time_s", {}).get("mean", 0.0))
+    projection_time_mean = float(metrics.get("projection_time_s", {}).get("mean", 0.0))
+    metric_stat_time_mean = float(metrics.get("metric_stat_time_s", {}).get("mean", 0.0))
+    metric_transform_time_mean = float(metrics.get("metric_transform_time_s", {}).get("mean", 0.0))
+    update_time_mean = float(metrics.get("update_time_s", {}).get("mean", 0.0))
+    accumulated_modules_mean = float(metrics.get("accumulated_modules", {}).get("mean", 0.0))
 
     return {
         "suite": case.suite,
@@ -571,6 +613,11 @@ def run_case(case: BenchmarkCase, *, fallback_pattern: re.Pattern[str]) -> dict[
         "metric_refresh_mean": metric_refresh_mean,
         "metric_skipped_mean": metric_skipped_mean,
         "optimizer_wait_time_mean_s": optimizer_wait_time_mean,
+        "projection_time_mean_s": projection_time_mean,
+        "metric_stat_time_mean_s": metric_stat_time_mean,
+        "metric_transform_time_mean_s": metric_transform_time_mean,
+        "update_time_mean_s": update_time_mean,
+        "accumulated_modules_mean": accumulated_modules_mean,
         "command": " ".join(str(token) for token in case.command),
     }
 
@@ -629,18 +676,21 @@ def write_markdown_report(
     lines.append("")
     lines.append(
         "| Suite | Method | Status | Mean Step (s) | Peak Alloc (B) | Peak Reserved (B) | "
-        "Async Submitted | Async Fallback | Opt Wait (s) | Fallback Regex |"
+        "Async Submitted | Async Fallback | Opt Wait (s) | Projection (s) | Update (s) | Fallback Regex |"
     )
-    lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for report in case_reports:
         async_submitted_mean = float(report.get("async_submitted_mean", 0.0))
         async_fallback_mean = float(report.get("async_fallback_mean", 0.0))
         optimizer_wait_time_mean_s = float(report.get("optimizer_wait_time_mean_s", 0.0))
+        projection_time_mean_s = float(report.get("projection_time_mean_s", 0.0))
+        update_time_mean_s = float(report.get("update_time_mean_s", 0.0))
         lines.append(
             f"| {report['suite']} | {report['method']} | {report['status']} | "
             f"{report['mean_step_time_s']:.6f} | {report['max_cuda_peak_allocated_bytes']} | "
             f"{report['max_cuda_peak_reserved_bytes']} | {async_submitted_mean:.2f} | "
             f"{async_fallback_mean:.2f} | {optimizer_wait_time_mean_s:.6f} | "
+            f"{projection_time_mean_s:.6f} | {update_time_mean_s:.6f} | "
             f"{report['fallback_regex_count']} |"
         )
     lines.append("")
@@ -730,6 +780,11 @@ def write_aggregate_reports(
         "metric_refresh_mean",
         "metric_skipped_mean",
         "optimizer_wait_time_mean_s",
+        "projection_time_mean_s",
+        "metric_stat_time_mean_s",
+        "metric_transform_time_mean_s",
+        "update_time_mean_s",
+        "accumulated_modules_mean",
         "profile_json",
         "profile_csv",
         "stdout",

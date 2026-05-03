@@ -8,9 +8,9 @@ EXPERIMENT="compare_methods_glue_roberta"
 RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
-SEEDS=(0)
+SEEDS=(0 1 2)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
-METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "psilora" "psilora_proj" "scaled_psilora" "scaled_psilora_lite" "f3_psilora" "precond_lora")
+METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "scaled_psilora" "scaled_psilora_lite" "precond_lora")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -132,7 +132,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             )
             ;;
           "svdlora_randomized")
-            lrs=(1e-4)
+            lrs=(2e-4)
             method_args=(
               --adapter_method svdlora \
               --adapter_optimizer default \
@@ -143,7 +143,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             )
             ;;
           "svdlora_lanczos")
-            lrs=(1e-4)
+            lrs=(2e-4)
             method_args=(
               --adapter_method svdlora \
               --adapter_optimizer default \
@@ -162,32 +162,6 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_prox_reg 1e-2
-            )
-            ;;
-          "psilora")
-            lrs=(5e-3)
-            method_args=(
-              "${sgd_args[@]}"
-              --adapter_method lora \
-              --adapter_optimizer psilora \
-              --lora_rank "$lora_rank" \
-              --lora_alpha "$lora_rank" \
-              --psilora_lookahead_iters "0" \
-              --psilora_prox_reg "1e-2" \
-              --learning_rate_for_non_lora "5e-3"
-            )
-            ;;
-          "psilora_async")
-            lrs=(5e-3)
-            method_args=(
-              "${sgd_args[@]}"
-              --adapter_method lora \
-              --adapter_optimizer psilora_async \
-              --lora_rank "$lora_rank" \
-              --lora_alpha "$lora_rank" \
-              --psilora_lookahead_iters "0" \
-              --psilora_prox_reg "1e-2" \
-              --learning_rate_for_non_lora "5e-3"
             )
             ;;
           "psilora_proj")
@@ -235,43 +209,12 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --psilora_lookahead_iters "0" \
               --psilora_prox_reg "1e-5" \
               --psilora_beta1 "0.9" \
-              --psilora_beta2 "0.95" \
+              --psilora_beta2 "0.99" \
               --psilora_damping "1e-5" \
               --psilora_kfac_metric "true" \
               --psilora_metric_power "0.5" \
               --psilora_metric_type diagonal \
               --psilora_momentum_rank_multiplier "1e-10" \
-              --learning_rate_for_non_lora "1e-4"
-            )
-            ;;
-          "f3_psilora")
-            lrs=(0.5)
-            method_args=(
-              "${sgd_args[@]}"
-              --adapter_method lora \
-              --adapter_optimizer f3_psilora \
-              --lora_rank "$lora_rank" \
-              --lora_alpha "$lora_rank" \
-              --psilora_beta1 "0.9" \
-              --psilora_beta2 "0.99" \
-              --learning_rate_for_non_lora "1e-4"
-            )
-            ;;
-          "scaled_psilora_async")
-            lrs=(0.2)
-            method_args=(
-              "${sgd_args[@]}"
-              --adapter_method lora \
-              --adapter_optimizer scaled_psilora_async \
-              --lora_rank "$lora_rank" \
-              --lora_alpha "$lora_rank" \
-              --psilora_lookahead_iters "0" \
-              --psilora_prox_reg "1e-2" \
-              --psilora_beta1 "0.9" \
-              --psilora_beta2 "0.99" \
-              --psilora_damping "1e-5" \
-              --psilora_kfac_metric "true" \
-              --psilora_metric_power "0.5" \
               --learning_rate_for_non_lora "1e-4"
             )
             ;;

@@ -60,6 +60,15 @@ def test_parse_pairs_accepts_valid_entries_and_rejects_invalid_entries() -> None
         bench._parse_pairs("psilora:unknown")
 
 
+def test_parse_args_accepts_reduce_scatter_metric_comm_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    bench = _load_async_ddp_module()
+    monkeypatch.setattr(sys, "argv", ["benchmark_async_ddp.py", "--metric-comm-mode", "reduce_scatter"])
+
+    args = bench.parse_args()
+
+    assert args.metric_comm_mode == "reduce_scatter"
+
+
 def test_compute_pair_parity_reports_expected_values() -> None:
     bench = _load_async_ddp_module()
     sync_state = {"w": torch.tensor([1.0, 2.0], dtype=torch.float64)}
