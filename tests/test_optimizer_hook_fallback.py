@@ -100,6 +100,26 @@ def test_lora_hook_cache_populated_then_cleared_on_step() -> None:
     assert optimizer.fallback_step_count == 0
 
 
+def test_sync_hook_accumulates_after_complete_backward_pair() -> None:
+    model, optimizer, module_key = _build_optimizer()
+
+    first_loss = model(torch.randn(3, 4)).pow(2).mean()
+    first_loss.backward()
+
+    assert optimizer.inputs[module_key].shape == (3, 4)
+    assert optimizer.grad_outputs[module_key].shape == (3, 3)
+    assert optimizer.is_stale_grad_outputs[module_key] is False
+
+    second_loss = model(torch.randn(4, 4)).pow(2).mean()
+    second_loss.backward()
+
+    assert optimizer.inputs[module_key].shape == (7, 4)
+    assert optimizer.grad_outputs[module_key].shape == (7, 3)
+
+    optimizer.step()
+    assert optimizer.fallback_step_count == 0
+
+
 def test_fallback_step_counter_increments_when_cache_is_missing() -> None:
     model, optimizer, module_key = _build_optimizer()
 
@@ -179,6 +199,46 @@ def test_clip_grads_supports_mixed_cached_factor_dtypes() -> None:
 
     clip_coef = optimizer.clip_grads_(max_grad_norm=0.05)
     assert 0.0 < clip_coef <= 1.0
+
+
+def test_scaled_checkpoint_recompute_keeps_hook_factor_rows_aligned() -> None:
+    from torch.utils.checkpoint import checkpoint
+
+    class _CheckpointedLoRA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return checkpoint(self.layer, x, use_reentrant=False)
+
+    model = _CheckpointedLoRA()
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.9, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        max_grad_norm=0.05,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    inputs = torch.randn(5, 4, requires_grad=True)
+    targets = torch.randn(5, 3)
+    loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+    loss.backward()
+
+    module_key = getattr(model.layer, PSILORA_MODULE_KEY)
+    assert optimizer.inputs[module_key].shape == (5, 4)
+    assert optimizer.grad_outputs[module_key].shape == (5, 3)
+
+    optimizer.step()
+    assert optimizer.fallback_step_count == 0
 
 
 def test_lora_pro_adamw_fallback_step_counter_increments_on_missing_grads() -> None:

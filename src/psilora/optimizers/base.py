@@ -197,10 +197,15 @@ class PSILoraOptimizerBase(optim.Optimizer):
             if not input.is_contiguous():
                 input = input.contiguous()
             with self._hook_lock:
-                if key in self.inputs:
-                    # Accumulate inputs if multiple forward passes occur before stepping
+                if key in self.inputs and not self.is_stale_grad_outputs[key]:
+                    # A previous forward/backward pair is already cached, so this
+                    # forward belongs to a new accumulation micro-step.
                     prev_input = self.inputs[key]
                     input = self._accumulate_vectors(prev_input, input, self.accumulated_vectors_limit)
+                # If the cached grad output is stale, the existing input has no
+                # matching backward factor yet. Activation checkpointing can fire
+                # the forward hook again during recomputation in that state; keep
+                # the latest activation so input/grad_output rows stay aligned.
                 self.inputs[key] = input
                 self.is_stale_grad_outputs[key] = True  # should save grad_output
         else:
