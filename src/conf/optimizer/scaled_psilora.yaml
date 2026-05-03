@@ -5,6 +5,8 @@ optimizer:
   _partial_: True
   lr: ${lr}
   prox_reg: ${psilora_prox_reg}
+  min_metric_prox_reg: ${psilora_min_metric_prox_reg}
+  min_update_prox_reg: ${psilora_min_update_prox_reg}
   lookahead_iters: ${psilora_iters}
 
   damping: ${psilora_damping}

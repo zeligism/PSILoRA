@@ -31,6 +31,8 @@ PSILORA_OPTIMIZER_CHOICES = (
 
 PSILORA_HPARAM_DEFAULTS = {
     "psilora_prox_reg": 1e-5,
+    "psilora_min_metric_prox_reg": 1e-8,
+    "psilora_min_update_prox_reg": 1e-5,
     "psilora_lookahead_iters": 1,
     "psilora_damping": 1e-5,
     "psilora_beta1": 0.9,
@@ -135,6 +137,8 @@ class ResolvedAdapterConfig:
 @dataclass(frozen=True)
 class ResolvedPSILoRAHyperparams:
     prox_reg: float
+    min_metric_prox_reg: float
+    min_update_prox_reg: float
     lookahead_iters: int
     damping: float
     beta1: float
@@ -206,6 +210,20 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         prox_reg = float(raw_prox_reg)
     return ResolvedPSILoRAHyperparams(
         prox_reg=float(prox_reg),
+        min_metric_prox_reg=float(
+            getattr(
+                training_args,
+                "psilora_min_metric_prox_reg",
+                PSILORA_HPARAM_DEFAULTS["psilora_min_metric_prox_reg"],
+            )
+        ),
+        min_update_prox_reg=float(
+            getattr(
+                training_args,
+                "psilora_min_update_prox_reg",
+                PSILORA_HPARAM_DEFAULTS["psilora_min_update_prox_reg"],
+            )
+        ),
         lookahead_iters=int(
             getattr(training_args, "psilora_lookahead_iters", PSILORA_HPARAM_DEFAULTS["psilora_lookahead_iters"])
         ),
@@ -636,6 +654,14 @@ class PSILoRATrainingArguments(TrainingArguments):
     psilora_prox_reg: Optional[float] = field(
         default=None,
         metadata={"help": "PSI-LoRA proximal regularization weight (defaults to 1e-5 when omitted)."},
+    )
+    psilora_min_metric_prox_reg: float = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_min_metric_prox_reg"],
+        metadata={"help": "Minimum proximal regularization used for scaled PSI-LoRA metric factor solves."},
+    )
+    psilora_min_update_prox_reg: float = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_min_update_prox_reg"],
+        metadata={"help": "Minimum proximal regularization used for scaled PSI-LoRA update projection solves."},
     )
     psilora_lookahead_iters: int = field(
         default=1, metadata={"help": "PSI-LoRA lookahead_iters (>= 0)"}

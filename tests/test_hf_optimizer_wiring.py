@@ -163,6 +163,7 @@ def test_f3_psilora_kwargs_use_simple_fixed_interface() -> None:
         psilora_beta1=0.8,
         psilora_beta2=0.95,
         psilora_damping=1e-5,
+        psilora_min_update_prox_reg=7e-6,
     )
     model = torch.nn.Linear(4, 3)
 
@@ -173,6 +174,7 @@ def test_f3_psilora_kwargs_use_simple_fixed_interface() -> None:
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
     assert optimizer_kwargs["prox_reg"] == pytest.approx(3e-5)
+    assert optimizer_kwargs["min_update_prox_reg"] == pytest.approx(7e-6)
     assert optimizer_kwargs["betas"] == pytest.approx((0.8, 0.95))
     assert optimizer_kwargs["damping"] == pytest.approx(1e-5)
     assert optimizer_kwargs["no_lora_autograd_grads"] is True

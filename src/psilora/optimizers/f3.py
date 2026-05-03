@@ -39,6 +39,7 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
         model_context: nn.Module,
         lr: float = 0.001,
         prox_reg: float | None = None,
+        min_update_prox_reg: float = 1e-5,
         betas: tuple[float, float] = (0.9, 0.999),
         damping: float = F3_DEFAULT_DAMPING,
         max_grad_norm: float = 0.0,
@@ -58,6 +59,8 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
             raise ValueError("`lr` must be > 0.")
         if resolved_prox_reg < 0.0:
             raise ValueError("`prox_reg` must be >= 0.")
+        if min_update_prox_reg < 0.0:
+            raise ValueError("`min_update_prox_reg` must be >= 0.")
         if damping < 0.0:
             raise ValueError("`damping` must be >= 0.")
         if loss_reduction not in {"mean", "sum"}:
@@ -73,6 +76,7 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
         defaults = dict(
             lr=lr,
             prox_reg=resolved_prox_reg,
+            min_update_prox_reg=float(min_update_prox_reg),
             betas=(float(beta1), float(beta2)),
             damping=float(damping),
             max_grad_norm=float(max_grad_norm),
@@ -451,7 +455,7 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
             if group["scale_prox_reg_with_lr"]
             else group["prox_reg"]
         )
-        prox_reg = max(float(momentum_prox_reg), 1e-5)
+        prox_reg = max(float(momentum_prox_reg), group["min_update_prox_reg"])
         weight_in_work = weight_in.detach().to(dtype=torch.float32)
         weight_out_work = weight_out.detach().to(dtype=torch.float32)
         metric_in = pstate_in["metric_work"]

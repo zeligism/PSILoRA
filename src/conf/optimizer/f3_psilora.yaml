@@ -3,6 +3,7 @@ optimizer:
   _target_: src.psilora.optimizers.f3.F3PSILoraOptimizer
   _partial_: True
   lr: ${lr}
+  min_update_prox_reg: ${psilora_min_update_prox_reg}
   betas: ${psilora_betas}
   loss_reduction: ${oc.select:task.loss_fn.reduction,mean}
   scale_prox_reg_with_lr: ${psilora_scale_prox_reg_with_lr}

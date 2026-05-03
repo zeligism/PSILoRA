@@ -41,6 +41,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         lr: float = 0.001,
         lookahead_iters: int = 1,
         prox_reg: float | None = None,
+        min_metric_prox_reg: float = 1e-8,
+        min_update_prox_reg: float = 1e-5,
         betas: float = (0.9, 0.999),
         damping: float = 0.1,
         max_grad_norm: float = 0.0,
@@ -74,6 +76,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         assert lr > 0.0
         assert lookahead_iters >= 0
         assert resolved_prox_reg >= 0.0
+        assert min_metric_prox_reg >= 0.0
+        assert min_update_prox_reg >= 0.0
         assert metric_type in self.METRIC_TYPES
         assert lowrank_diag_scale >= 0.0
         assert lowrank_power_mode in self.LOWRANK_POWER_MODES
@@ -120,6 +124,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             lr=lr,
             lookahead_iters=lookahead_iters,
             prox_reg=resolved_prox_reg,
+            min_metric_prox_reg=min_metric_prox_reg,
+            min_update_prox_reg=min_update_prox_reg,
             betas=betas,
             damping=damping,
             max_grad_norm=max_grad_norm,
@@ -387,7 +393,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             if group["scale_prox_reg_with_lr"]
             else group["prox_reg"]
         )
-        metric_prox_reg = max(metric_prox_reg, 1e-8)  # TODO: remove this hacky floor, replace with tunable arg
+        metric_prox_reg = max(metric_prox_reg, group["min_metric_prox_reg"])
         next_A, next_B = low_rank_sum(
             factors=[
                 (metric_A, metric_B),
@@ -627,7 +633,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             if self.defaults["scale_prox_reg_with_lr"]
             else self.defaults["prox_reg"]
         )
-        prox_reg = max(prox_reg, 1e-5)
+        prox_reg = max(prox_reg, self.defaults["min_update_prox_reg"])
 
         buf_factor_in = self.state[weight_in]["momentum_factor"]
         buf_factor_out = self.state[weight_out]["momentum_factor"]
@@ -1076,7 +1082,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             if self.defaults["scale_prox_reg_with_lr"]
             else self.defaults["prox_reg"]
         )
-        prox_reg = max(prox_reg, 1e-5)  # TODO: remove this hacky floor, replace with tunable arg
+        prox_reg = max(prox_reg, self.defaults["min_update_prox_reg"])
 
         if group["scaled_momentum_mode"] == "fista":
             pstate_in = self.state[weight_in]

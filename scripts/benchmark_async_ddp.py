@@ -135,6 +135,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=5e-2)
     parser.add_argument("--momentum", type=float, default=0.9)
     parser.add_argument("--prox-reg", type=float, default=1e-2)
+    parser.add_argument("--min-metric-prox-reg", type=float, default=1e-8)
+    parser.add_argument("--min-update-prox-reg", type=float, default=1e-5)
     parser.add_argument("--lookahead-iters", type=int, default=1)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--learning-rate-for-non-lora", type=float, default=1e-3)
@@ -263,6 +265,8 @@ def _build_optimizer(method: str, model, args: argparse.Namespace):
             **common_kwargs,
             betas=(float(args.beta1), float(args.beta2)),
             damping=float(args.damping),
+            min_metric_prox_reg=float(args.min_metric_prox_reg),
+            min_update_prox_reg=float(args.min_update_prox_reg),
             metric_type="diagonal",
             kfac_metric=True,
             metric_power=float(args.metric_power),
@@ -283,6 +287,8 @@ def _build_optimizer(method: str, model, args: argparse.Namespace):
             **common_kwargs,
             betas=(float(args.beta1), float(args.beta2)),
             damping=float(args.damping),
+            min_metric_prox_reg=float(args.min_metric_prox_reg),
+            min_update_prox_reg=float(args.min_update_prox_reg),
             metric_type="diagonal",
             kfac_metric=True,
             metric_power=float(args.metric_power),
@@ -658,6 +664,8 @@ def main() -> int:
                     "lr": float(args.lr),
                     "momentum": float(args.momentum),
                     "prox_reg": float(args.prox_reg),
+                    "min_metric_prox_reg": float(args.min_metric_prox_reg),
+                    "min_update_prox_reg": float(args.min_update_prox_reg),
                     "lookahead_iters": int(args.lookahead_iters),
                     "same_data_across_ranks": bool(args.same_data_across_ranks) and not bool(args.different_data_across_ranks),
                     "async_no_lora_autograd_grads": bool(args.async_no_lora_autograd_grads)
