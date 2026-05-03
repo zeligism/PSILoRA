@@ -10,7 +10,7 @@ from .base import PSILoraOptimizerBase
 from .common import PSILORA_MODULE_KEY, logger, resolve_prox_reg
 
 
-F3_DEFAULT_PROX_REG = 1e-5
+F3_DEFAULT_PROX_REG = 1e-2
 F3_DEFAULT_DAMPING = 1e-5
 
 
