@@ -406,10 +406,11 @@ def low_rank_sum(
     # Pay extra attention to the _t suffix, these are the lookahead weights
     weight_in, weight_out = factors[0]
     weight_in_t, weight_out_t = weight_in, weight_out
+    weight_in_out, weight_out_out = weight_in_t, weight_out_t
     eye_r = torch.eye(weight_in_t.shape[0], device=weight_in_device, dtype=weight_in_dtype)
 
     for t in range(int(2 * num_iters)):
-        if tol > 0:
+        if tol > 0 and alternating:
             prev_in = weight_in_t.clone()
             prev_out = weight_out_t.clone()
 
@@ -418,21 +419,21 @@ def low_rank_sum(
             sum_in = weight_in.mul(prox_reg_in if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_in.add_((weight_out_t.T @ factor_out) @ factor_in, alpha=coeff)
-            weight_in_sol = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(prox_reg_in), sum_in)
+            weight_in_out = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(prox_reg_in), sum_in)
             if alternating:
-                weight_in_t = weight_in_sol
+                weight_in_t = weight_in_out
 
         else:
             # ---------- Weight out ---------- #
             sum_out = weight_out.mul(prox_reg_out if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_out.add_(factor_out @ (factor_in @ weight_in_t.T), alpha=coeff)
-            weight_out_sol = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(prox_reg_out), sum_out.T).T
+            weight_out_out = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(prox_reg_out), sum_out.T).T
             if alternating:
-                weight_out_t = weight_out_sol
+                weight_out_t = weight_out_out
 
         # ---- Early stop ----
-        if tol > 0:
+        if tol > 0 and alternating:
             rel_change = max(
                 (weight_in_t - prev_in).norm()  / (prev_in.norm() + 1e-12),
                 (weight_out_t - prev_out).norm() / (prev_out.norm() + 1e-12),
@@ -441,11 +442,12 @@ def low_rank_sum(
                 break
 
     if normalize_coefficients:
-        weight_in_t, weight_out_t = weight_in_t * coeff_sum ** 0.5, weight_out_t * coeff_sum ** 0.5
+        weight_in_out = weight_in_out * coeff_sum ** 0.5
+        weight_out_out = weight_out_out * coeff_sum ** 0.5
 
     if output_dtype is None:
-        return weight_in_t.to(dtype=weight_in_dtype), weight_out_t.to(dtype=weight_out_dtype)
-    return weight_in_t.to(dtype=output_dtype), weight_out_t.to(dtype=output_dtype)
+        return weight_in_out.to(dtype=weight_in_dtype), weight_out_out.to(dtype=weight_out_dtype)
+    return weight_in_out.to(dtype=output_dtype), weight_out_out.to(dtype=output_dtype)
 
 def _prepare_metric(metric: MetricLike) -> MetricLike:
     if isinstance(metric, DiagLowRankMetricPower):
