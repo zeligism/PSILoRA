@@ -42,6 +42,9 @@ class _AsyncLoRABase:
         self._async_packet_queue_size = int(async_packet_queue_size)
         self._async_packets_dropped = 0
         self._pinned_adapter_by_key: dict[str, str | None] = {}
+        self.defaults["factor_accumulation"] = False
+        for group in self.param_groups:
+            group["factor_accumulation"] = False
         self._pin_module_adapters()
         self._lora_grad_cleanup_handles: list[torch.utils.hooks.RemovableHandle] = []
         self._configure_lora_autograd_path()

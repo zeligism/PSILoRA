@@ -11,6 +11,130 @@ from ..utils import low_rank_sum
 from .common import PSILORA_MODULE_KEY, logger
 
 
+class LoRAFactorBatch:
+    """Accumulated LoRA factors for one module between optimizer steps."""
+
+    def __init__(
+        self,
+        inputs: list[torch.Tensor] | None = None,
+        grad_outputs: list[torch.Tensor] | None = None,
+    ) -> None:
+        self.pending_inputs: list[torch.Tensor] = []
+        self.inputs: list[torch.Tensor] = list(inputs or [])
+        self.grad_outputs: list[torch.Tensor] = list(grad_outputs or [])
+
+    def __len__(self) -> int:
+        return min(len(self.inputs), len(self.grad_outputs))
+
+    @property
+    def latest_input(self) -> torch.Tensor | None:
+        return self.inputs[-1] if self.inputs else None
+
+    @property
+    def latest_grad_output(self) -> torch.Tensor | None:
+        return self.grad_outputs[-1] if self.grad_outputs else None
+
+    def clear(self) -> None:
+        self.pending_inputs.clear()
+        self.inputs.clear()
+        self.grad_outputs.clear()
+
+    def drain(self) -> "LoRAFactorBatch":
+        batch = LoRAFactorBatch(self.inputs[:], self.grad_outputs[:])
+        self.clear()
+        return batch
+
+    def save_input(self, input: torch.Tensor, *, replace_unmatched: bool) -> None:
+        if replace_unmatched and self.pending_inputs:
+            self.pending_inputs[-1] = input
+        else:
+            self.pending_inputs.append(input)
+
+    def save_grad_output(
+        self,
+        grad_output: torch.Tensor,
+        *,
+        fallback_input: torch.Tensor | None = None,
+        row_limit: int | None = None,
+    ) -> torch.Tensor | None:
+        input = self.pending_inputs.pop() if self.pending_inputs else fallback_input
+        if input is None:
+            return None
+        self.inputs.append(input)
+        self.grad_outputs.append(grad_output)
+        self.trim_(row_limit)
+        return input
+
+    def trim_(self, row_limit: int | None) -> None:
+        if row_limit is None or row_limit <= 0:
+            return
+        total_rows = sum(int(input.shape[0]) for input in self.inputs)
+        while len(self.inputs) > 1 and total_rows - int(self.inputs[0].shape[0]) >= row_limit:
+            total_rows -= int(self.inputs[0].shape[0])
+            self.inputs.pop(0)
+            self.grad_outputs.pop(0)
+        if self.inputs and total_rows > row_limit:
+            logger.warning("Accumulated factor rows exceeded max limit, truncating oldest samples.")
+            excess = total_rows - row_limit
+            self.inputs[0] = self.inputs[0][excess:, :]
+            self.grad_outputs[0] = self.grad_outputs[0][excess:, :]
+
+    def tensors(
+        self,
+        *,
+        target_device: torch.device | None = None,
+        target_dtype: torch.dtype | None = None,
+        input_scale: float = 1.0,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        pair_count = len(self)
+        if pair_count == 0:
+            return None, None
+
+        def move(tensor: torch.Tensor) -> torch.Tensor:
+            if target_device is None and target_dtype is None:
+                return tensor
+            kwargs = {}
+            if target_device is not None:
+                kwargs["device"] = target_device
+            if target_dtype is not None:
+                kwargs["dtype"] = target_dtype
+            return tensor.to(**kwargs)
+
+        if pair_count == 1:
+            input = move(self.inputs[0])
+            grad_output = move(self.grad_outputs[0])
+        else:
+            input = move(torch.cat(self.inputs[:pair_count], dim=0))
+            grad_output = move(torch.cat(self.grad_outputs[:pair_count], dim=0))
+        if input_scale != 1.0:
+            input = input.mul(input_scale)
+        return input, grad_output
+
+    def grad_norm_square(
+        self,
+        *,
+        metric_in: torch.Tensor | None = None,
+        metric_out: torch.Tensor | None = None,
+    ) -> float:
+        if metric_in is not None and metric_out is not None:
+            total = 0.0
+            inv_metric_in = metric_in.pow(-1).view(1, -1)
+            inv_metric_out = metric_out.pow(-1).view(1, -1)
+            for input, grad_output in zip(self.inputs, self.grad_outputs):
+                input_cov = torch.sum(input.square() * inv_metric_in, dim=1)
+                grad_output_cov = torch.sum(grad_output.square() * inv_metric_out, dim=1)
+                total += torch.sum(input_cov * grad_output_cov).item()
+            return total
+
+        grad_weight = None
+        for input, grad_output in zip(self.inputs, self.grad_outputs):
+            next_grad_weight = grad_output.to(dtype=torch.float32).T @ input.to(dtype=torch.float32)
+            grad_weight = next_grad_weight if grad_weight is None else grad_weight.add(next_grad_weight)
+        if grad_weight is None:
+            return 0.0
+        return grad_weight.square().sum().item()
+
+
 class PSILoraOptimizerBase(optim.Optimizer):
     def __init__(
         self,
@@ -38,6 +162,7 @@ class PSILoraOptimizerBase(optim.Optimizer):
         # To avoid mismatches at `step()`, we save inputs/grad_outputs by a stable key stored on the module.
         self.inputs: dict[str, torch.Tensor] = {}
         self.grad_outputs: dict[str, torch.Tensor] = {}
+        self._factor_batches: defaultdict[str, LoRAFactorBatch] = defaultdict(LoRAFactorBatch)
         self.is_stale_grad_outputs: defaultdict[str, bool] = defaultdict(lambda: True)
         self._hook_lock = threading.Lock()
 
@@ -110,6 +235,9 @@ class PSILoraOptimizerBase(optim.Optimizer):
     def _record_fallback_step(self) -> None:
         self.fallback_step_count += 1
 
+    def _uses_factor_accumulation(self) -> bool:
+        return bool(self.defaults.get("factor_accumulation", False))
+
     def _on_factors_ready(
         self,
         *,
@@ -138,6 +266,29 @@ class PSILoraOptimizerBase(optim.Optimizer):
         grad_output = self.grad_outputs.pop(key, None)
         self.is_stale_grad_outputs[key] = True
         return key, input, grad_output
+
+    def _pop_module_factor_batch(
+        self,
+        *,
+        module_name: str,
+        module: nn.Module,
+    ) -> tuple[str, LoRAFactorBatch]:
+        if not self._uses_factor_accumulation():
+            key, input, grad_output = self._pop_module_factors(
+                module_name=module_name,
+                module=module,
+            )
+            inputs = [] if input is None else [input]
+            grad_outputs = [] if grad_output is None else [grad_output]
+            return key, LoRAFactorBatch(inputs, grad_outputs)
+
+        key = getattr(module, PSILORA_MODULE_KEY, module_name)
+        with self._hook_lock:
+            batch = self._factor_batches.pop(key, LoRAFactorBatch()).drain()
+            self.inputs.pop(key, None)
+            self.grad_outputs.pop(key, None)
+            self.is_stale_grad_outputs[key] = True
+        return key, batch
 
     def _iter_layer_records(
         self,
@@ -176,6 +327,37 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 "grad_output": grad_output,
             }
 
+    def _iter_layer_factor_records(
+        self,
+        *,
+        lr_step: float,
+        fallback_requires_grads: bool = False,
+    ):
+        """Yield per-module LoRA factor-list records for packet accumulation consumers."""
+        for name, module in self.lora_modules.items():
+            key, batch = self._pop_module_factor_batch(
+                module_name=name,
+                module=module,
+            )
+            weight_in, weight_out = self.get_lora_weights(module)
+
+            if len(batch) == 0:
+                if fallback_requires_grads and (weight_in.grad is None or weight_out.grad is None):
+                    continue
+                self._record_fallback_step()
+                logger.warning(f"Fallback SGD step on {name} since one of inputs or gradients are missing!")
+                self.sgd_step_(weight_in, lr_step)
+                self.sgd_step_(weight_out, lr_step)
+                continue
+
+            yield {
+                "name": name,
+                "key": key,
+                "weight_in": weight_in,
+                "weight_out": weight_out,
+                "factors": batch,
+            }
+
     def set_loss_reduction(self, loss_reduction: str) -> None:
         self.loss_reduction = loss_reduction
 
@@ -197,6 +379,14 @@ class PSILoraOptimizerBase(optim.Optimizer):
             if not input.is_contiguous():
                 input = input.contiguous()
             with self._hook_lock:
+                if self._uses_factor_accumulation():
+                    self._factor_batches[key].save_input(
+                        input,
+                        replace_unmatched=self.is_stale_grad_outputs[key],
+                    )
+                    self.inputs[key] = input
+                    self.is_stale_grad_outputs[key] = True  # should save grad_output
+                    return
                 if key in self.inputs and not self.is_stale_grad_outputs[key]:
                     # A previous forward/backward pair is already cached, so this
                     # forward belongs to a new accumulation micro-step.
@@ -231,6 +421,35 @@ class PSILoraOptimizerBase(optim.Optimizer):
             # Cache batch size once
             if self._cached_batch_size is None:
                 self._cached_batch_size = grad_output.shape[0]
+
+            if self._uses_factor_accumulation():
+                with self._hook_lock:
+                    batch = self._factor_batches[key]
+                    input = batch.save_grad_output(
+                        grad_output,
+                        fallback_input=self.inputs.get(key),
+                        row_limit=int(self.accumulated_vectors_limit),
+                    )
+                    if input is None:
+                        return
+                    self.inputs[key] = input
+                    self.grad_outputs[key] = grad_output
+                    self.num_grad_accumulated = len(batch)
+                    self.is_stale_grad_outputs[key] = False
+                    input_ready = input
+                    grad_output_ready = grad_output
+
+                try:
+                    self._on_factors_ready(
+                        module=module,
+                        key=key,
+                        input=input_ready,
+                        grad_output=grad_output_ready,
+                        grad_input=grad_input,
+                    )
+                except Exception as err:
+                    logger.warning(f"Failed async factor hook for {key}: {err}")
+                return
 
             with self._hook_lock:
                 if key in self.grad_outputs:
@@ -365,9 +584,17 @@ class PSILoraOptimizerBase(optim.Optimizer):
         #   = Tr(X E[XX^T]^-2p X^T S E[SS^T]^-2p S^T)
         for name, module in self.lora_modules.items():
             key = getattr(module, PSILORA_MODULE_KEY, name)
-            input = self.inputs.get(key, None)
-            grad_output = self.grad_outputs.get(key, None)
-            if input is None or grad_output is None:
+            factor_batch = self._factor_batches.get(key)
+            if self._uses_factor_accumulation() and factor_batch is not None and len(factor_batch) > 0:
+                batch = factor_batch
+            else:
+                input = self.inputs.get(key, None)
+                grad_output = self.grad_outputs.get(key, None)
+                batch = LoRAFactorBatch(
+                    [] if input is None else [input],
+                    [] if grad_output is None else [grad_output],
+                )
+            if len(batch) == 0:
                 continue
             group = self.param_groups[0]
             weight_in, weight_out = self.get_lora_weights(module)
@@ -380,14 +607,11 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 metric_out = metric_out.pow(metric_power)
                 metric_in = metric_in.add(group["damping"])
                 metric_out = metric_out.add(group["damping"])
-                input_cov = torch.sum(input.square() * metric_in.pow(-1).view(1, -1), dim=1)
-                grad_output_cov = torch.sum(grad_output.square() * metric_out.pow(-1).view(1, -1), dim=1)
-                total_norm_square += torch.sum(input_cov * grad_output_cov).item()
+                total_norm_square += batch.grad_norm_square(metric_in=metric_in, metric_out=metric_out)
             else:
                 # Hook caches can be mixed precision under AMP/autocast.
                 # Compute clipping norm in fp32 for dtype-safe and stable scaling.
-                grad_weight = grad_output.to(dtype=torch.float32).T @ input.to(dtype=torch.float32)
-                total_norm_square += grad_weight.square().sum().item()
+                total_norm_square += batch.grad_norm_square()
 
             if weight_in.grad is not None:
                 lora_total_norm_square += weight_in.grad.square().sum().item()

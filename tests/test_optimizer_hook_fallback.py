@@ -113,11 +113,54 @@ def test_sync_hook_accumulates_after_complete_backward_pair() -> None:
     second_loss = model(torch.randn(4, 4)).pow(2).mean()
     second_loss.backward()
 
-    assert optimizer.inputs[module_key].shape == (7, 4)
-    assert optimizer.grad_outputs[module_key].shape == (7, 3)
+    assert optimizer.inputs[module_key].shape == (4, 4)
+    assert optimizer.grad_outputs[module_key].shape == (4, 3)
+    factor_batch = optimizer._factor_batches[module_key]
+    assert len(factor_batch) == 2
+    assert factor_batch.inputs[0].shape == (3, 4)
+    assert factor_batch.grad_outputs[0].shape == (3, 3)
+    assert factor_batch.inputs[1].shape == (4, 4)
+    assert factor_batch.grad_outputs[1].shape == (4, 3)
 
     optimizer.step()
     assert optimizer.fallback_step_count == 0
+    assert module_key not in optimizer._factor_batches
+
+
+def test_psilora_sync_multi_packet_accumulation_avoids_concat(monkeypatch: pytest.MonkeyPatch) -> None:
+    model, optimizer, module_key = _build_optimizer()
+    torch_cat = torch.cat
+
+    def _cat_should_not_run(*args, **kwargs):
+        raise AssertionError("torch.cat should not run while accumulating sync PSI-LoRA packets")
+
+    monkeypatch.setattr(torch, "cat", _cat_should_not_run)
+    for _ in range(2):
+        loss = model(torch.randn(5, 4)).pow(2).mean()
+        loss.backward()
+
+    assert len(optimizer._factor_batches[module_key]) == 2
+    monkeypatch.setattr(torch, "cat", torch_cat)
+    optimizer.step()
+    assert module_key not in optimizer._factor_batches
+
+
+def test_scaled_psilora_sync_multi_packet_accumulation_avoids_concat(monkeypatch: pytest.MonkeyPatch) -> None:
+    model, optimizer, module_key = _build_scaled_optimizer()
+    torch_cat = torch.cat
+
+    def _cat_should_not_run(*args, **kwargs):
+        raise AssertionError("torch.cat should not run while accumulating sync scaled PSI-LoRA packets")
+
+    monkeypatch.setattr(torch, "cat", _cat_should_not_run)
+    for _ in range(2):
+        loss = model(torch.randn(5, 4)).pow(2).mean()
+        loss.backward()
+
+    assert len(optimizer._factor_batches[module_key]) == 2
+    monkeypatch.setattr(torch, "cat", torch_cat)
+    optimizer.step()
+    assert module_key not in optimizer._factor_batches
 
 
 def test_fallback_step_counter_increments_when_cache_is_missing() -> None:

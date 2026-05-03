@@ -81,7 +81,7 @@ for seed in "${SEEDS[@]}"; do
     for method in "${METHODS[@]}"; do
       case "${method}" in
         "lora")
-          lrs=(5e-5 1e-4 2e-4)
+          lrs=(1e-4 2e-4 5e-4)
           method_args=(
             --adapter_method lora
             --adapter_optimizer default
@@ -91,7 +91,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "lora_pro")
-          lrs=(5e-5 1e-4 2e-4)
+          lrs=(1e-4 2e-4 5e-4)
           method_args=(
             --adapter_method lora
             --adapter_optimizer lora_pro
@@ -101,7 +101,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "svdlora_randomized")
-          lrs=(5e-5 1e-4 2e-4)
+          lrs=(1e-4 2e-4 5e-4)
           method_args=(
             --adapter_method svdlora
             --adapter_optimizer default
@@ -112,7 +112,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
       "f3_psilora")
-          lrs=(0.5)
+          lrs=(0.5 1.0)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora
@@ -125,7 +125,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "scaled_psilora")
-          lrs=(0.5)
+          lrs=(0.5 1.0)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
@@ -147,7 +147,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
       "scaled_psilora_lite")
-        lrs=(0.5)
+        lrs=(0.5 1.0)
         method_args=(
           "${sgd_args[@]}"
           --adapter_method lora \

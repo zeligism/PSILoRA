@@ -74,6 +74,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
             quartic_kernel=quartic_kernel,
+            factor_accumulation=True,
         )
         super().__init__(params, defaults, model_context=model_context)
         if sgd_args_for_other_parameters is None:
@@ -125,11 +126,15 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             clip_coef = self.clip_grads_(max_grad_norm)
 
         # PSI-LoRA + momentum step
-        for record in self._iter_layer_records(lr_step=lr):
+        for record in self._iter_layer_factor_records(lr_step=lr):
             weight_in = record["weight_in"]
             weight_out = record["weight_out"]
-            input = record["input"].to(device=weight_in.device, dtype=weight_in.dtype)
-            grad_output = record["grad_output"].to(device=weight_in.device, dtype=weight_in.dtype)
+            input, grad_output = record["factors"].tensors(
+                target_device=weight_in.device,
+                target_dtype=weight_in.dtype,
+            )
+            if input is None or grad_output is None:
+                continue
             self._init_buffers(weight_in, weight_out)
 
             # Combined subspace-iteration update is the only supported path.

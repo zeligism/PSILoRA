@@ -173,6 +173,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             start_preconditioning_step=start_preconditioning_step,
             metric_comm_mode=metric_comm_mode,
             num_tolerated_failed_metric_refreshes=num_tolerated_failed_metric_refreshes,
+            factor_accumulation=True,
         )
         super().__init__(params, defaults, model_context=model_context)
         # adam's scale is different, don't rely on the same lr for kfac scale
@@ -596,16 +597,19 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         use_preconditioner: bool,
     ) -> None:
         """Apply one step across all LoRA modules using cached hook factors."""
-        for record in self._iter_layer_records(
+        for record in self._iter_layer_factor_records(
             lr_step=lr_step,
             fallback_requires_grads=True,
         ):
+            input, grad_output = record["factors"].tensors()
+            if input is None or grad_output is None:
+                continue
             self._step_lora_module_from_factors(
                 name=record["name"],
                 weight_in=record["weight_in"],
                 weight_out=record["weight_out"],
-                input=record["input"],
-                grad_output=record["grad_output"],
+                input=input,
+                grad_output=grad_output,
                 clip_coef=clip_coef,
                 step_val=step_val,
                 perform_amortized=perform_amortized,

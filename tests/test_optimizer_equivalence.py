@@ -245,6 +245,99 @@ def test_psilora_step_matches_expected_update_with_gradient_clipping() -> None:
     assert torch.allclose(model.lora_B, expected_out, atol=1e-6, rtol=0.0)
 
 
+def test_psilora_gradient_accumulation_matches_single_batch_factor_update() -> None:
+    torch.manual_seed(140)
+    baseline = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    model_full = _clone_lora_linear(baseline)
+    model_accum = _clone_lora_linear(baseline)
+
+    kwargs = dict(
+        lr=0.05,
+        lookahead_iters=2,
+        prox_reg=0.03,
+        momentum=0.0,
+        dampening=0.0,
+    )
+    optimizer_full = PSILoraOptimizer(model_full.parameters(), model_context=model_full, **kwargs)
+    optimizer_accum = PSILoraOptimizer(model_accum.parameters(), model_context=model_accum, **kwargs)
+
+    generator = torch.Generator().manual_seed(141)
+    batches = [
+        (torch.randn(3, 5, generator=generator), torch.randn(3, 4, generator=generator)),
+        (torch.randn(4, 5, generator=generator), torch.randn(4, 4, generator=generator)),
+    ]
+    full_inputs = torch.cat([inputs for inputs, _ in batches], dim=0)
+    full_targets = torch.cat([targets for _, targets in batches], dim=0)
+    total_rows = full_inputs.shape[0]
+
+    torch.nn.functional.mse_loss(model_full(full_inputs), full_targets, reduction="mean").backward()
+    optimizer_full.step()
+
+    for inputs, targets in batches:
+        loss = torch.nn.functional.mse_loss(model_accum(inputs), targets, reduction="mean")
+        loss = loss * (inputs.shape[0] / total_rows)
+        loss.backward()
+    optimizer_accum.step()
+
+    assert torch.allclose(model_accum.lora_A, model_full.lora_A, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(model_accum.lora_B, model_full.lora_B, atol=1e-6, rtol=1e-6)
+
+
+def test_scaled_psilora_gradient_accumulation_matches_single_batch_factor_update() -> None:
+    torch.manual_seed(142)
+    baseline = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    model_full = _clone_lora_linear(baseline)
+    model_accum = _clone_lora_linear(baseline)
+
+    kwargs = dict(
+        lr=0.03,
+        lookahead_iters=1,
+        prox_reg=1e-2,
+        betas=(0.0, 0.5),
+        damping=0.1,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        loss_reduction="mean",
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+    optimizer_full = ScaledPSILoraOptimizer(model_full.parameters(), model_context=model_full, **kwargs)
+    optimizer_accum = ScaledPSILoraOptimizer(model_accum.parameters(), model_context=model_accum, **kwargs)
+
+    generator = torch.Generator().manual_seed(143)
+    batches = [
+        (torch.randn(3, 5, generator=generator), torch.randn(3, 4, generator=generator)),
+        (torch.randn(4, 5, generator=generator), torch.randn(4, 4, generator=generator)),
+    ]
+    full_inputs = torch.cat([inputs for inputs, _ in batches], dim=0)
+    full_targets = torch.cat([targets for _, targets in batches], dim=0)
+    total_rows = full_inputs.shape[0]
+
+    torch.nn.functional.mse_loss(model_full(full_inputs), full_targets, reduction="mean").backward()
+    optimizer_full.step()
+
+    for inputs, targets in batches:
+        loss = torch.nn.functional.mse_loss(model_accum(inputs), targets, reduction="mean")
+        loss = loss * (inputs.shape[0] / total_rows)
+        loss.backward()
+    optimizer_accum.step()
+
+    assert torch.allclose(model_accum.lora_A, model_full.lora_A, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(model_accum.lora_B, model_full.lora_B, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(
+        optimizer_accum.state[model_accum.lora_A]["metric"],
+        optimizer_full.state[model_full.lora_A]["metric"],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    assert torch.allclose(
+        optimizer_accum.state[model_accum.lora_B]["metric"],
+        optimizer_full.state[model_full.lora_B]["metric"],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
 def test_low_rank_sum_does_not_mutate_input_factors() -> None:
     torch.manual_seed(2026)
     weight_in = torch.randn(3, 6)
