@@ -1128,6 +1128,31 @@ def test_scaled_psilora_metric_rank_multiplier_controls_lowrank_metric_rank() ->
     assert metric_out.shape[0] == expected_metric_rank
 
 
+def test_row_gram_low_rank_factorization_uses_column_gram_for_tall_factors(monkeypatch) -> None:
+    torch.manual_seed(9451)
+    factor = torch.randn(17, 5)
+    eigh_shapes = []
+    original_eigh = torch.linalg.eigh
+
+    def _recording_eigh(matrix, *args, **kwargs):
+        eigh_shapes.append(tuple(matrix.shape))
+        return original_eigh(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(torch.linalg, "eigh", _recording_eigh)
+    eigenvalues, vh, compressed_rows = row_gram_low_rank_factorization(factor)
+
+    assert eigh_shapes == [(factor.shape[1], factor.shape[1])]
+    assert torch.isfinite(eigenvalues).all()
+    assert torch.isfinite(vh).all()
+    assert torch.isfinite(compressed_rows).all()
+    assert torch.allclose(
+        compressed_rows.T @ compressed_rows,
+        factor.T @ factor,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
 @pytest.mark.parametrize("power_mode", ["whitened", "additive"])
 def test_diag_lowrank_metric_power_zero_factor_matches_diagonal(power_mode: str) -> None:
     torch.manual_seed(1002)

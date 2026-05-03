@@ -59,12 +59,14 @@ def row_gram_low_rank_factorization(
     *,
     eps: float = 1e-12,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return eigenvalues, right singular vectors, and compressed rows via small row Gram.
+    """Return eigenvalues, right singular vectors, and compressed rows via a small Gram.
 
     For a row factor ``F`` with shape ``(rows, dim)``, this computes the
     nonzero spectral components of ``F.T @ F`` without running an SVD on
-    ``F``. The returned compressed rows equal ``diag(S) @ Vh`` from the SVD
-    of ``F`` and can be truncated directly.
+    ``F``. It uses the smaller of the row and column Grams so token-heavy
+    factors do not build a huge ``rows x rows`` matrix. The returned
+    compressed rows equal ``diag(S) @ Vh`` from the SVD of ``F`` and can be
+    truncated directly.
     """
     if factor.ndim != 2:
         raise ValueError(f"`factor` must be 2D, got shape {tuple(factor.shape)}.")
@@ -74,24 +76,45 @@ def row_gram_low_rank_factorization(
         return empty_values, empty_vh, empty_vh
 
     factor = _to_dtype(factor)
-    row_gram = factor @ factor.T
-    row_gram = 0.5 * (row_gram + row_gram.T)
-    eigenvalues, row_basis = torch.linalg.eigh(row_gram)
-    order = torch.argsort(eigenvalues, descending=True)
-    eigenvalues = eigenvalues[order].clamp_min(0.0)
-    row_basis = row_basis[:, order]
-    keep = eigenvalues > eps
-    if not bool(keep.any()):
-        empty_values = torch.empty(0, device=factor.device, dtype=factor.dtype)
-        empty_vh = torch.empty(0, factor.shape[1], device=factor.device, dtype=factor.dtype)
-        return empty_values, empty_vh, empty_vh
+    rows, dim = factor.shape
+    if rows <= dim:
+        row_gram = factor @ factor.T
+        row_gram = 0.5 * (row_gram + row_gram.T)
+        eigenvalues, row_basis = torch.linalg.eigh(row_gram)
+        order = torch.argsort(eigenvalues, descending=True)
+        eigenvalues = eigenvalues[order].clamp_min(0.0)
+        row_basis = row_basis[:, order]
+        keep = eigenvalues > eps
+        if not bool(keep.any()):
+            empty_values = torch.empty(0, device=factor.device, dtype=factor.dtype)
+            empty_vh = torch.empty(0, dim, device=factor.device, dtype=factor.dtype)
+            return empty_values, empty_vh, empty_vh
 
-    eigenvalues = eigenvalues[keep]
-    row_basis = row_basis[:, keep]
-    compressed_rows = row_basis.T @ factor
-    singular_values = eigenvalues.sqrt().clamp_min(eps ** 0.5)
-    vh = compressed_rows / singular_values.view(-1, 1)
-    return eigenvalues, vh, compressed_rows
+        eigenvalues = eigenvalues[keep]
+        row_basis = row_basis[:, keep]
+        compressed_rows = row_basis.T @ factor
+        singular_values = eigenvalues.sqrt().clamp_min(eps ** 0.5)
+        vh = compressed_rows / singular_values.view(-1, 1)
+        return eigenvalues, vh, compressed_rows
+    else:
+        column_gram = factor.T @ factor
+        column_gram = 0.5 * (column_gram + column_gram.T)
+        eigenvalues, column_basis = torch.linalg.eigh(column_gram)
+        order = torch.argsort(eigenvalues, descending=True)
+        eigenvalues = eigenvalues[order].clamp_min(0.0)
+        column_basis = column_basis[:, order]
+        keep = eigenvalues > eps
+        if not bool(keep.any()):
+            empty_values = torch.empty(0, device=factor.device, dtype=factor.dtype)
+            empty_vh = torch.empty(0, dim, device=factor.device, dtype=factor.dtype)
+            return empty_values, empty_vh, empty_vh
+
+        eigenvalues = eigenvalues[keep]
+        column_basis = column_basis[:, keep]
+        singular_values = eigenvalues.sqrt().clamp_min(eps ** 0.5)
+        vh = column_basis.T
+        compressed_rows = singular_values.view(-1, 1) * vh
+        return eigenvalues, vh, compressed_rows
 
 
 class DiagLowRankMetricPower:
