@@ -112,7 +112,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
       "f3_psilora")
-          lrs=(0.5)
+          lrs=(1.0)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora
@@ -125,7 +125,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "scaled_psilora")
-          lrs=(0.5)
+          lrs=(1.02)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
@@ -133,7 +133,7 @@ for seed in "${SEEDS[@]}"; do
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --psilora_lookahead_iters "0" \
-            --psilora_prox_reg "1e-2" \
+            --psilora_prox_reg "1e-4" \
             --psilora_beta1 "0.9" \
             --psilora_beta2 "0.95" \
             --psilora_damping "1e-5" \
@@ -147,7 +147,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
       "scaled_psilora_lite")
-        lrs=(0.5)
+        lrs=(1.02)
         method_args=(
           "${sgd_args[@]}"
           --adapter_method lora \
@@ -155,7 +155,7 @@ for seed in "${SEEDS[@]}"; do
           --lora_rank "$lora_rank" \
           --lora_alpha "$lora_rank" \
           --psilora_lookahead_iters "0" \
-          --psilora_prox_reg "1e-2" \
+          --psilora_prox_reg "1e-4" \
           --psilora_beta1 "0.9" \
           --psilora_beta2 "0.99" \
           --psilora_damping "1e-5" \
