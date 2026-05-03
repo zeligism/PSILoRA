@@ -18,6 +18,8 @@ F3_DEFAULT_DAMPING = 1e-5
 class _F3Accumulator:
     grad_in: torch.Tensor
     grad_out: torch.Tensor
+    momentum_grad_in: torch.Tensor
+    momentum_grad_out: torch.Tensor
     metric_input_stat: torch.Tensor
     metric_output_stat: torch.Tensor
     batch_size: int = 0
@@ -26,8 +28,8 @@ class _F3Accumulator:
 class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
     """Fast Fractional Fisher-based PSI-LoRA.
 
-    This optimizer projects each microbatch in the backward hook and keeps only
-    LoRA-shaped update accumulators plus diagonal Fisher statistics.
+    This optimizer follows the scaled PSI-LoRA lite regime while keeping only
+    LoRA-shaped projected sufficient statistics plus diagonal Fisher statistics.
     """
 
     def __init__(
@@ -108,6 +110,13 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
         self._reset_runtime_stats()
         return metrics
 
+    def set_loss_reduction(self, loss_reduction: str) -> None:
+        if loss_reduction not in {"mean", "sum"}:
+            raise ValueError("`loss_reduction` must be either 'mean' or 'sum'.")
+        self.loss_reduction = loss_reduction
+        for group in self.param_groups:
+            group["loss_reduction"] = loss_reduction
+
     def _init_buffers(self, weight_in, weight_out):
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
@@ -133,21 +142,34 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
             )
             pstate_out["metric_work"] = torch.empty_like(pstate_out["metric"])
 
-        momentum_in = pstate_in.get("momentum_buffer")
+        pstate_in.pop("momentum_buffer", None)
+        pstate_out.pop("momentum_buffer", None)
+
+        momentum_in = pstate_in.get("momentum_factor")
         if (
             momentum_in is None
-            or tuple(momentum_in.shape) != tuple(weight_in.shape)
+            or tuple(momentum_in.shape) != (1, weight_in.shape[1])
             or momentum_in.device != weight_in.device
         ):
-            pstate_in["momentum_buffer"] = torch.zeros_like(weight_in, dtype=torch.float32)
+            pstate_in["momentum_factor"] = torch.randn(
+                1,
+                weight_in.shape[1],
+                device=weight_in.device,
+                dtype=torch.float32,
+            )
 
-        momentum_out = pstate_out.get("momentum_buffer")
+        momentum_out = pstate_out.get("momentum_factor")
         if (
             momentum_out is None
-            or tuple(momentum_out.shape) != tuple(weight_out.shape)
+            or tuple(momentum_out.shape) != (weight_out.shape[0], 1)
             or momentum_out.device != weight_out.device
         ):
-            pstate_out["momentum_buffer"] = torch.zeros_like(weight_out, dtype=torch.float32)
+            pstate_out["momentum_factor"] = torch.zeros(
+                weight_out.shape[0],
+                1,
+                device=weight_out.device,
+                dtype=torch.float32,
+            )
 
         if not pstate_in.get("metric_work_ready") or not pstate_out.get("metric_work_ready"):
             self._refresh_metric_work(weight_in, weight_out)
@@ -177,6 +199,14 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
     def _metric_solve_left(metric: torch.Tensor, columns: torch.Tensor) -> torch.Tensor:
         return columns * metric.clamp_min(1e-12).reciprocal().view(-1, 1)
 
+    @staticmethod
+    def _solve(matrix: torch.Tensor, rhs: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        eye = torch.eye(matrix.shape[-1], device=matrix.device, dtype=matrix.dtype)
+        chol, info = torch.linalg.cholesky_ex(matrix + eye.mul(eps))
+        if int(info) == 0:
+            return torch.cholesky_solve(rhs, chol)
+        return torch.linalg.solve(matrix, rhs)
+
     def _get_or_create_accumulator(
         self,
         *,
@@ -189,6 +219,18 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
             acc = _F3Accumulator(
                 grad_in=torch.zeros_like(weight_in, dtype=torch.float32),
                 grad_out=torch.zeros_like(weight_out, dtype=torch.float32),
+                momentum_grad_in=torch.zeros(
+                    1,
+                    weight_in.shape[1],
+                    device=weight_in.device,
+                    dtype=torch.float32,
+                ),
+                momentum_grad_out=torch.zeros(
+                    weight_out.shape[0],
+                    1,
+                    device=weight_out.device,
+                    dtype=torch.float32,
+                ),
                 metric_input_stat=torch.zeros(weight_in.shape[1], device=weight_in.device, dtype=torch.float32),
                 metric_output_stat=torch.zeros(weight_out.shape[0], device=weight_out.device, dtype=torch.float32),
                 batch_size=0,
@@ -198,9 +240,21 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
 
         if acc.grad_in.device != weight_in.device or tuple(acc.grad_in.shape) != tuple(weight_in.shape):
             acc.grad_in = torch.zeros_like(weight_in, dtype=torch.float32)
+            acc.momentum_grad_in = torch.zeros(
+                1,
+                weight_in.shape[1],
+                device=weight_in.device,
+                dtype=torch.float32,
+            )
             acc.metric_input_stat = torch.zeros(weight_in.shape[1], device=weight_in.device, dtype=torch.float32)
         if acc.grad_out.device != weight_out.device or tuple(acc.grad_out.shape) != tuple(weight_out.shape):
             acc.grad_out = torch.zeros_like(weight_out, dtype=torch.float32)
+            acc.momentum_grad_out = torch.zeros(
+                weight_out.shape[0],
+                1,
+                device=weight_out.device,
+                dtype=torch.float32,
+            )
             acc.metric_output_stat = torch.zeros(weight_out.shape[0], device=weight_out.device, dtype=torch.float32)
         return acc
 
@@ -228,13 +282,13 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
         grad_output_work = grad_output_tensor.to(device=weight_in.device, dtype=torch.float32)
         weight_in_work = weight_in.detach().to(dtype=torch.float32)
         weight_out_work = weight_out.detach().to(dtype=torch.float32)
-        metric_in = self.state[weight_in]["metric_work"]
-        metric_out = self.state[weight_out]["metric_work"]
+        momentum_in_work = self.state[weight_in]["momentum_factor"].detach().to(dtype=torch.float32)
+        momentum_out_work = self.state[weight_out]["momentum_factor"].detach().to(dtype=torch.float32)
 
-        raw_grad_in = (grad_output_work @ weight_out_work).T @ input_work
-        raw_grad_out = grad_output_work.T @ (input_work @ weight_in_work.T)
-        grad_in = self._metric_solve_right(metric_in, raw_grad_in)
-        grad_out = self._metric_solve_left(metric_out, raw_grad_out)
+        grad_in = (grad_output_work @ weight_out_work).T @ input_work
+        grad_out = grad_output_work.T @ (input_work @ weight_in_work.T)
+        momentum_grad_in = (grad_output_work @ momentum_out_work).T @ input_work
+        momentum_grad_out = grad_output_work.T @ (input_work @ momentum_in_work.T)
         input_stat = input_work.square().sum(dim=0)
         output_stat = grad_output_work.square().sum(dim=0)
 
@@ -246,6 +300,8 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
             )
             acc.grad_in.add_(grad_in)
             acc.grad_out.add_(grad_out)
+            acc.momentum_grad_in.add_(momentum_grad_in)
+            acc.momentum_grad_out.add_(momentum_grad_out)
             acc.metric_input_stat.add_(input_stat)
             acc.metric_output_stat.add_(output_stat)
             acc.batch_size += int(input_work.shape[0])
@@ -278,6 +334,8 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
         for acc in accumulators.values():
             self._distributed_mean_(acc.grad_in)
             self._distributed_mean_(acc.grad_out)
+            self._distributed_mean_(acc.momentum_grad_in)
+            self._distributed_mean_(acc.momentum_grad_out)
             self._distributed_mean_(acc.metric_input_stat)
             self._distributed_mean_(acc.metric_output_stat)
 
@@ -334,60 +392,115 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
         self._refresh_metric_work(weight_in, weight_out)
         self._runtime_stats["metric_transform_time_s"] += float(time.perf_counter() - transform_start)
 
-    def _apply_projected_update(
+    @torch.no_grad()
+    def _update_momentum_factors(
         self,
         *,
         weight_in: torch.Tensor,
         weight_out: torch.Tensor,
-        grad_in: torch.Tensor,
-        grad_out: torch.Tensor,
+        acc: _F3Accumulator,
+        beta1: float,
+        prox_reg: float,
+        clip_coef: float,
+    ) -> None:
+        momentum_in = self.state[weight_in]["momentum_factor"]
+        momentum_out = self.state[weight_out]["momentum_factor"]
+        momentum_in_work = momentum_in.detach().to(dtype=torch.float32)
+        momentum_out_work = momentum_out.detach().to(dtype=torch.float32)
+
+        grad_in = acc.momentum_grad_in
+        grad_out = acc.momentum_grad_out
+        if clip_coef != 1.0:
+            grad_in = grad_in.mul(clip_coef)
+            grad_out = grad_out.mul(clip_coef)
+
+        eye = torch.eye(momentum_in_work.shape[0], device=momentum_in_work.device, dtype=torch.float32)
+        gram_out = momentum_out_work.T @ momentum_out_work
+        pivot_in = momentum_in_work.mul(float(prox_reg))
+        pivot_in.add_(gram_out @ momentum_in_work, alpha=beta1)
+        pivot_in.add_(grad_in, alpha=1.0 - beta1)
+        next_in = self._solve(gram_out + eye * float(prox_reg), pivot_in)
+
+        gram_in = momentum_in_work @ momentum_in_work.T
+        pivot_out = momentum_out_work.mul(float(prox_reg))
+        pivot_out.add_(momentum_out_work @ gram_in, alpha=beta1)
+        pivot_out.add_(grad_out, alpha=1.0 - beta1)
+        next_out = self._solve(gram_in + eye * float(prox_reg), pivot_out.T).T
+
+        momentum_in.copy_(next_in.to(dtype=momentum_in.dtype))
+        momentum_out.copy_(next_out.to(dtype=momentum_out.dtype))
+
+    def _apply_scaled_lite_update(
+        self,
+        *,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        acc: _F3Accumulator,
+        clip_coef: float,
         lr_step: float,
     ) -> None:
         group = self.param_groups[0]
         beta1, _ = group["betas"]
         pstate_in = self.state[weight_in]
         pstate_out = self.state[weight_out]
-        momentum_in = pstate_in["momentum_buffer"]
-        momentum_out = pstate_out["momentum_buffer"]
+        momentum_in = pstate_in["momentum_factor"].detach().to(dtype=torch.float32)
+        momentum_out = pstate_out["momentum_factor"].detach().to(dtype=torch.float32)
 
-        update_in = grad_in
-        update_out = grad_out
-        if beta1 > 0.0:
-            update_in = grad_in.mul(1.0 - beta1).add(momentum_in, alpha=beta1)
-            update_out = grad_out.mul(1.0 - beta1).add(momentum_out, alpha=beta1)
-
-        prox_reg = (
+        momentum_prox_reg = (
             group["lr"] * group["prox_reg"]
             if group["scale_prox_reg_with_lr"]
             else group["prox_reg"]
         )
-        prox_reg = max(float(prox_reg), 1e-5)
+        prox_reg = max(float(momentum_prox_reg), 1e-5)
         weight_in_work = weight_in.detach().to(dtype=torch.float32)
         weight_out_work = weight_out.detach().to(dtype=torch.float32)
         metric_in = pstate_in["metric_work"]
         metric_out = pstate_out["metric_work"]
         eye = torch.eye(weight_in_work.shape[0], device=weight_in.device, dtype=torch.float32)
 
+        grad_in = acc.grad_in
+        grad_out = acc.grad_out
+        if clip_coef != 1.0:
+            grad_in = grad_in.mul(clip_coef)
+            grad_out = grad_out.mul(clip_coef)
+        grad_in = self._metric_solve_right(metric_in, grad_in)
+        grad_out = self._metric_solve_left(metric_out, grad_out)
+
+        momentum_update_in = (weight_out_work.T @ momentum_out) @ momentum_in
+        momentum_update_out = momentum_out @ (momentum_in @ weight_in_work.T)
+        momentum_update_in = self._metric_solve_right(metric_in, momentum_update_in)
+        momentum_update_out = self._metric_solve_left(metric_out, momentum_update_out)
+
         scaled_weight_out = metric_out.view(-1, 1) * weight_out_work
         gram_out = weight_out_work.T @ scaled_weight_out
         pivot_in = gram_out @ weight_in_work
         pivot_in.add_(weight_in_work, alpha=prox_reg)
-        pivot_in.add_(update_in, alpha=-lr_step)
-        next_in = torch.linalg.solve(gram_out + eye * prox_reg, pivot_in)
+        pivot_in.add_(grad_in, alpha=-lr_step * (1.0 - beta1))
+        if beta1 > 0.0:
+            pivot_in.add_(momentum_update_in, alpha=-lr_step * beta1)
+        next_in = self._solve(gram_out + eye * prox_reg, pivot_in)
 
         scaled_weight_in = weight_in_work * metric_in.view(1, -1)
         gram_in = weight_in_work @ scaled_weight_in.T
         pivot_out = weight_out_work @ gram_in
         pivot_out.add_(weight_out_work, alpha=prox_reg)
-        pivot_out.add_(update_out, alpha=-lr_step)
-        next_out = torch.linalg.solve(gram_in + eye * prox_reg, pivot_out.T).T
+        pivot_out.add_(grad_out, alpha=-lr_step * (1.0 - beta1))
+        if beta1 > 0.0:
+            pivot_out.add_(momentum_update_out, alpha=-lr_step * beta1)
+        next_out = self._solve(gram_in + eye * prox_reg, pivot_out.T).T
 
         weight_in.copy_(next_in.to(dtype=weight_in.dtype))
         weight_out.copy_(next_out.to(dtype=weight_out.dtype))
 
         if beta1 > 0.0:
-            momentum_in.mul_(beta1).add_(grad_in, alpha=1.0 - beta1)
-            momentum_out.mul_(beta1).add_(grad_out, alpha=1.0 - beta1)
+            self._update_momentum_factors(
+                weight_in=weight_in,
+                weight_out=weight_out,
+                acc=acc,
+                beta1=beta1,
+                prox_reg=float(momentum_prox_reg),
+                clip_coef=clip_coef,
+            )
 
     def _apply_other_parameter_updates(self, *, group: dict) -> None:
         for _, param in self.other_parameters.items():
@@ -438,24 +551,19 @@ class F3PSILoraOptimizer(_AsyncLoRABase, PSILoraOptimizerBase):
                 weight_out.grad = None
                 continue
 
-            grad_in = acc.grad_in
-            grad_out = acc.grad_out
-            if clip_coef != 1.0:
-                grad_in = grad_in.mul(clip_coef)
-                grad_out = grad_out.mul(clip_coef)
-            self._apply_projected_update(
-                weight_in=weight_in,
-                weight_out=weight_out,
-                grad_in=grad_in,
-                grad_out=grad_out,
-                lr_step=lr,
-            )
             self._update_metric_from_accumulator(
                 weight_in=weight_in,
                 weight_out=weight_out,
                 acc=acc,
                 step_val=step_val,
                 clip_coef=clip_coef,
+            )
+            self._apply_scaled_lite_update(
+                weight_in=weight_in,
+                weight_out=weight_out,
+                acc=acc,
+                clip_coef=clip_coef,
+                lr_step=lr,
             )
             weight_in.grad = None
             weight_out.grad = None
