@@ -15,5 +15,5 @@ hostname
 nvidia-smi
 
 source activate oplora
-DATA_DIR="data" HF_HOME="~/.cache/huggingface" HF_DATASETS_CACHE="~/.cache/huggingface/datasets/" MAX_STEPS=1000 EVAL_STEPS=200 \
+DATA_DIR="data" HF_HOME="~/.cache/huggingface" HF_DATASETS_CACHE="~/.cache/huggingface/datasets/" \
     bash scripts/run_compare_methods_wikitext_qwen_1_5b.sh

@@ -28,7 +28,7 @@ fi
 GRAD_ACCUM=$((GLOBAL_BATCH_SIZE / MICRO_GLOBAL_BATCH))
 
 read -r -a SEEDS <<< "${SEEDS:-0}"
-read -r -a METHODS <<< "${METHODS:-lora lora_pro svdlora_randomized f3_psilora scaled_psilora scaled_psilora_lite}"
+read -r -a METHODS <<< "${METHODS:-lora lora_pro svdlora_randomized scaled_psilora_lite}"
 read -r -a LORA_RANKS <<< "${LORA_RANKS:-8}"
 
 cmd=(
@@ -81,7 +81,7 @@ for seed in "${SEEDS[@]}"; do
     for method in "${METHODS[@]}"; do
       case "${method}" in
         "lora")
-          lrs=(1e-4 2e-4 5e-4)
+          lrs=(5e-4)
           method_args=(
             --adapter_method lora
             --adapter_optimizer default
@@ -91,7 +91,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "lora_pro")
-          lrs=(1e-4 2e-4 5e-4)
+          lrs=(2e-4)
           method_args=(
             --adapter_method lora
             --adapter_optimizer lora_pro
@@ -101,7 +101,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "svdlora_randomized")
-          lrs=(1e-4 2e-4 5e-4)
+          lrs=(2e-4)
           method_args=(
             --adapter_method svdlora
             --adapter_optimizer default
@@ -125,7 +125,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "scaled_psilora")
-          lrs=(1.02)
+          lrs=(2)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
@@ -133,40 +133,50 @@ for seed in "${SEEDS[@]}"; do
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --psilora_lookahead_iters "0" \
-            --psilora_prox_reg "1e-4" \
             --psilora_beta1 "0.9" \
             --psilora_beta2 "0.95" \
+            --psilora_update_prox_reg "1e-2" \
+            --psilora_momentum_prox_reg "1e-2" \
+            --psilora_metric_prox_reg "1e-6" \
+            --psilora_min_update_prox_reg "1e-6" \
+            --psilora_min_momentum_prox_reg "1e-6" \
+            --psilora_min_metric_prox_reg "1e-6" \
             --psilora_damping "1e-5" \
             --psilora_kfac_metric "true" \
             --psilora_metric_power "0.5" \
             --psilora_metric_type lowrank \
             --psilora_metric_rank_multiplier "1" \
-            --psilora_momentum_rank_multiplier "1" \
+            --psilora_momentum_rank_multiplier "1e-10" \
             --psilora_precondition_frequency "5" \
             --learning_rate_for_non_lora "1e-4"
           )
           ;;
-      "scaled_psilora_lite")
-        lrs=(1.02)
-        method_args=(
-          "${sgd_args[@]}"
-          --adapter_method lora \
-          --adapter_optimizer scaled_psilora \
-          --lora_rank "$lora_rank" \
-          --lora_alpha "$lora_rank" \
-          --psilora_lookahead_iters "0" \
-          --psilora_prox_reg "1e-4" \
-          --psilora_beta1 "0.9" \
-          --psilora_beta2 "0.99" \
-          --psilora_damping "1e-5" \
-          --psilora_kfac_metric "true" \
-          --psilora_metric_power "0.5" \
-          --psilora_metric_type diagonal \
-          --psilora_momentum_rank_multiplier "1e-10" \
-          --learning_rate_for_non_lora "1e-4"
-        )
-        ;;
-        *)
+        "scaled_psilora_lite")
+          lrs=(0.5 2 5)
+          method_args=(
+            "${sgd_args[@]}"
+            --adapter_method lora \
+            --adapter_optimizer scaled_psilora \
+            --lora_rank "$lora_rank" \
+            --lora_alpha "$lora_rank" \
+            --psilora_lookahead_iters "0" \
+            --psilora_beta1 "0.9" \
+            --psilora_beta2 "0.99" \
+            --psilora_update_prox_reg "1e-2" \
+            --psilora_momentum_prox_reg "1e-2" \
+            --psilora_metric_prox_reg "1e-6" \
+            --psilora_min_update_prox_reg "1e-6" \
+            --psilora_min_momentum_prox_reg "1e-6" \
+            --psilora_min_metric_prox_reg "1e-6" \
+            --psilora_damping "1e-5" \
+            --psilora_kfac_metric "true" \
+            --psilora_metric_power "0.5" \
+            --psilora_metric_type diagonal \
+            --psilora_momentum_rank_multiplier "1e-10" \
+            --learning_rate_for_non_lora "1e-4"
+          )
+          ;;
+          *)
           echo "Unknown method: ${method}"
           exit 1
           ;;
