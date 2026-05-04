@@ -10,7 +10,7 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0 1 2)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
-METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "scaled_psilora" "scaled_psilora_lite" "precond_lora")
+METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "scaled_psilora_lite" "precond_lora")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -185,9 +185,14 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_lookahead_iters "0" \
-              --psilora_prox_reg "1e-5" \
               --psilora_beta1 "0.9" \
               --psilora_beta2 "0.95" \
+              --psilora_update_prox_reg "1e-2" \
+              --psilora_momentum_prox_reg "1e-2" \
+              --psilora_metric_prox_reg "1e-6" \
+              --psilora_min_update_prox_reg "1e-6" \
+              --psilora_min_momentum_prox_reg "1e-6" \
+              --psilora_min_metric_prox_reg "1e-6" \
               --psilora_damping "1e-5" \
               --psilora_kfac_metric "true" \
               --psilora_metric_power "0.5" \
@@ -207,9 +212,14 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --lora_rank "$lora_rank" \
               --lora_alpha "$lora_rank" \
               --psilora_lookahead_iters "0" \
-              --psilora_prox_reg "1e-5" \
               --psilora_beta1 "0.9" \
               --psilora_beta2 "0.99" \
+              --psilora_update_prox_reg "1e-2" \
+              --psilora_momentum_prox_reg "1e-2" \
+              --psilora_metric_prox_reg "1e-6" \
+              --psilora_min_update_prox_reg "1e-6" \
+              --psilora_min_momentum_prox_reg "1e-6" \
+              --psilora_min_metric_prox_reg "1e-6" \
               --psilora_damping "1e-5" \
               --psilora_kfac_metric "true" \
               --psilora_metric_power "0.5" \
