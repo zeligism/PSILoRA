@@ -8,9 +8,9 @@ EXPERIMENT="compare_methods_glue_roberta"
 RUN_CMD="python src/run_glue.py"
 EXTRA_ARGS="$*"
 
-SEEDS=(0)
+SEEDS=(0 1 2)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
-METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "scaled_psilora_lite" "precond_lora")
+METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "scaled_psilora" "scaled_psilora_lite" "precond_lora")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
@@ -177,7 +177,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             )
             ;;
           "scaled_psilora")
-            lrs=(0.1999)
+            lrs=(0.2)
             method_args=(
               "${sgd_args[@]}"
               --adapter_method lora \
@@ -190,9 +190,9 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --psilora_update_prox_reg "1e-2" \
               --psilora_momentum_prox_reg "1e-2" \
               --psilora_metric_prox_reg "1e-5" \
-              --psilora_min_update_prox_reg "1e-8" \
-              --psilora_min_momentum_prox_reg "1e-8" \
-              --psilora_min_metric_prox_reg "1e-8" \
+              --psilora_min_update_prox_reg "1e-6" \
+              --psilora_min_momentum_prox_reg "1e-6" \
+              --psilora_min_metric_prox_reg "1e-6" \
               --psilora_damping "1e-5" \
               --psilora_kfac_metric "true" \
               --psilora_metric_power "0.5" \
@@ -204,7 +204,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
             )
             ;;
           "scaled_psilora_lite")
-            lrs=(0.199999)
+            lrs=(0.2)
             method_args=(
               "${sgd_args[@]}"
               --adapter_method lora \
