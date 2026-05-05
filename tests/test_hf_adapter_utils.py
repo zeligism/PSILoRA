@@ -9,6 +9,7 @@ pytest.importorskip("peft")
 
 from async_lora_for_hf import AsyncNoGradLoRALinear
 from hf_adapter_utils import wrap_hf_model_with_lora
+from svdlora_for_hf import SVDLoRALinear
 
 
 class _WrappedPeftModel(torch.nn.Module):
@@ -89,3 +90,36 @@ def test_wrap_hf_model_does_not_register_async_no_grad_custom_module_when_flag_d
     assert isinstance(wrapped, _WrappedPeftModel)
     custom_modules = captured["custom_modules"]
     assert torch.nn.Linear not in custom_modules
+
+
+def test_svdlora_hf_module_freezes_peft_lora_factors_and_backprops_through_lora_w() -> None:
+    from peft import LoraConfig, get_peft_model
+
+    peft_config = LoraConfig(
+        target_modules=["0"],
+        r=2,
+        lora_alpha=2,
+        lora_dropout=0.0,
+    )
+    peft_config._register_custom_module({torch.nn.Linear: SVDLoRALinear})
+    model = get_peft_model(
+        torch.nn.Sequential(torch.nn.Linear(4, 3, bias=False)),
+        peft_config,
+    )
+
+    requires_grad = {name: parameter.requires_grad for name, parameter in model.named_parameters()}
+
+    assert requires_grad["base_model.model.0.lora_A.default.weight"] is False
+    assert requires_grad["base_model.model.0.lora_B.default.weight"] is False
+    assert requires_grad["base_model.model.0.lora_W.default.weight"] is True
+
+    loss = model(torch.randn(5, 4)).sum()
+    loss.backward()
+
+    trainable_grads = {
+        name: parameter.grad
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+    }
+    assert set(trainable_grads) == {"base_model.model.0.lora_W.default.weight"}
+    assert trainable_grads["base_model.model.0.lora_W.default.weight"] is not None

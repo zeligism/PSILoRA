@@ -28,7 +28,7 @@ fi
 GRAD_ACCUM=$((GLOBAL_BATCH_SIZE / MICRO_GLOBAL_BATCH))
 
 read -r -a SEEDS <<< "${SEEDS:-0}"
-read -r -a METHODS <<< "${METHODS:-lora lora_pro svdlora_randomized scaled_psilora_lite}"
+read -r -a METHODS <<< "${METHODS:-lora lora_pro svdlora_randomized scaled_psilora scaled_psilora_lite}"
 read -r -a LORA_RANKS <<< "${LORA_RANKS:-8}"
 
 cmd=(
@@ -101,7 +101,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "svdlora_randomized")
-          lrs=(2e-4)
+          lrs=(2e-4 5e-4)
           method_args=(
             --adapter_method svdlora
             --adapter_optimizer default
@@ -125,7 +125,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "scaled_psilora")
-          lrs=(2)
+          lrs=(3 10)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
@@ -137,7 +137,7 @@ for seed in "${SEEDS[@]}"; do
             --psilora_beta2 "0.95" \
             --psilora_update_prox_reg "1e-2" \
             --psilora_momentum_prox_reg "1e-2" \
-            --psilora_metric_prox_reg "1e-6" \
+            --psilora_metric_prox_reg "1e-5" \
             --psilora_min_update_prox_reg "1e-6" \
             --psilora_min_momentum_prox_reg "1e-6" \
             --psilora_min_metric_prox_reg "1e-6" \
@@ -152,7 +152,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "scaled_psilora_lite")
-          lrs=(0.5 2 5)
+          lrs=(3 10)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
@@ -164,7 +164,7 @@ for seed in "${SEEDS[@]}"; do
             --psilora_beta2 "0.99" \
             --psilora_update_prox_reg "1e-2" \
             --psilora_momentum_prox_reg "1e-2" \
-            --psilora_metric_prox_reg "1e-6" \
+            --psilora_metric_prox_reg "1e-5" \
             --psilora_min_update_prox_reg "1e-6" \
             --psilora_min_momentum_prox_reg "1e-6" \
             --psilora_min_metric_prox_reg "1e-6" \

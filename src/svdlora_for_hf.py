@@ -78,8 +78,8 @@ class SVDLoRALinear(Linear, nn.Module):
     def set_adapter(self, adapter_names, **kwargs):
         # Override set_adapter so that lora_A and lora_B are always turned off
         super().set_adapter(adapter_names, **kwargs)
-        self.lora_A.requires_grad = False
-        self.lora_B.requires_grad = False
+        self.lora_A.requires_grad_(False)
+        self.lora_B.requires_grad_(False)
 
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         self._check_forward_args(x, *args, **kwargs)
