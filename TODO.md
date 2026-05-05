@@ -100,3 +100,6 @@ Notes below are based on the current code layout in `src/`, `src/conf/`, and `sc
 - [x] Hard-break legacy naming migration (`lmbd`/`OPLORA` removal) across core code, HF wiring, configs, scripts, and tests.
 - [x] Rename `lmbd` to canonical `prox_reg` in implementation interfaces (including optimizer signatures and runtime knobs) and remove transition aliases.
 - [ ] Remove shared `psilora_rank_multiplier`.
+- [ ] Understand low-rank momentum mechanism in more details. Try accumulating preconditioned grads directly instead.
+- [ ] Try increasing num_iters in estimating low-rank momentum as in low-rank metric estimation
+- [ ] Consider dividing low-rank metrics by 2 (excluding damping) to merge between low-rank and diagonal instead of adding them up.
