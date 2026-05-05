@@ -506,6 +506,81 @@ def test_scaled_psilora_metric_update_uses_clipped_factors() -> None:
     assert torch.allclose(metric_out, expected_metric_out.to(metric_out.dtype), atol=1e-6, rtol=0.0)
 
 
+def test_scaled_psilora_naive_momentum_matches_legacy_f3_prox_step() -> None:
+    torch.manual_seed(2718)
+    lr = 0.03
+    beta1 = 0.6
+    damping = 0.25
+    base_prox_reg = 1e-2
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    with torch.no_grad():
+        model.lora_B.normal_(mean=0.0, std=0.1)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=lr,
+        lookahead_iters=0,
+        prox_reg=base_prox_reg,
+        betas=(beta1, 0.0),
+        damping=damping,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        scaled_momentum_mode="naive",
+        loss_reduction="mean",
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    inputs = torch.randn(7, 5)
+    targets = torch.randn(7, 4)
+    loss = torch.nn.functional.mse_loss(model(inputs), targets, reduction="mean")
+    loss.backward()
+
+    module_key = getattr(model, PSILORA_MODULE_KEY)
+    cached_input = optimizer.inputs[module_key].detach().to(dtype=torch.float32)
+    cached_grad_output = optimizer.grad_outputs[module_key].detach().to(dtype=torch.float32)
+    weight_in_before = model.lora_A.detach().to(dtype=torch.float32).clone()
+    weight_out_before = model.lora_B.detach().to(dtype=torch.float32).clone()
+    initial_buf_in = torch.randn_like(weight_in_before)
+    initial_buf_out = torch.randn_like(weight_out_before)
+    optimizer.state[model.lora_A]["momentum_buffer"] = initial_buf_in.clone()
+    optimizer.state[model.lora_B]["momentum_buffer"] = initial_buf_out.clone()
+
+    batch_size = cached_input.shape[0]
+    metric_in = cached_input.square().sum(dim=0).div(batch_size).add(damping).sqrt()
+    metric_out = cached_grad_output.square().sum(dim=0).mul(batch_size).add(damping).sqrt()
+    raw_grad_in = (cached_grad_output @ weight_out_before).T @ cached_input
+    raw_grad_out = cached_grad_output.T @ (cached_input @ weight_in_before.T)
+    precond_grad_in = raw_grad_in * metric_in.reciprocal().view(1, -1)
+    precond_grad_out = metric_out.reciprocal().view(-1, 1) * raw_grad_out
+    expected_buf_in = initial_buf_in.mul(beta1).add(precond_grad_in, alpha=1.0 - beta1)
+    expected_buf_out = initial_buf_out.mul(beta1).add(precond_grad_out, alpha=1.0 - beta1)
+
+    prox_reg = max(lr * base_prox_reg, optimizer.defaults["min_update_prox_reg"])
+    eye = torch.eye(weight_in_before.shape[0], dtype=torch.float32)
+    gram_out = weight_out_before.T @ (metric_out.view(-1, 1) * weight_out_before)
+    expected_in_pivot = gram_out @ weight_in_before
+    expected_in_pivot = expected_in_pivot.add(weight_in_before, alpha=prox_reg)
+    expected_in_pivot = expected_in_pivot.add(expected_buf_in, alpha=-lr)
+    expected_in = torch.linalg.solve(gram_out + eye.mul(prox_reg), expected_in_pivot)
+
+    gram_in = weight_in_before @ (weight_in_before * metric_in.view(1, -1)).T
+    expected_out_pivot = weight_out_before @ gram_in
+    expected_out_pivot = expected_out_pivot.add(weight_out_before, alpha=prox_reg)
+    expected_out_pivot = expected_out_pivot.add(expected_buf_out, alpha=-lr)
+    expected_out = torch.linalg.solve(gram_in + eye.mul(prox_reg), expected_out_pivot.T).T
+
+    optimizer.step()
+
+    state_in = optimizer.state[model.lora_A]
+    state_out = optimizer.state[model.lora_B]
+    assert torch.allclose(state_in["momentum_buffer"], expected_buf_in, atol=1e-6, rtol=0.0)
+    assert torch.allclose(state_out["momentum_buffer"], expected_buf_out, atol=1e-6, rtol=0.0)
+    assert torch.allclose(model.lora_A, expected_in, atol=1e-6, rtol=0.0)
+    assert torch.allclose(model.lora_B, expected_out, atol=1e-5, rtol=0.0)
+
+
 def test_scaled_psilora_diagonal_metric_state_stays_raw_and_returns_transformed_workspace() -> None:
     torch.manual_seed(101)
     beta2 = 0.3

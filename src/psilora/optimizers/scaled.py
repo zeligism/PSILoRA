@@ -2,11 +2,15 @@ import time
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-import warnings
 
 from ..utils import (
     DiagLowRankMetricPower,
     MetricLike,
+    _metric_mul_left,
+    _metric_mul_right,
+    _metric_solve_left,
+    _metric_solve_right,
+    _prepare_metric,
     distributed_mean_reduce_,
     low_rank_sum,
     row_gram_low_rank_factorization,
@@ -117,12 +121,6 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 raise ValueError(
                     "Scaled PSI-LoRA low-rank metrics require positive `damping` when `metric_power > 0`."
                 )
-        if scaled_momentum_mode == "naive":
-            warnings.warn(
-                "Scaled PSI-LoRA `scaled_momentum_mode=naive` is deprecated and may be removed in a future release.",
-                category=DeprecationWarning,
-                stacklevel=2,
-            )
         resolved_momentum_rank_multiplier = (
             rank_multiplier
             if momentum_rank_multiplier is None
@@ -1102,6 +1100,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         prox_reg = self._resolve_group_prox_reg(group, "update_prox_reg")
         prox_reg = max(prox_reg, self.defaults["min_update_prox_reg"])
 
+        # XXX: broken implementation retained for reference
         if group["scaled_momentum_mode"] == "fista":
             pstate_in = self.state[weight_in]
             pstate_out = self.state[weight_out]
@@ -1153,31 +1152,66 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             return
 
         if group["scaled_momentum_mode"] == "naive":
-            if "momentum_buffer" not in self.state[weight_in]:
-                self.state[weight_in]["momentum_buffer"] = torch.zeros_like(weight_in)
-                self.state[weight_out]["momentum_buffer"] = torch.zeros_like(weight_out)
-            buf_in = self.state[weight_in]["momentum_buffer"]
-            buf_out = self.state[weight_out]["momentum_buffer"]
-            weight_in_proj, weight_out_proj, grad_in, grad_out = scaled_low_rank_sum(
-                factors=[
-                    (weight_in, weight_out),
-                    (input, grad_output.T),
-                ],
-                coefficients=[1.0, -lr_step],
-                metrics=(torch.ones_like(metric_in), torch.ones_like(metric_out)),
-                num_iters=self.defaults["lookahead_iters"],
-                prox_reg=prox_reg,
-                alternating=True,
-                return_grads=True,
-            )
+            pstate_in = self.state[weight_in]
+            pstate_out = self.state[weight_out]
+            buf_in = pstate_in.get("momentum_buffer")
+            if (
+                buf_in is None
+                or tuple(buf_in.shape) != tuple(weight_in.shape)
+                or buf_in.device != weight_in.device
+                or buf_in.dtype != torch.float32
+            ):
+                buf_in = torch.zeros_like(weight_in, dtype=torch.float32)
+                pstate_in["momentum_buffer"] = buf_in
+            buf_out = pstate_out.get("momentum_buffer")
+            if (
+                buf_out is None
+                or tuple(buf_out.shape) != tuple(weight_out.shape)
+                or buf_out.device != weight_out.device
+                or buf_out.dtype != torch.float32
+            ):
+                buf_out = torch.zeros_like(weight_out, dtype=torch.float32)
+                pstate_out["momentum_buffer"] = buf_out
 
-            aaa = 0.0
-            buf_in.mul_(beta1).add_(grad_in)
-            buf_out.mul_(beta1).add_(grad_out)
-            buf_in.mul_(beta1).add_(grad_in + aaa * weight_in.sub(weight_in_proj))
-            buf_out.mul_(beta1).add_(grad_out + aaa * weight_out.sub(weight_out_proj))
-            weight_in.sub_(buf_in, alpha=lr_step)
-            weight_out.sub_(buf_out, alpha=lr_step)
+            weight_in_work = weight_in.detach().to(dtype=torch.float32)
+            weight_out_work = weight_out.detach().to(dtype=torch.float32)
+            grad_in = (grad_output @ weight_out_work).T @ input
+            grad_out = grad_output.T @ (input @ weight_in_work.T)
+            distributed_mean_reduce_(grad_in)
+            distributed_mean_reduce_(grad_out)
+
+            metric_in = _prepare_metric(metric_in)
+            metric_out = _prepare_metric(metric_out)
+            grad_in = _metric_solve_right(metric_in, grad_in)
+            grad_out = _metric_solve_left(metric_out, grad_out)
+
+            momentum_start = time.perf_counter()
+            buf_in.mul_(beta1).add_(grad_in, alpha=1.0 - beta1)
+            buf_out.mul_(beta1).add_(grad_out, alpha=1.0 - beta1)
+            self._runtime_stats["momentum_time_s"] += float(time.perf_counter() - momentum_start)
+
+            # Take momentum in preconditioned gradient space,
+            # then apply the dense proximal solve on the LoRA factors.
+            projection_solve_start = time.perf_counter()
+            eye = torch.eye(weight_in_work.shape[0], device=weight_in.device, dtype=torch.float32)
+
+            scaled_weight_out = _metric_mul_left(metric_out, weight_out_work)
+            gram_out = weight_out_work.T @ scaled_weight_out
+            pivot_in = gram_out @ weight_in_work
+            pivot_in.add_(weight_in_work, alpha=prox_reg)
+            pivot_in.add_(buf_in, alpha=-lr_step)
+            next_in = torch.linalg.solve(gram_out + eye.mul(prox_reg), pivot_in)
+
+            scaled_weight_in = _metric_mul_right(metric_in, weight_in_work)
+            gram_in = weight_in_work @ scaled_weight_in.T
+            pivot_out = weight_out_work @ gram_in
+            pivot_out.add_(weight_out_work, alpha=prox_reg)
+            pivot_out.add_(buf_out, alpha=-lr_step)
+            next_out = torch.linalg.solve(gram_in + eye.mul(prox_reg), pivot_out.T).T
+
+            self._runtime_stats["projection_solve_time_s"] += float(time.perf_counter() - projection_solve_start)
+            weight_in.copy_(next_in.to(dtype=weight_in.dtype))
+            weight_out.copy_(next_out.to(dtype=weight_out.dtype))
             return
 
         buf_factor_in = self.state[weight_in]["momentum_factor"]
