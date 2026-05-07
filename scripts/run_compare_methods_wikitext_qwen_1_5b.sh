@@ -125,7 +125,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "scaled_psilora")
-          lrs=(3 10)
+          lrs=(0.2 0.5)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
@@ -133,10 +133,10 @@ for seed in "${SEEDS[@]}"; do
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --psilora_lookahead_iters "0" \
-            --psilora_beta1 "0.9" \
+            --psilora_beta1 "0.0" \
             --psilora_beta2 "0.95" \
-            --psilora_update_prox_reg "1e-2" \
-            --psilora_momentum_prox_reg "1e-2" \
+            --psilora_update_prox_reg "1e-5" \
+            --psilora_momentum_prox_reg "1e-5" \
             --psilora_metric_prox_reg "1e-5" \
             --psilora_min_update_prox_reg "1e-6" \
             --psilora_min_momentum_prox_reg "1e-6" \
@@ -152,7 +152,7 @@ for seed in "${SEEDS[@]}"; do
           )
           ;;
         "scaled_psilora_lite")
-          lrs=(3 10)
+          lrs=(0.2 0.5)
           method_args=(
             "${sgd_args[@]}"
             --adapter_method lora \
@@ -160,10 +160,10 @@ for seed in "${SEEDS[@]}"; do
             --lora_rank "$lora_rank" \
             --lora_alpha "$lora_rank" \
             --psilora_lookahead_iters "0" \
-            --psilora_beta1 "0.9" \
+            --psilora_beta1 "0.0" \
             --psilora_beta2 "0.99" \
-            --psilora_update_prox_reg "1e-2" \
-            --psilora_momentum_prox_reg "1e-2" \
+            --psilora_update_prox_reg "1e-5" \
+            --psilora_momentum_prox_reg "1e-5" \
             --psilora_metric_prox_reg "1e-5" \
             --psilora_min_update_prox_reg "1e-6" \
             --psilora_min_momentum_prox_reg "1e-6" \
