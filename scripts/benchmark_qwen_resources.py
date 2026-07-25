@@ -32,7 +32,7 @@ class MethodSpec:
     args: tuple[str, ...]
 
 
-def method_specs(rank: int, train_batch_size: int) -> dict[str, MethodSpec]:
+def method_specs(rank: int) -> dict[str, MethodSpec]:
     adamw = (
         "--optim", "adamw_torch", "--adam_beta1", "0.9", "--adam_beta2", "0.99",
         "--adam_epsilon", "1e-8",
@@ -41,9 +41,11 @@ def method_specs(rank: int, train_batch_size: int) -> dict[str, MethodSpec]:
     f_psilora = (
         "--optim", "sgd", "--momentum", "0.9", "--adapter_method", "lora",
         "--adapter_optimizer", "scaled_psilora", *lora, "--psilora_lookahead_iters", "0",
-        "--psilora_beta1", "0.0", "--psilora_beta2", "0.95",
+        "--psilora_beta1", "0.0",
         "--psilora_update_prox_reg", "1e-5", "--psilora_momentum_prox_reg", "1e-5",
-        "--psilora_metric_prox_reg", "1e-5", "--psilora_damping", "1e-5",
+        "--psilora_metric_prox_reg", "1e-5", "--psilora_min_update_prox_reg", "1e-6",
+        "--psilora_min_momentum_prox_reg", "1e-6", "--psilora_min_metric_prox_reg", "1e-6",
+        "--psilora_damping", "1e-5",
         "--psilora_kfac_metric", "true", "--psilora_metric_power", "0.5",
         "--learning_rate_for_non_lora", "1e-4",
     )
@@ -52,9 +54,9 @@ def method_specs(rank: int, train_batch_size: int) -> dict[str, MethodSpec]:
         "rplora": MethodSpec("2e-3", ("--optim", "sgd", "--momentum", "0.9", "--adapter_method", "lora", "--adapter_optimizer", "precond_lora", *lora, "--psilora_prox_reg", "1e-2")),
         "lora_pro": MethodSpec("2e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_pro", *lora, *adamw)),
         "rsvdlora": MethodSpec("2e-4", ("--adapter_method", "svdlora", "--adapter_optimizer", "default", *lora, "--svdlora_projection_backend", "randomized", *adamw)),
-        "f_psilora_rf0": MethodSpec("0.2", (*f_psilora, "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1")),
-        "f_psilora_rfr": MethodSpec("0.2", (*f_psilora, "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", "1", "--psilora_momentum_rank_multiplier", "1")),
-        "lora_one": MethodSpec("2e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_one", *lora, "--lora_one_init_batch_size", str(train_batch_size), "--lora_one_init_iters", "8", "--lora_one_gamma", "128", *adamw)),
+        "f_psilora_rf0": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10")),
+        "f_psilora_rfr": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.95", "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", "1", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_precondition_frequency", "5")),
+        "lora_one": MethodSpec("2e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_one", *lora, "--lora_one_init_batch_size", "1", "--lora_one_init_iters", "8", "--lora_one_gamma", "128", *adamw)),
         "dora": MethodSpec("2e-4", ("--adapter_method", "dora", "--adapter_optimizer", "default", *lora, *adamw)),
         "galore": MethodSpec("1e-4", ("--adapter_method", "full", "--adapter_optimizer", "galore", "--galore_rank", str(rank), "--galore_update_proj_gap", "200", "--galore_scale", "0.25", "--galore_proj_type", "std", *adamw)),
     }
@@ -76,7 +78,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    specs = method_specs(args.rank, args.per_device_train_batch_size)
+    specs = method_specs(args.rank)
     unknown = sorted(set(args.methods) - set(specs))
     if unknown:
         parser.error(f"unsupported methods: {', '.join(unknown)}")
@@ -91,7 +93,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def build_command(args: argparse.Namespace, method: str, case_dir: Path) -> list[str]:
-    spec = method_specs(args.rank, args.per_device_train_batch_size)[method]
+    spec = method_specs(args.rank)[method]
     total_steps = args.warmup_steps + args.measured_steps
     gradient_accumulation = args.global_batch_size // (args.num_gpus * args.per_device_train_batch_size)
     command = [

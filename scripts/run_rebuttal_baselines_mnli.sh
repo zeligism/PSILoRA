@@ -20,16 +20,16 @@ EXTRA_ARGS=("$@")
 
 common_args=(
   python src/run_glue.py
-  --model_name_or_path roberta-base
+  --model_name_or_path "$MODEL_NAME"
   --task_name mnli
   --target_modules "query,value"
   --do_train
   --do_eval
   --num_train_epochs "$EPOCHS"
-  --per_device_train_batch_size 32
-  --per_device_eval_batch_size 128
+  --per_device_train_batch_size "$TRAIN_BATCH_SIZE"
+  --per_device_eval_batch_size "$EVAL_BATCH_SIZE"
   --max_seq_length 128
-  --eval_steps 500
+  --eval_steps "$EVAL_STEPS"
   --logging_steps 10
   --bf16
   --lr_scheduler_type linear
