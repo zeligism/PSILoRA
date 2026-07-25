@@ -2,7 +2,7 @@
 
 - [x] Implement baseline: LoRA-One.
 - [x] Implement baseline: DoRA.
-- [ ] Implement baseline: GaLore.
+- [x] Implement baseline: GaLore.
 
 - [ ] Create a script (or reuse and adapt an existing script) to run the above baselines on one representative setting:
   - MNLI at the fixed evaluation budget, or

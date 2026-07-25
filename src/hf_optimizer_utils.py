@@ -28,7 +28,11 @@ def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger 
     adapter_config = resolve_adapter_config(training_args)
     psilora_hparams = resolve_psilora_hyperparams(training_args)
 
-    if adapter_config.optimizer_mode == "lora_pro":
+    if adapter_config.optimizer_mode == "galore":
+        if log is not None:
+            log.info("-----> Using GaLore")
+        optimizer_cls_and_kwargs = _build_galore_optimizer(training_args, model)
+    elif adapter_config.optimizer_mode == "lora_pro":
         if log is not None:
             log.info("-----> Using LoRA-Pro")
         optimizer_cls_and_kwargs = _build_lora_pro_optimizer(training_args, model, psilora_hparams)
@@ -46,6 +50,75 @@ def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger 
         training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE
 
     return optimizer_cls_and_kwargs
+
+
+def _build_galore_optimizer(training_args, model):
+    from galore_torch import GaLoreAdamW
+    from torch import nn
+
+    target_module_names = {
+        target_module.strip()
+        for target_module in training_args.target_modules.split(",")
+        if target_module.strip()
+    }
+    module_types = (nn.Linear,)
+    try:
+        from transformers.pytorch_utils import Conv1D
+
+        module_types = (*module_types, Conv1D)
+    except ImportError:
+        pass
+
+    galore_params = []
+    seen_param_ids = set()
+    for module_name, module in model.named_modules():
+        if not isinstance(module, module_types):
+            continue
+        if not any(
+            module_name == target_name or module_name.endswith(f".{target_name}")
+            for target_name in target_module_names
+        ):
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is None or not weight.requires_grad or weight.ndim != 2 or id(weight) in seen_param_ids:
+            continue
+        galore_params.append(weight)
+        seen_param_ids.add(id(weight))
+
+    if not galore_params:
+        raise ValueError(
+            "GaLore did not find any trainable 2D linear weights matching "
+            f"--target_modules {training_args.target_modules!r}."
+        )
+
+    regular_params = [
+        parameter
+        for parameter in model.parameters()
+        if parameter.requires_grad and id(parameter) not in seen_param_ids
+    ]
+    param_groups = []
+    if regular_params:
+        param_groups.append({"params": regular_params})
+    param_groups.append(
+        {
+            "params": galore_params,
+            "rank": training_args.galore_rank,
+            "update_proj_gap": training_args.galore_update_proj_gap,
+            "scale": training_args.galore_scale,
+            "proj_type": training_args.galore_proj_type,
+        }
+    )
+    return (
+        GaLoreAdamW,
+        {
+            "params": param_groups,
+            "lr": training_args.learning_rate,
+            "betas": (training_args.adam_beta1, training_args.adam_beta2),
+            "eps": training_args.adam_epsilon,
+            "weight_decay": training_args.weight_decay,
+            "no_deprecation_warning": True,
+        },
+    )
 
 
 def _build_default_optimizer_cls_and_kwargs(training_args):

@@ -29,6 +29,10 @@ def _make_training_args(**overrides):
         target_modules="q_proj,v_proj",
         lora_rank=8,
         lora_alpha=16.0,
+        galore_rank=8,
+        galore_update_proj_gap=200,
+        galore_scale=0.25,
+        galore_proj_type="std",
         psilora_prox_reg=1e-5,
         psilora_update_prox_reg=None,
         psilora_momentum_prox_reg=None,
@@ -82,6 +86,17 @@ def test_resolve_adapter_config_maps_method_and_family(
     assert adapter_config.enabled is True
 
 
+def test_resolve_adapter_config_maps_galore_to_full_parameter_training() -> None:
+    adapter_config = resolve_adapter_config(
+        _make_training_args(adapter_method="full", adapter_optimizer="galore")
+    )
+
+    assert adapter_config.method == "full"
+    assert adapter_config.family is None
+    assert adapter_config.optimizer_mode == "galore"
+    assert adapter_config.enabled is False
+
+
 def test_resolve_adapter_config_rejects_full_with_non_default_optimizer() -> None:
     args = _make_training_args(adapter_method="full", adapter_optimizer="psilora")
 
@@ -90,6 +105,27 @@ def test_resolve_adapter_config_rejects_full_with_non_default_optimizer() -> Non
         match="requires `--adapter_optimizer default`",
     ):
         resolve_adapter_config(args)
+
+
+def test_validate_adapter_flags_rejects_invalid_galore_configuration() -> None:
+    with pytest.raises(ValueError, match="galore_rank"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="full",
+                adapter_optimizer="galore",
+                optim="adamw_torch",
+                galore_rank=0,
+            )
+        )
+
+    with pytest.raises(ValueError, match="requires an AdamW"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="full",
+                adapter_optimizer="galore",
+                optim="sgd",
+            )
+        )
 
 
 def test_resolve_adapter_config_rejects_incompatible_method_optimizer_pair() -> None:

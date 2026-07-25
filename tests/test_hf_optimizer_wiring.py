@@ -33,6 +33,11 @@ def _make_training_args(**overrides):
         adam_epsilon=1e-8,
         adapter_method="full",
         adapter_optimizer="default",
+        target_modules="q_proj",
+        galore_rank=2,
+        galore_update_proj_gap=10,
+        galore_scale=0.25,
+        galore_proj_type="std",
         psilora_prox_reg=1e-5,
         psilora_update_prox_reg=None,
         psilora_momentum_prox_reg=None,
@@ -111,6 +116,46 @@ def test_default_non_sgd_path_uses_transformers_default_optimizer() -> None:
     optimizer_cls_and_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
 
     assert optimizer_cls_and_kwargs is None
+
+
+def test_galore_path_groups_target_weights_and_uses_low_rank_state() -> None:
+    from galore_torch import GaLoreAdamW
+
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = torch.nn.Linear(6, 8)
+            self.output = torch.nn.Linear(8, 3)
+
+        def forward(self, inputs):
+            return self.output(self.q_proj(inputs))
+
+    args = _make_training_args(
+        adapter_method="full",
+        adapter_optimizer="galore",
+        optim="adamw_torch",
+    )
+    model = TinyModel()
+
+    optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
+
+    assert optimizer_cls is GaLoreAdamW
+    projected_group = next(group for group in optimizer_kwargs["params"] if "rank" in group)
+    assert projected_group["params"] == [model.q_proj.weight]
+    assert projected_group["rank"] == 2
+    regular_group = next(group for group in optimizer_kwargs["params"] if "rank" not in group)
+    assert {id(parameter) for parameter in regular_group["params"]} == {
+        id(model.q_proj.bias),
+        id(model.output.weight),
+        id(model.output.bias),
+    }
+
+    params = optimizer_kwargs.pop("params")
+    optimizer = optimizer_cls(params, **optimizer_kwargs)
+    model(torch.randn(4, 6)).square().mean().backward()
+    optimizer.step()
+
+    assert tuple(optimizer.state[model.q_proj.weight]["exp_avg"].shape) == (8, 2)
 
 
 def test_psilora_kwargs_use_params_and_model_context() -> None:

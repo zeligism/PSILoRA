@@ -4,6 +4,7 @@ transformers
 datasets
 evaluate
 peft
+galore-torch==1.0
 lm_eval[hf]
 tensorboard
 ipykernel

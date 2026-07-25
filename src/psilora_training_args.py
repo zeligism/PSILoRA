@@ -7,6 +7,7 @@ from transformers import Seq2SeqTrainingArguments, TrainingArguments
 ADAPTER_METHOD_CHOICES = ("full", "lora", "dora", "svdlora")
 ADAPTER_OPTIMIZER_CHOICES = (
     "default",
+    "galore",
     "lora_one",
     "lora_pro",
     "precond_lora",
@@ -125,6 +126,8 @@ class ResolvedAdapterConfig:
 
     @property
     def optimizer_mode(self) -> str:
+        if self.optimizer == "galore":
+            return "galore"
         if self.optimizer == "lora_pro":
             return "lora_pro"
         if self.optimizer == "precond_lora":
@@ -389,8 +392,10 @@ def reject_legacy_adapter_cli_flags(argv: Iterable[str]) -> None:
 
 
 def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
-    if method == "full" and optimizer != "default":
-        raise ValueError("`--adapter_method full` requires `--adapter_optimizer default`.")
+    if method == "full" and optimizer not in {"default", "galore"}:
+        raise ValueError("`--adapter_method full` requires `--adapter_optimizer default` or `galore`.")
+    if method != "full" and optimizer == "galore":
+        raise ValueError("`--adapter_optimizer galore` requires `--adapter_method full`.")
     if method == "dora" and optimizer != "default":
         raise ValueError("`--adapter_method dora` requires `--adapter_optimizer default`.")
     if method == "lora" and optimizer == "svdlora_fista":
@@ -502,6 +507,27 @@ def validate_adapter_flags(training_args):
             raise ValueError("`--lora_rank` must be positive when adapter training is enabled.")
         if training_args.lora_alpha <= 0:
             raise ValueError("`--lora_alpha` must be positive when adapter training is enabled.")
+
+    if adapter_config.optimizer == "galore":
+        if not training_args.do_train:
+            raise ValueError("`--adapter_optimizer galore` requires `--do_train`.")
+        if training_args.target_modules is None or not any(
+            target_module.strip() for target_module in training_args.target_modules.split(",")
+        ):
+            raise ValueError("`--adapter_optimizer galore` requires `--target_modules`.")
+        if training_args.galore_rank <= 0:
+            raise ValueError("`--galore_rank` must be positive.")
+        if training_args.galore_update_proj_gap <= 0:
+            raise ValueError("`--galore_update_proj_gap` must be positive.")
+        if training_args.galore_scale <= 0.0:
+            raise ValueError("`--galore_scale` must be positive.")
+        if training_args.galore_proj_type not in {"std", "reverse_std", "left", "right", "full"}:
+            raise ValueError(
+                "`--galore_proj_type` must be one of: std, reverse_std, left, right, full."
+            )
+        optim_name = training_args.optim.value if hasattr(training_args.optim, "value") else str(training_args.optim)
+        if not optim_name.lower().startswith("adamw"):
+            raise ValueError("`--adapter_optimizer galore` requires an AdamW `--optim` setting.")
 
     if adapter_config.uses_lora_one_init:
         if training_args.lora_one_init_batch_size <= 0:
@@ -641,6 +667,22 @@ class PSILoRATrainingArguments(TrainingArguments):
     lora_dropout: float = field(
         default=0.1, metadata={"help": "dropout rate for LoRA modules"}
     )
+    galore_rank: int = field(
+        default=128, metadata={"help": "GaLore gradient projection rank"}
+    )
+    galore_update_proj_gap: int = field(
+        default=200, metadata={"help": "optimizer steps between GaLore projection refreshes"}
+    )
+    galore_scale: float = field(
+        default=0.25, metadata={"help": "GaLore projected-gradient scale"}
+    )
+    galore_proj_type: str = field(
+        default="std",
+        metadata={
+            "help": "GaLore projection type: `std`, `reverse_std`, `left`, `right`, or `full`.",
+            "choices": ("std", "reverse_std", "left", "right", "full"),
+        },
+    )
     target_modules: Optional[str] = field(
         default=None, metadata={"help": "which modules to add LoRA layer to"}
     )
@@ -655,7 +697,7 @@ class PSILoRATrainingArguments(TrainingArguments):
         default="default",
         metadata={
             "help": (
-                "Adapter optimizer variant: `default`, `lora_one`, `lora_pro`, `precond_lora`, "
+                "Adapter optimizer variant: `default`, `galore`, `lora_one`, `lora_pro`, `precond_lora`, "
                 "`psilora`, `psilora_async`, `psilora_proj`, `psilora_fista`, "
                 "`scaled_psilora`, `scaled_psilora_async`, `f3_psilora`, or `svdlora_fista`."
             ),
