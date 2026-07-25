@@ -10,7 +10,7 @@
 
 - [x] Identify and document the main speed bottleneck(s) in the current F-PSILoRA implementation. See `docs/f_psilora_speed_bottlenecks.md`.
 
-- [ ] Write a script to compare system-resources usage of all methods on the existing Qwen2.5-1.5B setup under strictly matched conditions:
+- [x] Write a script to compare system-resources usage of all methods on the existing Qwen2.5-1.5B setup under strictly matched conditions. See `scripts/benchmark_qwen_resources.py`:
   - Identical hardware
   - Identical precision
   - Identical sequence length
@@ -23,7 +23,7 @@
   - Reset peak-memory statistics immediately before the measured region
   - Report peak memory as the maximum across devices
 
-- [ ] Include the following methods in the resource trade-off comparison:
+- [x] Include the following methods in the resource trade-off comparison:
   - LoRA + AdamW
   - RPLoRA
   - LoRA-Pro

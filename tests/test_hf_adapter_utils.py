@@ -8,7 +8,11 @@ pytest.importorskip("transformers")
 pytest.importorskip("peft")
 
 from async_lora_for_hf import AsyncNoGradLoRALinear
-from hf_adapter_utils import wrap_hf_model_with_lora
+from hf_adapter_utils import (
+    _optimizer_state_tensor_bytes,
+    build_hf_runtime_profiler,
+    wrap_hf_model_with_lora,
+)
 from svdlora_for_hf import SVDLoRALinear
 
 
@@ -34,6 +38,35 @@ def _make_training_args(**overrides):
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+def test_runtime_profiler_uses_rank_local_output_paths(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "1")
+    args = SimpleNamespace(
+        profile_runtime=True,
+        profile_output_file=str(tmp_path / "profile.json"),
+        profile_csv_output_file=str(tmp_path / "profile.csv"),
+        profile_warmup_steps=20,
+        profile_trace_steps=0,
+        profile_trace_dir=None,
+        output_dir=str(tmp_path),
+    )
+
+    profiler = build_hf_runtime_profiler(args, profile_name="rank_test")
+
+    assert profiler is not None
+    assert profiler.output_file == tmp_path / "profile.rank1.json"
+    assert profiler.csv_output_file == tmp_path / "profile.rank1.csv"
+
+
+def test_optimizer_state_tensor_bytes_unwraps_and_deduplicates() -> None:
+    parameter = torch.nn.Parameter(torch.ones(2))
+    shared_state = torch.ones(3, dtype=torch.float32)
+    inner = SimpleNamespace(state={parameter: {"exp_avg": shared_state, "alias": shared_state}})
+    wrapped = SimpleNamespace(optimizer=inner)
+
+    assert _optimizer_state_tensor_bytes(wrapped) == 12
 
 
 @pytest.mark.parametrize("adapter_optimizer", ["psilora_async", "f3_psilora"])

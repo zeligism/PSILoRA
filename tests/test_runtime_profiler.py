@@ -1,5 +1,6 @@
 
 import json
+from unittest.mock import patch
 
 import pytest
 
@@ -74,3 +75,27 @@ def test_runtime_profiler_emits_expected_schema(tmp_path) -> None:
     assert measured_step["projection_metric_time_s"] == pytest.approx(0.30)
 
     assert report["profile_name"] == "unit_check"
+
+
+def test_runtime_profiler_synchronizes_and_resets_at_measured_boundary(tmp_path) -> None:
+    profiler = RuntimeProfiler(
+        RuntimeProfilerConfig(enabled=True, output_file=str(tmp_path / "profile.json"), warmup_steps=1)
+    )
+
+    with (
+        patch("runtime_profiler.torch.cuda.is_available", return_value=True),
+        patch("runtime_profiler.torch.cuda.synchronize") as synchronize,
+        patch("runtime_profiler.torch.cuda.reset_peak_memory_stats") as reset_peak,
+        patch("runtime_profiler.torch.cuda.max_memory_allocated", side_effect=[100, 200]),
+        patch("runtime_profiler.torch.cuda.max_memory_reserved", side_effect=[150, 250]),
+    ):
+        profiler.start_step(global_step=0)
+        profiler.end_step()
+        profiler.start_step(global_step=1)
+        profiler.end_step()
+        report = profiler.finalize()
+
+    assert synchronize.call_count == 4
+    reset_peak.assert_called_once_with()
+    assert report["memory"]["max_cuda_peak_allocated_bytes"] == 200
+    assert report["memory"]["max_cuda_peak_reserved_bytes"] == 250

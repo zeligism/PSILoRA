@@ -1,8 +1,10 @@
 import functools
 import logging
-from pathlib import Path
+import os
 import time
+from pathlib import Path
 
+import torch
 from peft import LoraConfig, get_peft_model
 from transformers import TrainerCallback
 
@@ -152,7 +154,35 @@ def build_hf_runtime_profiler(training_args, *, profile_name: str) -> RuntimePro
         profile_name=profile_name,
     )
     profiler.with_output_defaults(Path(training_args.output_dir))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size > 1:
+        rank = int(os.environ.get("RANK", "0"))
+        profiler.output_file = _append_rank_suffix(profiler.output_file, rank)
+        profiler.csv_output_file = _append_rank_suffix(profiler.csv_output_file, rank)
+        if profiler.trace_dir is not None:
+            profiler.trace_dir = profiler.trace_dir / f"rank{rank}"
     return profiler
+
+
+def _append_rank_suffix(path: Path | None, rank: int) -> Path | None:
+    if path is None:
+        return None
+    return path.with_name(f"{path.stem}.rank{rank}{path.suffix}")
+
+
+def _optimizer_state_tensor_bytes(optimizer) -> int:
+    inner_optimizer = getattr(optimizer, "optimizer", optimizer)
+    state = getattr(inner_optimizer, "state", {})
+    seen = set()
+    total_bytes = 0
+    for parameter_state in state.values():
+        values = parameter_state.values() if isinstance(parameter_state, dict) else (parameter_state,)
+        for value in values:
+            if not isinstance(value, torch.Tensor) or id(value) in seen:
+                continue
+            seen.add(id(value))
+            total_bytes += value.numel() * value.element_size()
+    return total_bytes
 
 
 class HFProfilerCallback(TrainerCallback):
@@ -176,6 +206,10 @@ class HFProfilerCallback(TrainerCallback):
         get_metrics = getattr(optimizer, "get_runtime_metrics", None) if optimizer is not None else None
         if callable(get_metrics):
             self.profiler.record_step_metrics(get_metrics())
+        if optimizer is not None:
+            self.profiler.record_step_metrics(
+                {"optimizer_state_tensor_bytes": _optimizer_state_tensor_bytes(optimizer)}
+            )
         self.profiler.end_step()
 
     def on_train_end(self, args, state, control, **kwargs):

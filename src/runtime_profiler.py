@@ -1,6 +1,7 @@
 
 import csv
 import json
+import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -42,6 +43,8 @@ class RuntimeProfiler:
         self.trace_steps = max(0, int(config.trace_steps))
         self.trace_dir = Path(config.trace_dir) if config.trace_dir else None
         self.profile_name = config.profile_name
+        self.rank = int(os.environ.get("RANK", "0"))
+        self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
 
         self.step_records: list[dict[str, Any]] = []
         self._current_step: dict[str, Any] | None = None
@@ -139,7 +142,10 @@ class RuntimeProfiler:
         if self._current_step is not None:
             self.end_step()
 
+        step_index = len(self.step_records)
         if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        if torch.cuda.is_available() and step_index == self.warmup_steps:
             torch.cuda.reset_peak_memory_stats()
 
         self._current_step = {
@@ -198,6 +204,7 @@ class RuntimeProfiler:
         cuda_peak_allocated_bytes = 0
         cuda_peak_reserved_bytes = 0
         if torch.cuda.is_available():
+            torch.cuda.synchronize()
             cuda_peak_allocated_bytes = int(torch.cuda.max_memory_allocated())
             cuda_peak_reserved_bytes = int(torch.cuda.max_memory_reserved())
 
@@ -290,6 +297,8 @@ class RuntimeProfiler:
             "enabled": True,
             "profile_name": self.profile_name,
             "device": "cuda" if torch.cuda.is_available() else "cpu",
+            "rank": self.rank,
+            "world_size": self.world_size,
             "warmup_steps": int(self.warmup_steps),
             "trace_steps": int(self.trace_steps),
             "num_steps": int(len(all_steps)),
@@ -300,10 +309,10 @@ class RuntimeProfiler:
             "metrics": {key: self._summarize(values) for key, values in metric_samples.items()},
             "memory": {
                 "max_cuda_peak_allocated_bytes": int(
-                    max((record["cuda_peak_allocated_bytes"] for record in all_steps), default=0)
+                    max((record["cuda_peak_allocated_bytes"] for record in measured_steps), default=0)
                 ),
                 "max_cuda_peak_reserved_bytes": int(
-                    max((record["cuda_peak_reserved_bytes"] for record in all_steps), default=0)
+                    max((record["cuda_peak_reserved_bytes"] for record in measured_steps), default=0)
                 ),
             },
             "trace_file": str(self._trace_output_file) if self._trace_output_file is not None else None,
