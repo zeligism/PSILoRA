@@ -46,6 +46,70 @@ Within F-PSILoRA:
 - The projection solve took 1.03 ms and momentum recompression took 0.75 ms. Together they consumed 95.8% of projection time and 78.2% of optimizer time.
 - Metric accumulation and transformation took 0.21 ms, or 10.0% of projection plus metric work, so it was not the main bottleneck in this run.
 
+This original command inherited the default `psilora_betas=[0.9,0.999]`. Its
+momentum recompression cost therefore does not apply to the rebuttal diagonal
+configuration, which uses `beta1=0` and `beta2=0.99`.
+
+## Diagonal zero-momentum follow-up
+
+A follow-up profile used the same seed, task, shape, rank, batch size, five
+warm-up steps, and 20 measured steps, but explicitly selected the rebuttal
+settings. The F-PSILoRA command was:
+
+```bash
+conda activate oplora
+CUDA_VISIBLE_DEVICES=0 python -m src.run task=linear seed=1234 num_epochs=1 \
+	 batch_size=64 test_batch_size=64 continue_training=false \
+	 save_model_every_epoch=false profile.enabled=true profile.warmup_steps=5 \
+	 profile.trace_steps=0 \
+	 profile.output_file="$PWD/output/profile_scaled_hotpath/async_spd_gram_reuse/scaled_psilora/profile.json" \
+	 profile.csv_output_file="$PWD/output/profile_scaled_hotpath/async_spd_gram_reuse/scaled_psilora/profile.csv" \
+	 hydra.run.dir="$PWD/output/profile_scaled_hotpath/async_spd_gram_reuse/scaled_psilora/hydra" \
+	 task.default_hyperparams.in_features=1600 \
+	 task.default_hyperparams.out_features=128 method=lora \
+	 optimizer=scaled_psilora lr=0.05 psilora_iters=1 \
+	 psilora_betas='[0.0,0.99]' psilora_metric_type=diagonal
+```
+
+Three exact hot-path changes account for the speedup:
+
+1. Omit the momentum factor from the projection when `beta1=0`; a zero
+	coefficient still caused all contractions and metric solves in the generic
+	factor loop.
+2. Use a Cholesky solve without reading the CUDA `info` tensor on the host. The
+	projection systems are PSD metric Grams with positive diagonal
+	regularization, so checking `int(info)` forced two unnecessary host
+	synchronizations per adapted module.
+3. Reuse the first alternating-turn metric Gram and add ridge plus numerical
+	jitter directly to the fresh rank-sized Gram, avoiding a duplicate GEMM and
+	repeated identity allocations.
+
+At the documented `(1600, 128)`, rank-8, batch-64 shape, synchronized kernel
+microbenchmarks measured these stages:
+
+| Projection implementation | Median time |
+|---|---:|
+| Three factors, including zero-coefficient momentum | 14.82 ms |
+| Two factors with checked solves | 5.26 ms |
+| Two factors with asynchronous SPD solves | 0.95 ms |
+| Asynchronous solves with Gram reuse/direct ridge | 0.83 ms |
+
+The server was shared and individual full-step records contained large
+outliers, so the 20 measured records are summarized with both means and robust
+statistics:
+
+| Method or region | Mean | Median | Minimum |
+|---|---:|---:|---:|
+| LoRA full step | 4.18 ms | 4.60 ms | 2.26 ms |
+| Optimized diagonal F-PSILoRA full step | 4.37 ms | 4.06 ms | 2.89 ms |
+| Optimized F-PSILoRA optimizer | 1.40 ms | 1.24 ms | 1.01 ms |
+| Optimized F-PSILoRA projection solve | 0.81 ms | 0.70 ms | 0.59 ms |
+| Optimized F-PSILoRA metric work | 0.27 ms | 0.25 ms | 0.18 ms |
+
+Mean full-step time is within 4.5% of LoRA in this toy profile. The lower-bound
+measurements still show about a 28% full-step gap, so larger-model validation is
+needed before claiming general parity.
+
 These measurements make repeated low-rank projection and recompression the primary bottleneck. The controlling path calls `scaled_low_rank_sum` to solve the metric-aware proximal update, `copy_update_and_maybe_shrink_` to apply it, and then `low_rank_sum` again to recompress the momentum factors. This work is performed once per adapted module on every optimizer step. In contrast, metric-factor refresh can be amortized with `precondition_frequency`, although diagonal statistics are still accumulated each step.
 
 ## Likely scaling bottlenecks
@@ -57,10 +121,12 @@ These measurements make repeated low-rank projection and recompression the prima
 
 ## Practical optimization priorities
 
-1. Reduce or fuse the projection and momentum `low_rank_sum` work; this addresses the measured hot path directly.
+1. Batch or fuse the remaining small per-module projection launches; after the
+	zero-momentum fixes, projection has a roughly 0.6 ms clean-step floor in the
+	toy profile.
 2. Test less frequent preconditioner refreshes after projection work is reduced.
 3. Profile communication separately under the intended multi-GPU configuration before changing collective behavior.
 
 ## Limitations
 
-This is a small single-GPU toy workload. It identifies the local optimizer hot path over 20 measured steps, but it does not establish end-to-end Qwen2.5-1.5B or multi-GPU percentages. The target model and distributed configuration still require separate profiling before using these percentages in the rebuttal.
+This is a small single-GPU toy workload. It identifies the local optimizer hot path over 20 measured steps, but it does not establish end-to-end Qwen2.5-1.5B or multi-GPU percentages. The GPU was shared and NVML was unavailable, so robust timing statistics are more meaningful than any single run's mean. The target model and distributed configuration still require separate profiling before using these percentages in the rebuttal.

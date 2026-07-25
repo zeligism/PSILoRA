@@ -50,6 +50,22 @@ def _solve(A: torch.Tensor, B: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return torch.linalg.solve(A, B)
 
 
+def _solve_spd(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    ridge: float = 0.0,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Regularize and solve a fresh PSD system without synchronizing on CUDA status."""
+    A.diagonal().add_(ridge + eps)
+    cholesky, _ = torch.linalg.cholesky_ex(
+        A,
+        check_errors=False,
+    )
+    return torch.cholesky_solve(B, cholesky)
+
+
 def _solve_sqrt(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     return _solve(sqrtm_newton_schulz(A), B)
 
@@ -550,7 +566,6 @@ def scaled_low_rank_sum(
     # input, grad_output_T = factors[1]
     # _, lr = coefficients
     weight_in_t, weight_out_t = weight_in, weight_out
-    eye_r = torch.eye(weight_in_t.shape[0], device=device, dtype=weight_in_t.dtype)
     metric_in, metric_out = metrics
 
     # --- Main loop --- #
@@ -560,9 +575,11 @@ def scaled_low_rank_sum(
             # ---------- Weight in ---------- #
             # Compute scaled weight_out_t
             sweight_out_t = _metric_mul_left(metric_out, weight_out_t)
+            gram_out = sweight_out_t.T @ weight_out_t
             # Compute update
             pivot = weight_in.mul(prox_reg_in)
-            pivot.add_((sweight_out_t.T @ weight_out) @ weight_in, alpha=coefficients[0])
+            cross_gram_out = gram_out if weight_out_t is weight_out else sweight_out_t.T @ weight_out
+            pivot.add_(cross_gram_out @ weight_in, alpha=coefficients[0])
             for j in range(1, len(coefficients)):
                 factor_in, factor_out = factors[j]
                 # Contract the sample/rank dimension before applying metric solves.
@@ -571,9 +588,10 @@ def scaled_low_rank_sum(
                 proj_factor = _metric_solve_right(metric_in, raw_proj_factor)
                 pivot.add_(proj_factor, alpha=coefficients[j])
             # Precondition
-            weight_in_out = _solve(
-                sweight_out_t.T @ weight_out_t + eye_r.mul(prox_reg_in),
+            weight_in_out = _solve_spd(
+                gram_out,
                 pivot,
+                ridge=prox_reg_in,
             )
             if alternating:
                 weight_in_t = weight_in_out
@@ -582,9 +600,11 @@ def scaled_low_rank_sum(
             # ---------- Weight out ---------- #
             # Compute scaled weight_in_t
             sweight_in_t = _metric_mul_right(metric_in, weight_in_t)
+            gram_in = weight_in_t @ sweight_in_t.T
             # Compute update
             pivot = weight_out.mul(prox_reg_out)
-            pivot.add_(weight_out @ (weight_in @ sweight_in_t.T), alpha=coefficients[0])
+            cross_gram_in = gram_in if weight_in_t is weight_in else weight_in @ sweight_in_t.T
+            pivot.add_(weight_out @ cross_gram_in, alpha=coefficients[0])
             for j in range(1, len(coefficients)):
                 factor_in, factor_out = factors[j]
                 # Contract the sample/rank dimension before applying metric solves.
@@ -593,9 +613,10 @@ def scaled_low_rank_sum(
                 proj_factor = _metric_solve_left(metric_out, raw_proj_factor)
                 pivot.add_(proj_factor, alpha=coefficients[j])
             # Precondition
-            weight_out_out = _solve(
-                weight_in_t @ sweight_in_t.T + eye_r.mul(prox_reg_out),
+            weight_out_out = _solve_spd(
+                gram_in,
                 pivot.T,
+                ridge=prox_reg_out,
             ).T
             weight_out_t = weight_out_out
 

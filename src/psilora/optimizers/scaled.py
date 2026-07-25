@@ -662,10 +662,12 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
 
         buf_factor_in = self.state[weight_in]["momentum_factor"]
         buf_factor_out = self.state[weight_out]["momentum_factor"]
-        factors = [(weight_in, weight_out), *grad_factors, (buf_factor_in, buf_factor_out)]
+        factors = [(weight_in, weight_out), *grad_factors]
         coefficients = [1.0]
         coefficients.extend([-lr_step * (1.0 - beta1)] * len(grad_factors))
-        coefficients.append(-lr_step * beta1)
+        if beta1 > 0.0:
+            factors.append((buf_factor_in, buf_factor_out))
+            coefficients.append(-lr_step * beta1)
 
         projection_solve_start = time.perf_counter()
         weight_in_t, weight_out_t = scaled_low_rank_sum(
@@ -1218,16 +1220,23 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             weight_out.copy_(next_out.to(dtype=weight_out.dtype))
             return
 
-        buf_factor_in = self.state[weight_in]["momentum_factor"]
-        buf_factor_out = self.state[weight_out]["momentum_factor"]
+        factors = [
+            (weight_in, weight_out),
+            (input, grad_output.T),
+        ]
+        coefficients = [1.0, -lr_step * (1.0 - beta1)]
+        if beta1 > 0.0:
+            factors.append(
+                (
+                    self.state[weight_in]["momentum_factor"],
+                    self.state[weight_out]["momentum_factor"],
+                )
+            )
+            coefficients.append(-lr_step * beta1)
         projection_solve_start = time.perf_counter()
         weight_in_t, weight_out_t = scaled_low_rank_sum(
-            factors=[
-                (weight_in, weight_out),
-                (input, grad_output.T),
-                (buf_factor_in, buf_factor_out),
-            ],
-            coefficients=[1.0, -lr_step * (1.0 - beta1), -lr_step * beta1],
+            factors=factors,
+            coefficients=coefficients,
             metrics=(metric_in, metric_out),
             num_iters=self.defaults["lookahead_iters"],
             prox_reg=prox_reg,

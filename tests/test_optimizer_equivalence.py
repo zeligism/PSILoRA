@@ -13,6 +13,8 @@ from src.psilora.optimizers import (
 )
 from src.psilora.utils import (
     DiagLowRankMetricPower,
+    _solve,
+    _solve_spd,
     low_rank_sum,
     row_gram_low_rank_factorization,
     scaled_low_rank_sum,
@@ -422,6 +424,19 @@ def test_low_rank_sum_zero_iters_updates_rank_one_momentum_from_zero_output_fact
     assert not torch.allclose(next_out, momentum_out)
 
 
+def test_async_spd_solve_matches_checked_solve_for_rank_deficient_gram() -> None:
+    torch.manual_seed(71)
+    factor = torch.randn(2, 4)
+    gram = factor.T @ factor
+    rhs = torch.randn(4, 7)
+    ridge = 3e-2
+
+    expected = _solve(gram + torch.eye(gram.shape[0]).mul(ridge), rhs)
+    actual = _solve_spd(gram.clone(), rhs, ridge=ridge)
+
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() -> None:
     torch.manual_seed(71)
     weight_in = torch.randn(3, 6, dtype=torch.float16)
@@ -524,6 +539,45 @@ def test_scaled_psilora_uses_dedicated_update_momentum_and_metric_prox_regs(monk
     _assert_seen_prox_reg(seen_low_rank_prox_regs, 2e-3)
     _assert_seen_prox_reg(seen_low_rank_prox_regs, 3e-3)
     assert optimizer.defaults["prox_reg"] == pytest.approx(1e-3)
+
+
+@pytest.mark.parametrize(("beta1", "expected_factor_count"), [(0.0, 2), (0.9, 3)])
+def test_scaled_psilora_omits_zero_momentum_projection_factor(
+    monkeypatch,
+    beta1: float,
+    expected_factor_count: int,
+) -> None:
+    factor_counts: list[int] = []
+    original_scaled_low_rank_sum = scaled_module.scaled_low_rank_sum
+
+    def capture_scaled_low_rank_sum(*args, **kwargs):
+        factor_counts.append(len(kwargs["factors"]))
+        return original_scaled_low_rank_sum(*args, **kwargs)
+
+    monkeypatch.setattr(scaled_module, "scaled_low_rank_sum", capture_scaled_low_rank_sum)
+
+    model = LoRALinear(in_features=5, out_features=4, rank=2, bias=False)
+    _freeze_non_lora_params(model)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(beta1, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        max_grad_norm=0.0,
+        adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
+    )
+
+    loss = torch.nn.functional.mse_loss(model(torch.randn(8, 5)), torch.randn(8, 4))
+    loss.backward()
+    optimizer.step()
+
+    assert factor_counts == [expected_factor_count]
 
 
 def test_scaled_low_rank_sum_metric_solve_can_follow_sample_contraction() -> None:
