@@ -34,7 +34,7 @@
   - DoRA
   - GaLore
 
-- [ ] Create a notebook to visualize comparison results and produce a summary table with columns:
+- [x] Create a notebook to visualize comparison results and produce a summary table with columns. See `notebooks/plot_qwen_resource_comparison.ipynb`:
   - Method
   - Validation loss
   - Peak allocated GPU memory
