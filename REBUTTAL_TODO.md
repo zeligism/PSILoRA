@@ -8,7 +8,7 @@
   - MNLI at the fixed evaluation budget, or
   - WikiText at the 1,000-step tuning budget.
 
-- [ ] Identify and document the main speed bottleneck(s) in the current F-PSILoRA implementation.
+- [x] Identify and document the main speed bottleneck(s) in the current F-PSILoRA implementation. See `docs/f_psilora_speed_bottlenecks.md`.
 
 - [ ] Write a script to compare system-resources usage of all methods on the existing Qwen2.5-1.5B setup under strictly matched conditions:
   - Identical hardware
