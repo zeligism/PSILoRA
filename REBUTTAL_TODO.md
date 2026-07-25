@@ -4,7 +4,7 @@
 - [x] Implement baseline: DoRA.
 - [x] Implement baseline: GaLore.
 
-- [ ] Create a script (or reuse and adapt an existing script) to run the above baselines on one representative setting:
+- [x] Create a script (or reuse and adapt an existing script) to run the above baselines on one representative setting. See `scripts/run_rebuttal_baselines_mnli.sh`:
   - MNLI at the fixed evaluation budget, or
   - WikiText at the 1,000-step tuning budget.
 
