@@ -92,6 +92,32 @@ def test_wrap_hf_model_does_not_register_async_no_grad_custom_module_when_flag_d
     assert torch.nn.Linear not in custom_modules
 
 
+def test_wrap_hf_model_enables_native_dora_parameterization() -> None:
+    args = _make_training_args(
+        adapter_method="dora",
+        adapter_optimizer="default",
+        target_modules="0",
+    )
+
+    model = wrap_hf_model_with_lora(
+        torch.nn.Sequential(torch.nn.Linear(4, 3, bias=False)),
+        args,
+        task_type="SEQ_CLS",
+        log=logging.getLogger(__name__),
+    )
+    module = model.base_model.model[0]
+
+    assert module.use_dora["default"] is True
+    assert "default" in module.lora_magnitude_vector
+    assert module.lora_magnitude_vector["default"].weight.requires_grad is True
+
+    loss = module(torch.randn(5, 4)).square().mean()
+    loss.backward()
+
+    assert torch.isfinite(module.lora_B["default"].weight.grad).all()
+    assert torch.isfinite(module.lora_magnitude_vector["default"].weight.grad).all()
+
+
 def test_svdlora_hf_module_freezes_peft_lora_factors_and_backprops_through_lora_w() -> None:
     from peft import LoraConfig, get_peft_model
 

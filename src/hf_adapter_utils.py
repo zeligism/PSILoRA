@@ -89,13 +89,14 @@ def wrap_hf_model_with_lora(
     if not adapter_config.enabled:
         return model
 
-    log.info("-----> Using LoRA")
+    log.info("-----> Using %s", "DoRA" if adapter_config.method == "dora" else "LoRA")
     peft_kwargs = {
         "task_type": task_type,
         "target_modules": _parse_target_modules(training_args.target_modules),
         "r": training_args.lora_rank,
         "lora_alpha": training_args.lora_alpha,
         "lora_dropout": training_args.lora_dropout,
+        "use_dora": adapter_config.method == "dora",
     }
     if fan_in_fan_out:
         peft_kwargs["fan_in_fan_out"] = True

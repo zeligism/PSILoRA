@@ -4,7 +4,7 @@ from typing import Iterable, Optional
 from transformers import Seq2SeqTrainingArguments, TrainingArguments
 
 
-ADAPTER_METHOD_CHOICES = ("full", "lora", "svdlora")
+ADAPTER_METHOD_CHOICES = ("full", "lora", "dora", "svdlora")
 ADAPTER_OPTIMIZER_CHOICES = (
     "default",
     "lora_one",
@@ -103,6 +103,8 @@ class ResolvedAdapterConfig:
     def family(self) -> str | None:
         if self.method == "svdlora":
             return "svdlora"
+        if self.method == "dora":
+            return "dora"
         if self.method == "lora" and self.optimizer in PSILORA_OPTIMIZER_CHOICES:
             return "psilora"
         if self.method == "lora":
@@ -389,6 +391,8 @@ def reject_legacy_adapter_cli_flags(argv: Iterable[str]) -> None:
 def _validate_method_optimizer_pair(method: str, optimizer: str) -> None:
     if method == "full" and optimizer != "default":
         raise ValueError("`--adapter_method full` requires `--adapter_optimizer default`.")
+    if method == "dora" and optimizer != "default":
+        raise ValueError("`--adapter_method dora` requires `--adapter_optimizer default`.")
     if method == "lora" and optimizer == "svdlora_fista":
         raise ValueError("`--adapter_optimizer svdlora_fista` requires `--adapter_method svdlora`.")
     if method == "svdlora" and optimizer in {
@@ -643,7 +647,7 @@ class PSILoRATrainingArguments(TrainingArguments):
     adapter_method: str = field(
         default="full",
         metadata={
-            "help": "Adapter method to train: `full`, `lora`, or `svdlora`.",
+            "help": "Adapter method to train: `full`, `lora`, `dora`, or `svdlora`.",
             "choices": ADAPTER_METHOD_CHOICES,
         },
     )

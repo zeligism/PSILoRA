@@ -72,6 +72,7 @@ def test_is_sgd_optimizer_helper_handles_plain_and_suffixed_names() -> None:
     ("overrides", "expected_method", "expected_optimizer_mode"),
     [
         ({"adapter_method": "lora"}, "lora", "default"),
+        ({"adapter_method": "dora"}, "dora", "default"),
         ({"adapter_method": "lora", "adapter_optimizer": "lora_pro"}, "lora", "lora_pro"),
         ({"adapter_method": "lora", "adapter_optimizer": "precond_lora"}, "lora", "precond_lora"),
         ({"adapter_method": "lora", "adapter_optimizer": "scaled_psilora"}, "lora", "psilora"),

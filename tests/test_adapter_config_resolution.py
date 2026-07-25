@@ -60,6 +60,7 @@ def _make_training_args(**overrides):
     [
         ({"adapter_method": "lora"}, "lora", "lora"),
         ({"adapter_method": "lora", "adapter_optimizer": "lora_one"}, "lora", "lora"),
+        ({"adapter_method": "dora"}, "dora", "dora"),
         ({"adapter_method": "svdlora"}, "svdlora", "svdlora"),
         ({"adapter_method": "svdlora", "adapter_optimizer": "svdlora_fista"}, "svdlora", "svdlora"),
         ({"adapter_method": "lora", "adapter_optimizer": "psilora"}, "lora", "psilora"),
@@ -95,6 +96,13 @@ def test_resolve_adapter_config_rejects_incompatible_method_optimizer_pair() -> 
     args = _make_training_args(adapter_method="lora", adapter_optimizer="svdlora_fista")
 
     with pytest.raises(ValueError, match="requires `--adapter_method svdlora`"):
+        resolve_adapter_config(args)
+
+
+def test_resolve_adapter_config_rejects_custom_optimizer_for_dora() -> None:
+    args = _make_training_args(adapter_method="dora", adapter_optimizer="lora_pro")
+
+    with pytest.raises(ValueError, match="requires `--adapter_optimizer default`"):
         resolve_adapter_config(args)
 
 

@@ -1,7 +1,7 @@
 # Rebuttal TODO
 
 - [x] Implement baseline: LoRA-One.
-- [ ] Implement baseline: DoRA.
+- [x] Implement baseline: DoRA.
 - [ ] Implement baseline: GaLore.
 
 - [ ] Create a script (or reuse and adapt an existing script) to run the above baselines on one representative setting:
