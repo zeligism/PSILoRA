@@ -318,6 +318,37 @@ def test_validate_adapter_flags_enforces_scaled_psilora_async_runtime_constraint
     )
 
 
+def test_validate_adapter_flags_enforces_compiled_projection_constraints() -> None:
+    validate_adapter_flags(
+        _make_training_args(
+            adapter_method="lora",
+            adapter_optimizer="scaled_psilora",
+            psilora_beta1=0.0,
+            psilora_compile_projection=True,
+        )
+    )
+
+    with pytest.raises(ValueError, match="psilora_beta1 0"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="scaled_psilora",
+                psilora_compile_projection=True,
+            )
+        )
+
+    with pytest.raises(ValueError, match="adapter_optimizer scaled_psilora"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="scaled_psilora_async",
+                psilora_kfac_metric=True,
+                psilora_beta1=0.0,
+                psilora_compile_projection=True,
+            )
+        )
+
+
 def test_validate_adapter_flags_enforces_f3_psilora_fixed_interface() -> None:
     validate_adapter_flags(
         _make_training_args(

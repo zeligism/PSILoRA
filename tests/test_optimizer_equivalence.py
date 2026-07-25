@@ -13,6 +13,7 @@ from src.psilora.optimizers import (
 )
 from src.psilora.utils import (
     DiagLowRankMetricPower,
+    _scaled_low_rank_sum_diagonal_two_factor,
     _solve,
     _solve_spd,
     low_rank_sum,
@@ -435,6 +436,41 @@ def test_async_spd_solve_matches_checked_solve_for_rank_deficient_gram() -> None
     actual = _solve_spd(gram.clone(), rhs, ridge=ridge)
 
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("num_iters", [0, 1])
+def test_diagonal_two_factor_specialization_matches_generic_projection(num_iters: int) -> None:
+    torch.manual_seed(72)
+    weight_in = torch.randn(3, 7)
+    weight_out = torch.randn(5, 3)
+    input = torch.randn(11, 7)
+    grad_output = torch.randn(11, 5)
+    metric_in = torch.rand(7).add_(0.5)
+    metric_out = torch.rand(5).add_(0.5)
+    coefficient = -0.07
+    prox_reg = 2e-3
+
+    expected = scaled_low_rank_sum(
+        factors=[(weight_in, weight_out), (input, grad_output.T)],
+        coefficients=[1.0, coefficient],
+        metrics=(metric_in, metric_out),
+        num_iters=num_iters,
+        prox_reg=prox_reg,
+    )
+    actual = _scaled_low_rank_sum_diagonal_two_factor(
+        weight_in,
+        weight_out,
+        input,
+        grad_output,
+        metric_in,
+        metric_out,
+        torch.tensor(coefficient),
+        torch.tensor(prox_reg),
+        num_iters > 0,
+    )
+
+    torch.testing.assert_close(actual[0], expected[0], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(actual[1], expected[1], rtol=1e-5, atol=1e-6)
 
 
 def test_low_rank_sum_and_scaled_low_rank_sum_support_output_dtype_override() -> None:

@@ -54,6 +54,7 @@ def _make_training_args(**overrides):
         psilora_lowrank_diag_scale=1.0,
         psilora_lowrank_power_mode="additive",
         psilora_metric_power=0.5,
+        psilora_compile_projection=False,
         psilora_rank_multiplier=1.0,
         psilora_momentum_rank_multiplier=None,
         psilora_metric_rank_multiplier=None,
@@ -210,6 +211,24 @@ def test_scaled_psilora_kwargs_use_params_and_model_context() -> None:
     assert "rank_multiplier" not in optimizer_kwargs
     assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
     assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
+    assert optimizer_kwargs["compile_projection"] is False
+
+
+def test_scaled_psilora_compile_projection_option_is_wired() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="scaled_psilora",
+        optim="sgd",
+        psilora_compile_projection=True,
+    )
+
+    optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(
+        args,
+        torch.nn.Linear(4, 3),
+    )
+
+    assert optimizer_cls is ScaledPSILoraOptimizer
+    assert optimizer_kwargs["compile_projection"] is True
 
 
 def test_f3_psilora_kwargs_use_simple_fixed_interface() -> None:

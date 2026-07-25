@@ -11,6 +11,7 @@ from ..utils import (
     _metric_solve_left,
     _metric_solve_right,
     _prepare_metric,
+    compiled_scaled_low_rank_sum_diagonal_two_factor,
     distributed_mean_reduce_,
     low_rank_sum,
     row_gram_low_rank_factorization,
@@ -73,6 +74,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         precondition_frequency: int = 1,
         start_preconditioning_step: int = -1,
         metric_comm_mode: str = "auto",
+        compile_projection: bool = False,
         num_tolerated_failed_metric_refreshes: int = 3,
     ) -> None:
         """Initialize scaled PSI-LoRA with metric/precondition and momentum settings."""
@@ -114,6 +116,15 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         assert start_preconditioning_step >= -1
         assert metric_comm_mode in {"auto", "all_reduce", "reduce_scatter"}
         assert num_tolerated_failed_metric_refreshes >= 0
+        if compile_projection:
+            if metric_type != "diagonal":
+                raise ValueError("Compiled scaled PSI-LoRA projection requires `metric_type='diagonal'`.")
+            if scaled_momentum_mode != "normal":
+                raise ValueError("Compiled scaled PSI-LoRA projection requires `scaled_momentum_mode='normal'`.")
+            if float(betas[0]) != 0.0:
+                raise ValueError("Compiled scaled PSI-LoRA projection requires `beta1=0`.")
+            if lookahead_iters not in {0, 1}:
+                raise ValueError("Compiled scaled PSI-LoRA projection requires zero or one lookahead iteration.")
         if metric_type == "lowrank":
             if not kfac_metric:
                 raise NotImplementedError("Scaled PSI-LoRA low-rank metrics require `kfac_metric=True`.")
@@ -172,6 +183,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             precondition_frequency=precondition_frequency,
             start_preconditioning_step=start_preconditioning_step,
             metric_comm_mode=metric_comm_mode,
+            compile_projection=bool(compile_projection),
             num_tolerated_failed_metric_refreshes=num_tolerated_failed_metric_refreshes,
             factor_accumulation=True,
         )
@@ -184,6 +196,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         self.adam_args_for_other_parameters = adam_args_for_other_parameters
         # Global reusable scratch buffers for step-time factor staging.
         self._scratch_buffers: dict[str, torch.Tensor] = {}
+        self._compiled_projection_scalar_values: tuple[float, float] | None = None
         self._reset_runtime_stats()
         self._metric_refresh_failures = 0
 
@@ -228,6 +241,58 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         if group["scale_prox_reg_with_lr"]:
             prox_reg *= float(group["lr"])
         return prox_reg
+
+    @staticmethod
+    def _should_compile_projection(
+        *,
+        group: dict,
+        weight_in: torch.Tensor,
+        metric_in: MetricLike,
+        metric_out: MetricLike,
+        beta1: float,
+    ) -> bool:
+        return (
+            group["compile_projection"]
+            and weight_in.is_cuda
+            and beta1 == 0.0
+            and group["metric_type"] == "diagonal"
+            and group["scaled_momentum_mode"] == "normal"
+            and group["lookahead_iters"] in {0, 1}
+            and isinstance(metric_in, torch.Tensor)
+            and isinstance(metric_out, torch.Tensor)
+            and metric_in.ndim == 1
+            and metric_out.ndim == 1
+            and not (dist.is_available() and dist.is_initialized())
+        )
+
+    def _compiled_projection_scalars(
+        self,
+        *,
+        device: torch.device,
+        gradient_coefficient: float,
+        prox_reg: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        gradient_tensor = self._scratch_buffers.get("_compiled_projection_gradient")
+        prox_tensor = self._scratch_buffers.get("_compiled_projection_prox")
+        tensors_ready = (
+            gradient_tensor is not None
+            and prox_tensor is not None
+            and gradient_tensor.device == device
+            and prox_tensor.device == device
+        )
+        if not tensors_ready:
+            gradient_tensor = torch.empty((), device=device, dtype=torch.float32)
+            prox_tensor = torch.empty((), device=device, dtype=torch.float32)
+            self._scratch_buffers["_compiled_projection_gradient"] = gradient_tensor
+            self._scratch_buffers["_compiled_projection_prox"] = prox_tensor
+            self._compiled_projection_scalar_values = None
+
+        scalar_values = (float(gradient_coefficient), float(prox_reg))
+        if self._compiled_projection_scalar_values != scalar_values:
+            gradient_tensor.fill_(scalar_values[0])
+            prox_tensor.fill_(scalar_values[1])
+            self._compiled_projection_scalar_values = scalar_values
+        return gradient_tensor, prox_tensor
 
     def _reset_runtime_stats(self) -> None:
         """Reset per-step runtime counters consumed by the profiler."""
@@ -1234,13 +1299,37 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             )
             coefficients.append(-lr_step * beta1)
         projection_solve_start = time.perf_counter()
-        weight_in_t, weight_out_t = scaled_low_rank_sum(
-            factors=factors,
-            coefficients=coefficients,
-            metrics=(metric_in, metric_out),
-            num_iters=self.defaults["lookahead_iters"],
-            prox_reg=prox_reg,
-        )
+        if self._should_compile_projection(
+            group=group,
+            weight_in=weight_in,
+            metric_in=metric_in,
+            metric_out=metric_out,
+            beta1=beta1,
+        ):
+            gradient_coefficient, prox_reg_tensor = self._compiled_projection_scalars(
+                device=weight_in.device,
+                gradient_coefficient=coefficients[1],
+                prox_reg=prox_reg,
+            )
+            weight_in_t, weight_out_t = compiled_scaled_low_rank_sum_diagonal_two_factor(
+                weight_in,
+                weight_out,
+                input,
+                grad_output,
+                metric_in,
+                metric_out,
+                gradient_coefficient,
+                prox_reg_tensor,
+                self.defaults["lookahead_iters"] > 0,
+            )
+        else:
+            weight_in_t, weight_out_t = scaled_low_rank_sum(
+                factors=factors,
+                coefficients=coefficients,
+                metrics=(metric_in, metric_out),
+                num_iters=self.defaults["lookahead_iters"],
+                prox_reg=prox_reg,
+            )
         self._runtime_stats["projection_solve_time_s"] += float(time.perf_counter() - projection_solve_start)
 
         copy_update_and_maybe_shrink_(

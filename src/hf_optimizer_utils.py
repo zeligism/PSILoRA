@@ -292,6 +292,8 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
                 "quartic_kernel": "none",
             }
         )
+        if psilora_variant == "scaled_psilora":
+            optimizer_kwargs["compile_projection"] = psilora_hparams.compile_projection
     return optimizer_cls, optimizer_kwargs
 
 

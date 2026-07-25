@@ -110,6 +110,31 @@ Mean full-step time is within 4.5% of LoRA in this toy profile. The lower-bound
 measurements still show about a 28% full-step gap, so larger-model validation is
 needed before claiming general parity.
 
+### Optional compiled projection
+
+The fixed diagonal, zero-momentum, two-factor projection can be enabled with
+`psilora_compile_projection=true` in Hydra or
+`--psilora_compile_projection` in Hugging Face runners. The implementation
+uses `torch.compile(mode="reduce-overhead", fullgraph=True, dynamic=True)` with
+tensor-valued learning-rate and proximal scalars, so scheduler changes and
+variable token counts do not force recompilation. It is restricted to
+single-process CUDA, diagonal metrics, `beta1=0`, normal momentum mode, and zero
+or one lookahead iteration; all other configurations retain the eager kernel.
+
+On the same seed-1234 toy configuration, the compiled optimizer profile under
+`output/profile_scaled_hotpath/compiled_projection/` measured:
+
+| Region | Eager median | Compiled median | Reduction |
+|---|---:|---:|---:|
+| Projection solve | 0.700 ms | 0.271 ms | 61% |
+| Optimizer | 1.241 ms | 0.829 ms | 33% |
+
+The first eligible step took 18.4 seconds to compile on PyTorch 2.6.0 with an
+RTX A6000. The option therefore defaults to false and is intended for long
+training runs where that one-time cost is amortized. Compiling generic
+`low_rank_sum` was not adopted: its checked `_solve` path reads the CUDA
+Cholesky status on the host and causes a Dynamo graph break at `Tensor.item()`.
+
 These measurements make repeated low-rank projection and recompression the primary bottleneck. The controlling path calls `scaled_low_rank_sum` to solve the metric-aware proximal update, `copy_update_and_maybe_shrink_` to apply it, and then `low_rank_sum` again to recompress the momentum factors. This work is performed once per adapted module on every optimizer step. In contrast, metric-factor refresh can be amortized with `precondition_frequency`, although diagonal statistics are still accumulated each step.
 
 ## Likely scaling bottlenecks

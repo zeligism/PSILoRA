@@ -28,3 +28,4 @@ optimizer:
   precondition_frequency: ${psilora_precondition_frequency}
   start_preconditioning_step: ${psilora_start_preconditioning_step}
   metric_comm_mode: ${psilora_metric_comm_mode}
+  compile_projection: ${psilora_compile_projection}

@@ -625,6 +625,87 @@ def scaled_low_rank_sum(
     return weight_in_out.to(dtype=output_dtype), weight_out_out.to(dtype=output_dtype)
 
 
+def _scaled_low_rank_sum_diagonal_two_factor(
+    weight_in: torch.Tensor,
+    weight_out: torch.Tensor,
+    input: torch.Tensor,
+    grad_output: torch.Tensor,
+    metric_in: torch.Tensor,
+    metric_out: torch.Tensor,
+    gradient_coefficient: torch.Tensor,
+    prox_reg: torch.Tensor,
+    alternating: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run one diagonal-metric projection sweep with dynamic tensor scalars."""
+    weight_in_dtype = weight_in.dtype
+    weight_out_dtype = weight_out.dtype
+    weight_in = _to_dtype(weight_in)
+    weight_out = _to_dtype(weight_out)
+
+    scaled_weight_out = metric_out.view(-1, 1) * weight_out
+    gram_out = scaled_weight_out.T @ weight_out
+    solve_rhs_in = prox_reg * weight_in + gram_out @ weight_in
+    raw_update_in = (weight_out.T @ grad_output.T) @ input
+    preconditioned_update_in = raw_update_in * metric_in.reciprocal().view(1, -1)
+    solve_rhs_in = solve_rhs_in + gradient_coefficient * preconditioned_update_in
+    gram_out.diagonal().add_(prox_reg + 1e-6)
+    cholesky_out, _ = torch.linalg.cholesky_ex(gram_out, check_errors=False)
+    weight_in_next = torch.cholesky_solve(solve_rhs_in, cholesky_out)
+
+    weight_in_lookahead = weight_in_next if alternating else weight_in
+    scaled_weight_in = weight_in_lookahead * metric_in.view(1, -1)
+    gram_in = weight_in_lookahead @ scaled_weight_in.T
+    cross_gram_in = weight_in @ scaled_weight_in.T if alternating else gram_in
+    solve_rhs_out = prox_reg * weight_out + weight_out @ cross_gram_in
+    raw_update_out = grad_output.T @ (input @ weight_in_lookahead.T)
+    preconditioned_update_out = metric_out.reciprocal().view(-1, 1) * raw_update_out
+    solve_rhs_out = solve_rhs_out + gradient_coefficient * preconditioned_update_out
+    gram_in.diagonal().add_(prox_reg + 1e-6)
+    cholesky_in, _ = torch.linalg.cholesky_ex(gram_in, check_errors=False)
+    weight_out_next = torch.cholesky_solve(solve_rhs_out.T, cholesky_in).T
+
+    return (
+        weight_in_next.to(dtype=weight_in_dtype),
+        weight_out_next.to(dtype=weight_out_dtype),
+    )
+
+
+_compiled_scaled_low_rank_sum_diagonal_two_factor = None
+
+
+def compiled_scaled_low_rank_sum_diagonal_two_factor(
+    weight_in: torch.Tensor,
+    weight_out: torch.Tensor,
+    input: torch.Tensor,
+    grad_output: torch.Tensor,
+    metric_in: torch.Tensor,
+    metric_out: torch.Tensor,
+    gradient_coefficient: torch.Tensor,
+    prox_reg: torch.Tensor,
+    alternating: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the compiled diagonal two-factor projection, compiling lazily."""
+    global _compiled_scaled_low_rank_sum_diagonal_two_factor
+    if _compiled_scaled_low_rank_sum_diagonal_two_factor is None:
+        _compiled_scaled_low_rank_sum_diagonal_two_factor = torch.compile(
+            _scaled_low_rank_sum_diagonal_two_factor,
+            mode="reduce-overhead",
+            fullgraph=True,
+            dynamic=True,
+        )
+    return _compiled_scaled_low_rank_sum_diagonal_two_factor(
+        weight_in,
+        weight_out,
+        input,
+        grad_output,
+        metric_in,
+        metric_out,
+        gradient_coefficient,
+        prox_reg,
+        alternating,
+    )
+
+
 # @torch.jit.script
 def _scaled_low_rank_sum_debug(
     factors: list[tuple[torch.Tensor, torch.Tensor]],

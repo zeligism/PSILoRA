@@ -50,6 +50,7 @@ PSILORA_HPARAM_DEFAULTS = {
     "psilora_precondition_frequency": 1,
     "psilora_start_preconditioning_step": -1,
     "psilora_metric_comm_mode": "auto",
+    "psilora_compile_projection": False,
 }
 
 SVDLORA_HPARAM_DEFAULTS = {
@@ -169,6 +170,7 @@ class ResolvedPSILoRAHyperparams:
     precondition_frequency: int
     start_preconditioning_step: int
     metric_comm_mode: str
+    compile_projection: bool
     lora_pro_eps: float
 
 
@@ -300,6 +302,13 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
         metric_comm_mode=str(
             getattr(training_args, "psilora_metric_comm_mode", PSILORA_HPARAM_DEFAULTS["psilora_metric_comm_mode"])
         ).strip().lower(),
+        compile_projection=bool(
+            getattr(
+                training_args,
+                "psilora_compile_projection",
+                PSILORA_HPARAM_DEFAULTS["psilora_compile_projection"],
+            )
+        ),
         lora_pro_eps=float(getattr(training_args, "lora_pro_eps", 1e-8)),
     )
 
@@ -627,6 +636,18 @@ def validate_adapter_flags(training_args):
                 "`--scaled_psilora_momentum_mode normal`."
             )
 
+    if psilora_hparams.compile_projection:
+        if adapter_config.optimizer != "scaled_psilora":
+            raise ValueError("`--psilora_compile_projection` requires `--adapter_optimizer scaled_psilora`.")
+        if psilora_hparams.metric_type != "diagonal":
+            raise ValueError("`--psilora_compile_projection` requires `--psilora_metric_type diagonal`.")
+        if psilora_hparams.beta1 != 0.0:
+            raise ValueError("`--psilora_compile_projection` requires `--psilora_beta1 0`.")
+        if psilora_hparams.scaled_momentum_mode != "normal":
+            raise ValueError("`--psilora_compile_projection` requires `--scaled_psilora_momentum_mode normal`.")
+        if psilora_hparams.lookahead_iters not in {0, 1}:
+            raise ValueError("`--psilora_compile_projection` requires zero or one lookahead iteration.")
+
     if adapter_config.method == "svdlora":
         if not (0.0 <= svdlora_hparams.singular_value_power <= 1.0):
             raise ValueError("`--svdlora_singular_value_power` must be between 0 and 1.")
@@ -853,6 +874,15 @@ class PSILoRATrainingArguments(TrainingArguments):
         metadata={
             "help": "Distributed reduction mode for PSI-LoRA metric updates: `auto`, `all_reduce`, or `reduce_scatter`.",
             "choices": ("auto", "all_reduce", "reduce_scatter"),
+        },
+    )
+    psilora_compile_projection: bool = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_compile_projection"],
+        metadata={
+            "help": (
+                "Compile the single-process CUDA diagonal F-PSILoRA projection. "
+                "The first eligible step incurs compilation overhead."
+            )
         },
     )
     lora_pro_eps: float = field(
