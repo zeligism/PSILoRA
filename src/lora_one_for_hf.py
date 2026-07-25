@@ -78,7 +78,11 @@ def _initialize_module_from_gradient(module, logical_grad, gamma):
         if rank == 0:
             continue
 
-        sigma = torch.sqrt(S[:rank].clamp_min(0.0) / gamma)
+        leading_singular_value = S[0]
+        if leading_singular_value <= 0:
+            continue
+
+        sigma = torch.sqrt(S[:rank].clamp_min(0.0) / leading_singular_value / gamma)
         init_B = U[:, :rank] * sigma.unsqueeze(0)
         init_A = sigma.unsqueeze(1) * Vh[:rank, :]
 

@@ -1,6 +1,6 @@
 # Rebuttal TODO
 
-- [ ] Implement baseline: LoRA-One.
+- [x] Implement baseline: LoRA-One.
 - [ ] Implement baseline: DoRA.
 - [ ] Implement baseline: GaLore.
 
