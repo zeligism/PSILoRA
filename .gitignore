@@ -5,4 +5,4 @@ plots*/
 _stashed/
 .codex
 logs/
-output.tar.gz
+*.tar.gz
