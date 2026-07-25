@@ -43,7 +43,7 @@ common_args=(
   --weight_decay 0.0
   --optim adamw_torch
   --adam_beta1 0.9
-  --adam_beta2 0.999
+  --adam_beta2 0.99
   --adam_epsilon 1e-8
 )
 
