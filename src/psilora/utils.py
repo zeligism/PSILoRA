@@ -577,20 +577,20 @@ def scaled_low_rank_sum(
             sweight_out_t = _metric_mul_left(metric_out, weight_out_t)
             gram_out = sweight_out_t.T @ weight_out_t
             # Compute update
-            pivot = weight_in.mul(prox_reg_in)
+            solve_rhs = weight_in.mul(prox_reg_in)
             cross_gram_out = gram_out if weight_out_t is weight_out else sweight_out_t.T @ weight_out
-            pivot.add_(cross_gram_out @ weight_in, alpha=coefficients[0])
+            solve_rhs.add_(cross_gram_out @ weight_in, alpha=coefficients[0])
             for j in range(1, len(coefficients)):
                 factor_in, factor_out = factors[j]
                 # Contract the sample/rank dimension before applying metric solves.
                 raw_proj_factor = (weight_out_t.T @ factor_out) @ factor_in
                 distributed_mean_reduce_(raw_proj_factor)
                 proj_factor = _metric_solve_right(metric_in, raw_proj_factor)
-                pivot.add_(proj_factor, alpha=coefficients[j])
+                solve_rhs.add_(proj_factor, alpha=coefficients[j])
             # Precondition
             weight_in_out = _solve_spd(
                 gram_out,
-                pivot,
+                solve_rhs,
                 ridge=prox_reg_in,
             )
             if alternating:
@@ -602,20 +602,20 @@ def scaled_low_rank_sum(
             sweight_in_t = _metric_mul_right(metric_in, weight_in_t)
             gram_in = weight_in_t @ sweight_in_t.T
             # Compute update
-            pivot = weight_out.mul(prox_reg_out)
+            solve_rhs = weight_out.mul(prox_reg_out)
             cross_gram_in = gram_in if weight_in_t is weight_in else weight_in @ sweight_in_t.T
-            pivot.add_(weight_out @ cross_gram_in, alpha=coefficients[0])
+            solve_rhs.add_(weight_out @ cross_gram_in, alpha=coefficients[0])
             for j in range(1, len(coefficients)):
                 factor_in, factor_out = factors[j]
                 # Contract the sample/rank dimension before applying metric solves.
                 raw_proj_factor = factor_out @ (factor_in @ weight_in_t.T)
                 distributed_mean_reduce_(raw_proj_factor)
                 proj_factor = _metric_solve_left(metric_out, raw_proj_factor)
-                pivot.add_(proj_factor, alpha=coefficients[j])
+                solve_rhs.add_(proj_factor, alpha=coefficients[j])
             # Precondition
             weight_out_out = _solve_spd(
                 gram_in,
-                pivot.T,
+                solve_rhs.T,
                 ridge=prox_reg_out,
             ).T
             weight_out_t = weight_out_out
@@ -720,12 +720,12 @@ def _scaled_low_rank_sum_debug(
             else:
                 sweight_out_t = metric_out @ weight_out_t
             # Compute update
-            pivot = weight_in.mul(prox_reg_in) + (sweight_out_t.T @ weight_out) @ weight_in
-            grad_in = pivot.clone().mul(0)
+            solve_rhs = weight_in.mul(prox_reg_in) + (sweight_out_t.T @ weight_out) @ weight_in
+            grad_in = solve_rhs.clone().mul(0)
             for i in range(1, len(coefficients)):
                 pfactor_in, _ = pfactors[i]
                 _, sfactor_out = sfactors[i]
-                pivot.add_(
+                solve_rhs.add_(
                     (weight_out_t.T @ sfactor_out) @ pfactor_in,
                     alpha=coefficients[i]
                 )
@@ -735,7 +735,7 @@ def _scaled_low_rank_sum_debug(
             # Precondition
             weight_in_out = _solve(
                 sweight_out_t.T @ weight_out_t + eye_r.mul(prox_reg_in),
-                pivot,
+                solve_rhs,
             )
             grad_in = _solve(
                 sweight_out_t.T @ weight_out_t + eye_r.mul(prox_reg_in),
@@ -753,12 +753,12 @@ def _scaled_low_rank_sum_debug(
             else:
                 sweight_in_t = weight_in_t @ metric_in
             # Compute update
-            pivot = weight_out.mul(prox_reg_out) + weight_out @ (weight_in @ sweight_in_t.T)
-            grad_out = pivot.clone().mul(0)
+            solve_rhs = weight_out.mul(prox_reg_out) + weight_out @ (weight_in @ sweight_in_t.T)
+            grad_out = solve_rhs.clone().mul(0)
             for i in range(1, len(coefficients)):
                 _, pfactor_out = pfactors[i]
                 sfactor_in, _ = sfactors[i]
-                pivot.add_(
+                solve_rhs.add_(
                     pfactor_out @ (sfactor_in @ weight_in_t.T),
                     alpha=coefficients[i]
                 )
@@ -768,7 +768,7 @@ def _scaled_low_rank_sum_debug(
             # Precondition
             weight_out_out = _solve(
                 weight_in_t @ sweight_in_t.T + eye_r.mul(prox_reg_out),
-                pivot.T,
+                solve_rhs.T,
             ).T
             grad_out = _solve(
                 weight_in_t @ sweight_in_t.T + eye_r.mul(prox_reg_out),
