@@ -17,5 +17,5 @@
 
 ## Env
 
-- Use the conda env `oplora` if your command run failed due to missing dependencies.
+- Always run `conda activate oplora` before running any command that uses dependencies. Don't use `conda run -n oplora ...`.
 - Don't rely on complex workarounds if your current environment does not have access to something that is normally (assumed to be) available to the user.
