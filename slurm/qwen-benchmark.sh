@@ -20,6 +20,6 @@ DATA_DIR="data" HF_HOME="~/.cache/huggingface" HF_DATASETS_CACHE="~/.cache/huggi
     python scripts/benchmark_qwen_resources.py \
         --num-gpus 4 \
         --warmup-steps 50 \
-        --measured-steps 500 \
+        --measured-steps 1000 \
         --global-batch-size 32 \
         --per-device-train-batch-size 8
