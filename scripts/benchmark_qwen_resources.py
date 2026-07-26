@@ -51,7 +51,7 @@ def method_specs(rank: int) -> dict[str, MethodSpec]:
     )
     return {
         "lora_adamw": MethodSpec("5e-4", ("--adapter_method", "lora", "--adapter_optimizer", "default", *lora, *adamw)),
-        "rplora": MethodSpec("2e-3", ("--optim", "sgd", "--momentum", "0.9", "--adapter_method", "lora", "--adapter_optimizer", "precond_lora", *lora, "--psilora_prox_reg", "1e-2")),
+        "rplora": MethodSpec("3e-5", ("--adapter_method", "lora", "--adapter_optimizer", "precond_lora", *lora, "--psilora_prox_reg", "1e-6", *adamw)),
         "lora_pro": MethodSpec("2e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_pro", *lora, *adamw)),
         "rsvdlora": MethodSpec("2e-4", ("--adapter_method", "svdlora", "--adapter_optimizer", "default", *lora, "--svdlora_projection_backend", "randomized", *adamw)),
         "f_psilora_rf0": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10")),

@@ -53,7 +53,13 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
         dampening = group["dampening"]
         weight_decay = group["weight_decay"]
 
-        # PSI-LoRA + momentum step
+        if group["max_grad_norm"] > 0.0:
+            torch.nn.utils.clip_grad_norm_(
+                (param for param_group in self.param_groups for param in param_group["params"]),
+                group["max_grad_norm"],
+            )
+
+        # Riemannian-preconditioned LoRA step
         for name, module in self.lora_modules.items():
             # Clear gradients
             key = getattr(module, PSILORA_MODULE_KEY, name)
@@ -83,7 +89,10 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         lr: float = 0.001,
         prox_reg: float | None = None,
         betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
         weight_decay: float = 1e-4,
+        max_grad_norm: float = 0.0,
+        correct_bias: bool = False,
     ) -> None:
         resolved_prox_reg = resolve_prox_reg(
             prox_reg=prox_reg,
@@ -95,7 +104,10 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
             lr=lr,
             prox_reg=resolved_prox_reg,
             betas=betas,
+            eps=eps,
             weight_decay=weight_decay,
+            max_grad_norm=max_grad_norm,
+            correct_bias=correct_bias,
         )
         super().__init__(params, defaults, model_context=model_context)
 
@@ -109,17 +121,45 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         group = self.param_groups[0]
         lr = group["lr"]
         betas = group["betas"]
+        eps = group["eps"]
         weight_decay = group["weight_decay"]
 
-        # PSI-LoRA + momentum step
+        if group["max_grad_norm"] > 0.0:
+            torch.nn.utils.clip_grad_norm_(
+                (param for param_group in self.param_groups for param in param_group["params"]),
+                group["max_grad_norm"],
+            )
+
+        # Riemannian-preconditioned LoRA step
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self.get_lora_weights(module)
             precond_lora_grad_(weight_in, weight_out, prox_reg=group["prox_reg"])
-            self.adam_step_(weight_in, lr, betas=betas, weight_decay=weight_decay)
-            self.adam_step_(weight_out, lr, betas=betas, weight_decay=weight_decay)
+            self.adam_step_(
+                weight_in,
+                lr,
+                betas=betas,
+                eps=eps,
+                weight_decay=weight_decay,
+                correct_bias=group["correct_bias"],
+            )
+            self.adam_step_(
+                weight_out,
+                lr,
+                betas=betas,
+                eps=eps,
+                weight_decay=weight_decay,
+                correct_bias=group["correct_bias"],
+            )
 
-        # SGD + momentum step for other parameters
+        # AdamW step for other parameters
         for name, param in self.other_parameters.items():
-            self.adam_step_(param, lr, betas=betas, weight_decay=weight_decay)
+            self.adam_step_(
+                param,
+                lr,
+                betas=betas,
+                eps=eps,
+                weight_decay=weight_decay,
+                correct_bias=group["correct_bias"],
+            )
 
         return loss

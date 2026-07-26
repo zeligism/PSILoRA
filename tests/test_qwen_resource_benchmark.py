@@ -11,7 +11,7 @@ from benchmark_qwen_resources import DEFAULT_METHODS, aggregate_case, build_comm
 
 def test_resource_matrix_has_all_rebuttal_methods_with_matched_budget(tmp_path) -> None:
     args = parse_args(["--output-root", str(tmp_path), "--dry-run"])
-    adamw_methods = {"lora_adamw", "lora_pro", "rsvdlora", "lora_one", "dora", "galore"}
+    adamw_methods = {"lora_adamw", "rplora", "lora_pro", "rsvdlora", "lora_one", "dora", "galore"}
 
     assert len(DEFAULT_METHODS) == 9
     for method in DEFAULT_METHODS:
@@ -28,6 +28,10 @@ def test_resource_matrix_has_all_rebuttal_methods_with_matched_budget(tmp_path) 
             assert "--adam_beta1 0.9 --adam_beta2 0.99 --adam_epsilon 1e-8" in command_text
         else:
             assert "--adam_beta2" not in command
+
+        if method == "rplora":
+            assert "--learning_rate 3e-5" in command_text
+            assert "--psilora_prox_reg 1e-6" in command_text
 
 
 def test_resource_matrix_enforces_minimum_measurement_budget() -> None:

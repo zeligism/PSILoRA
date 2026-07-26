@@ -188,8 +188,10 @@ def _build_precond_lora_optimizer(training_args, model, psilora_hparams):
             "lr": training_args.learning_rate,
             "prox_reg": psilora_hparams.update_prox_reg,
             "betas": (training_args.adam_beta1, training_args.adam_beta2),
+            "eps": training_args.adam_epsilon,
             "weight_decay": training_args.weight_decay,
             "max_grad_norm": training_args.max_grad_norm,
+            "correct_bias": False,
         },
     )
 

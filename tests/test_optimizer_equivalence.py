@@ -4,10 +4,12 @@ import pytest
 import src.psilora.optimizers.scaled as scaled_module
 from src.models import LoRALinear
 from src.psilora.optimizers import (
+    AdamWWithPreconditionedLora,
     PSILORA_MODULE_KEY,
     PSILoraAsyncOptimizer,
     PSILoraOptimizer,
     PSILoraOptimizerProj,
+    SGDWithPreconditionedLora,
     ScaledPSILoraAsyncOptimizer,
     ScaledPSILoraOptimizer,
 )
@@ -17,6 +19,7 @@ from src.psilora.utils import (
     _solve,
     _solve_spd,
     low_rank_sum,
+    precond_lora_grad_,
     row_gram_low_rank_factorization,
     scaled_low_rank_sum,
 )
@@ -70,6 +73,134 @@ def _solve_with_jitter(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
 
 def _assert_seen_prox_reg(values: list[float], expected: float) -> None:
     assert any(value == pytest.approx(expected) for value in values)
+
+
+def test_rplora_preconditioned_gradients_match_official_equations() -> None:
+    torch.manual_seed(19)
+    weight_in = torch.randn(3, 7, requires_grad=True)
+    weight_out = torch.randn(5, 3, requires_grad=True)
+    grad_in = torch.randn_like(weight_in)
+    grad_out = torch.randn_like(weight_out)
+    regularization = 2e-3
+    identity = torch.eye(3)
+    expected_in = torch.linalg.solve(
+        weight_out.detach().T @ weight_out.detach() + regularization * identity,
+        grad_in,
+    )
+    expected_out = torch.linalg.solve(
+        weight_in.detach() @ weight_in.detach().T + regularization * identity,
+        grad_out.T,
+    ).T
+    weight_in.grad = grad_in.clone()
+    weight_out.grad = grad_out.clone()
+
+    precond_lora_grad_(weight_in, weight_out, prox_reg=regularization)
+
+    assert torch.allclose(weight_in.grad, expected_in, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(weight_out.grad, expected_out, atol=1e-6, rtol=1e-5)
+
+
+def test_rplora_singular_gram_uses_official_identity_fallback() -> None:
+    weight_in = torch.zeros(2, 4, requires_grad=True)
+    weight_out = torch.zeros(3, 2, requires_grad=True)
+    grad_in = torch.randn_like(weight_in)
+    grad_out = torch.randn_like(weight_out)
+    weight_in.grad = grad_in.clone()
+    weight_out.grad = grad_out.clone()
+
+    precond_lora_grad_(weight_in, weight_out, prox_reg=0.0)
+
+    assert torch.equal(weight_in.grad, grad_in)
+    assert torch.equal(weight_out.grad, grad_out)
+
+
+def test_rplora_sgd_step_matches_official_scaled_gradient_descent() -> None:
+    torch.manual_seed(23)
+    model = LoRALinear(in_features=7, out_features=5, rank=3, bias=False)
+    _freeze_non_lora_params(model)
+    model.lora_A.data.normal_()
+    model.lora_B.data.normal_()
+    grad_in = torch.randn_like(model.lora_A)
+    grad_out = torch.randn_like(model.lora_B)
+    model.lora_A.grad = grad_in.clone()
+    model.lora_B.grad = grad_out.clone()
+    weight_in_before = model.lora_A.detach().clone()
+    weight_out_before = model.lora_B.detach().clone()
+    learning_rate = 0.04
+    regularization = 1e-3
+    identity = torch.eye(model.rank)
+    expected_in = weight_in_before - learning_rate * torch.linalg.solve(
+        weight_out_before.T @ weight_out_before + regularization * identity,
+        grad_in,
+    )
+    expected_out = weight_out_before - learning_rate * torch.linalg.solve(
+        weight_in_before @ weight_in_before.T + regularization * identity,
+        grad_out.T,
+    ).T
+    optimizer = SGDWithPreconditionedLora(
+        model.parameters(),
+        model_context=model,
+        lr=learning_rate,
+        prox_reg=regularization,
+        momentum=0.0,
+        max_grad_norm=0.0,
+    )
+
+    optimizer.step()
+
+    assert torch.allclose(model.lora_A, expected_in, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(model.lora_B, expected_out, atol=1e-6, rtol=1e-5)
+
+
+def test_rplora_adamw_step_matches_official_precondition_then_adam() -> None:
+    torch.manual_seed(29)
+    model = LoRALinear(in_features=7, out_features=5, rank=3, bias=False)
+    _freeze_non_lora_params(model)
+    model.lora_A.data.normal_()
+    model.lora_B.data.normal_()
+    grad_in = torch.randn_like(model.lora_A)
+    grad_out = torch.randn_like(model.lora_B)
+    model.lora_A.grad = grad_in.clone()
+    model.lora_B.grad = grad_out.clone()
+    weight_in_before = model.lora_A.detach().clone()
+    weight_out_before = model.lora_B.detach().clone()
+    learning_rate = 3e-4
+    regularization = 1e-3
+    beta1, beta2 = 0.8, 0.95
+    eps = 1e-7
+    identity = torch.eye(model.rank)
+    preconditioned_in = torch.linalg.solve(
+        weight_out_before.T @ weight_out_before + regularization * identity,
+        grad_in,
+    )
+    preconditioned_out = torch.linalg.solve(
+        weight_in_before @ weight_in_before.T + regularization * identity,
+        grad_out.T,
+    ).T
+
+    def expected_first_step(parameter: torch.Tensor, gradient: torch.Tensor) -> torch.Tensor:
+        exp_avg = (1.0 - beta1) * gradient
+        exp_avg_sq = (1.0 - beta2) * gradient.square()
+        return parameter - learning_rate * exp_avg / (exp_avg_sq.sqrt() + eps)
+
+    expected_in = expected_first_step(weight_in_before, preconditioned_in)
+    expected_out = expected_first_step(weight_out_before, preconditioned_out)
+    optimizer = AdamWWithPreconditionedLora(
+        model.parameters(),
+        model_context=model,
+        lr=learning_rate,
+        prox_reg=regularization,
+        betas=(beta1, beta2),
+        eps=eps,
+        weight_decay=0.0,
+        max_grad_norm=0.0,
+        correct_bias=False,
+    )
+
+    optimizer.step()
+
+    assert torch.allclose(model.lora_A, expected_in, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(model.lora_B, expected_out, atol=1e-6, rtol=1e-5)
 
 
 @torch.no_grad()

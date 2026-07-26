@@ -15,7 +15,7 @@ EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-128}"
 DRY_RUN="${DRY_RUN:-0}"
 
 read -r -a SEED_LIST <<< "${SEEDS:-0 1 2}"
-read -r -a METHOD_LIST <<< "${METHODS:-lora_one dora galore}"
+read -r -a METHOD_LIST <<< "${METHODS:-lora_one dora galore rplora_adamw rplora_sgd}"
 EXTRA_ARGS=("$@")
 
 common_args=(
@@ -84,6 +84,29 @@ run_method() {
         --galore_update_proj_gap "${GALORE_UPDATE_PROJ_GAP:-200}"
         --galore_scale "${GALORE_SCALE:-0.25}"
         --galore_proj_type "${GALORE_PROJ_TYPE:-std}"
+      )
+      ;;
+    rplora|rplora_adamw)
+      learning_rate="${RPLORA_ADAMW_LR:-${RPLORA_LR:-2e-4}}"
+      method_args=(
+        --optim adamw_torch
+        --adapter_method lora
+        --adapter_optimizer precond_lora
+        --lora_rank "$RANK"
+        --lora_alpha "$RANK"
+        --psilora_prox_reg "${RPLORA_ADAMW_REG:-${RPLORA_REG:-1e-6}}"
+      )
+      ;;
+    rplora_sgd)
+      learning_rate="${RPLORA_SGD_LR:-1e-3}"
+      method_args=(
+        --optim sgd
+        --momentum "${RPLORA_SGD_MOMENTUM:-0.9}"
+        --adapter_method lora
+        --adapter_optimizer precond_lora
+        --lora_rank "$RANK"
+        --lora_alpha "$RANK"
+        --psilora_prox_reg "${RPLORA_SGD_REG:-1e-7}"
       )
       ;;
     *)

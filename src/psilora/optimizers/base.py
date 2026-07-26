@@ -664,7 +664,15 @@ class PSILoraOptimizerBase(optim.Optimizer):
         param.sub_(g, alpha=lr)
 
     @torch.no_grad()
-    def adam_step_(self, param, lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0):
+    def adam_step_(
+        self,
+        param,
+        lr,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=0.0,
+        correct_bias=True,
+    ):
         if param.grad is None:
             return
         pstate = self.state[param]
@@ -677,9 +685,11 @@ class PSILoraOptimizerBase(optim.Optimizer):
         exp_avg_sq.mul_(betas[1]).addcmul_(param.grad, param.grad, value=1 - betas[1])
         denom = exp_avg_sq.sqrt().add_(eps)
         pstate["step"] = pstate.get("step", 0) + 1
-        bias_correction1 = 1 - betas[0] ** pstate["step"]
-        bias_correction2 = 1 - betas[1] ** pstate["step"]
-        step_size = lr * (bias_correction2 ** 0.5) / bias_correction1
+        step_size = lr
+        if correct_bias:
+            bias_correction1 = 1 - betas[0] ** pstate["step"]
+            bias_correction2 = 1 - betas[1] ** pstate["step"]
+            step_size *= (bias_correction2 ** 0.5) / bias_correction1
         if weight_decay > 0.0:
             param.sub_(param, alpha=lr * weight_decay)
         param.addcdiv_(exp_avg, denom, value=-step_size)

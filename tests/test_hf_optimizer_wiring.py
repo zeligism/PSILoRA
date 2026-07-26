@@ -11,6 +11,7 @@ from hf_optimizer_utils import (
 )
 from psilora_training_args import is_sgd_optimizer, resolve_adapter_config
 from psilora.optimizers import (
+    AdamWWithPreconditionedLora,
     AdamWWithLoRAPro,
     F3PSILoraOptimizer,
     PSILoraAsyncOptimizer,
@@ -330,6 +331,23 @@ def test_precond_lora_kwargs_use_params_and_model_context() -> None:
     assert optimizer_kwargs["model_context"] is model
     assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
     assert optimizer_kwargs["prox_reg"] == pytest.approx(args.psilora_prox_reg)
+
+
+def test_precond_lora_adamw_uses_official_optimizer_semantics() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="precond_lora",
+        optim="adamw_torch",
+        adam_epsilon=3e-7,
+    )
+    model = torch.nn.Linear(4, 3)
+
+    optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(args, model)
+
+    assert optimizer_cls is AdamWWithPreconditionedLora
+    assert optimizer_kwargs["eps"] == pytest.approx(3e-7)
+    assert optimizer_kwargs["correct_bias"] is False
+    assert optimizer_kwargs["max_grad_norm"] == pytest.approx(1.0)
 
 
 def test_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:

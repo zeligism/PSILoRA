@@ -389,15 +389,17 @@ def precond_lora_grad_(
     eye_r = torch.eye(weight_in.shape[0]).to(weight_in)
 
     if weight_in.grad is not None:
-        weight_in.grad = _solve(
-            weight_out.T @ weight_out + eye_r.mul(prox_reg_in),
-            weight_in.grad,
-        )
+        system_in = weight_out.T @ weight_out + eye_r.mul(prox_reg_in)
+        try:
+            weight_in.grad = torch.linalg.solve(system_in, weight_in.grad)
+        except torch._C._LinAlgError:
+            pass
     if weight_out.grad is not None:
-        weight_out.grad = _solve(
-            weight_in @ weight_in.T + eye_r.mul(prox_reg_out),
-            weight_out.grad.T,
-        ).T
+        system_out = weight_in @ weight_in.T + eye_r.mul(prox_reg_out)
+        try:
+            weight_out.grad = torch.linalg.solve(system_out, weight_out.grad.T).T
+        except torch._C._LinAlgError:
+            pass
 
 
 # @torch.jit.script
