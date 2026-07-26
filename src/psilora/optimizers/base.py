@@ -184,11 +184,11 @@ class PSILoraOptimizerBase(optim.Optimizer):
             name = "self" + (f".{name}" if name != "" else "")
             if is_lora_module(module):
                 logger.debug(f"Found LoRA module: {name}")
-                # Register hooks to save inputs and gradients
                 self.lora_modules[name] = module
                 setattr(module, PSILORA_MODULE_KEY, name)  # set global name/path to module
-                module.register_forward_pre_hook(self._save_input)
-                module.register_full_backward_hook(self._save_grad_output)
+                if self._uses_lora_factor_hooks():
+                    module.register_forward_pre_hook(self._save_input)
+                    module.register_full_backward_hook(self._save_grad_output)
                 # Remove from other parameters
                 weight_in, weight_out = self.get_lora_weights(module)
                 other_parameters_set -= set([weight_in, weight_out])
@@ -234,6 +234,9 @@ class PSILoraOptimizerBase(optim.Optimizer):
 
     def _record_fallback_step(self) -> None:
         self.fallback_step_count += 1
+
+    def _uses_lora_factor_hooks(self) -> bool:
+        return True
 
     def _uses_factor_accumulation(self) -> bool:
         return bool(self.defaults.get("factor_accumulation", False))

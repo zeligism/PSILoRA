@@ -212,6 +212,23 @@ def test_rplora_adamw_step_matches_official_precondition_then_adam() -> None:
     assert torch.allclose(model.lora_B, expected_out, atol=1e-6, rtol=1e-5)
 
 
+def test_rplora_does_not_capture_unused_activation_factors() -> None:
+    model = LoRALinear(in_features=7, out_features=5, rank=3, bias=False)
+    _freeze_non_lora_params(model)
+    optimizer = AdamWWithPreconditionedLora(
+        model.parameters(),
+        model_context=model,
+        lr=1e-3,
+        prox_reg=1e-3,
+    )
+
+    model(torch.randn(4, 7)).sum().backward()
+
+    assert not optimizer.inputs
+    assert not optimizer.grad_outputs
+    assert not optimizer._factor_batches
+
+
 @torch.no_grad()
 def _manual_legacy_scaled_fista_step(optimizer: ScaledPSILoraOptimizer) -> None:
     group = optimizer.param_groups[0]

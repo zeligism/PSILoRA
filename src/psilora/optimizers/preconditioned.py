@@ -12,6 +12,9 @@ from .common import PSILORA_MODULE_KEY, resolve_prox_reg
 
 
 class _RPLoRAMetricsMixin:
+    def _uses_lora_factor_hooks(self) -> bool:
+        return False
+
     def _reset_preconditioner_metrics(self) -> None:
         self._precondition_attempt_count = 0
         self._precondition_fallback_count = 0
