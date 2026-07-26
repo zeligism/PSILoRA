@@ -17,4 +17,9 @@ nvidia-smi
 
 source activate oplora
 DATA_DIR="data" HF_HOME="~/.cache/huggingface" HF_DATASETS_CACHE="~/.cache/huggingface/datasets/" \
-    torchrun --standalone --nproc_per_node=4 scripts/scripts/benchmark_qwen_resources.py
+    python scripts/benchmark_qwen_resources.py \
+        --num-gpus 4 \
+        --warmup-steps 50 \
+        --measured-steps 500 \
+        --global-batch-size 32 \
+        --per-device-train-batch-size 8
