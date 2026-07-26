@@ -76,7 +76,7 @@ run_method() {
       )
       ;;
     galore)
-      learning_rate="${GALORE_LR:-1e-4}"
+      learning_rate="${GALORE_LR:-1e-5}"
       method_args=(
         --adapter_method full
         --adapter_optimizer galore
