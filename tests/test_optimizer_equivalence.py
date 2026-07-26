@@ -94,8 +94,10 @@ def test_rplora_preconditioned_gradients_match_official_equations() -> None:
     weight_in.grad = grad_in.clone()
     weight_out.grad = grad_out.clone()
 
-    precond_lora_grad_(weight_in, weight_out, prox_reg=regularization)
+    attempts, failures = precond_lora_grad_(weight_in, weight_out, prox_reg=regularization)
 
+    assert attempts == 2
+    assert failures == 0
     assert torch.allclose(weight_in.grad, expected_in, atol=1e-6, rtol=1e-5)
     assert torch.allclose(weight_out.grad, expected_out, atol=1e-6, rtol=1e-5)
 
@@ -108,8 +110,10 @@ def test_rplora_singular_gram_uses_official_identity_fallback() -> None:
     weight_in.grad = grad_in.clone()
     weight_out.grad = grad_out.clone()
 
-    precond_lora_grad_(weight_in, weight_out, prox_reg=0.0)
+    attempts, failures = precond_lora_grad_(weight_in, weight_out, prox_reg=0.0)
 
+    assert attempts == 2
+    assert failures == 2
     assert torch.equal(weight_in.grad, grad_in)
     assert torch.equal(weight_out.grad, grad_out)
 
@@ -148,6 +152,11 @@ def test_rplora_sgd_step_matches_official_scaled_gradient_descent() -> None:
 
     optimizer.step()
 
+    assert optimizer.get_preconditioner_metrics() == {
+        "rplora_precondition_attempts": 2,
+        "rplora_euclidean_fallbacks": 0,
+        "rplora_euclidean_fallback_rate": 0.0,
+    }
     assert torch.allclose(model.lora_A, expected_in, atol=1e-6, rtol=1e-5)
     assert torch.allclose(model.lora_B, expected_out, atol=1e-6, rtol=1e-5)
 

@@ -227,6 +227,29 @@ def instrument_hf_trainer_with_runtime_profiler(trainer, profiler: RuntimeProfil
     trainer.add_callback(HFProfilerCallback(profiler=profiler))
 
 
+def get_hf_optimizer_preconditioner_metrics(trainer) -> dict[str, float | int]:
+    optimizer = getattr(trainer, "optimizer", None)
+    inner_optimizer = getattr(optimizer, "optimizer", optimizer)
+    get_metrics = getattr(inner_optimizer, "get_preconditioner_metrics", None)
+    return get_metrics() if callable(get_metrics) else {}
+
+
+def instrument_hf_trainer_with_optimizer_metrics(trainer) -> None:
+    if getattr(trainer, "_optimizer_metrics_log_wrapped", False):
+        return
+    original_log = trainer.log
+
+    @functools.wraps(original_log)
+    def wrapped_log(logs, *args, **kwargs):
+        optimizer_metrics = get_hf_optimizer_preconditioner_metrics(trainer)
+        if optimizer_metrics:
+            logs = {**logs, **optimizer_metrics}
+        return original_log(logs, *args, **kwargs)
+
+    trainer.log = wrapped_log
+    trainer._optimizer_metrics_log_wrapped = True
+
+
 def _wrap_trainer_compute_loss_for_runtime_profiler(trainer, profiler: RuntimeProfiler) -> None:
     if getattr(trainer, "_runtime_profiler_compute_loss_wrapped", False):
         return

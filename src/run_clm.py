@@ -68,6 +68,8 @@ from transformers.utils.versions import require_version
 from hf_adapter_utils import (
     build_hf_callbacks,
     build_hf_runtime_profiler,
+    get_hf_optimizer_preconditioner_metrics,
+    instrument_hf_trainer_with_optimizer_metrics,
     instrument_hf_trainer_with_runtime_profiler,
     maybe_initialize_hf_lora_one,
     wrap_hf_model_with_lora,
@@ -693,6 +695,7 @@ def main():
         callbacks=callbacks,
     )
     instrument_hf_trainer_with_runtime_profiler(trainer, runtime_profiler)
+    instrument_hf_trainer_with_optimizer_metrics(trainer)
     # ==================================================================================================== #
 
     # Training
@@ -704,6 +707,7 @@ def main():
         trainer.save_model()  # Saves the tokenizer too for easy upload
 
         metrics = train_result.metrics
+        metrics.update(get_hf_optimizer_preconditioner_metrics(trainer))
 
         max_train_samples = (
             data_args.max_train_samples if data_args.max_train_samples is not None else len(train_dataset)

@@ -11,7 +11,27 @@ from .common import PSILORA_MODULE_KEY, resolve_prox_reg
 # ================================================================
 
 
-class SGDWithPreconditionedLora(PSILoraOptimizerBase):
+class _RPLoRAMetricsMixin:
+    def _reset_preconditioner_metrics(self) -> None:
+        self._precondition_attempt_count = 0
+        self._precondition_fallback_count = 0
+
+    def _precondition_lora_grad_(self, weight_in, weight_out, *, prox_reg: float) -> None:
+        attempts, failures = precond_lora_grad_(weight_in, weight_out, prox_reg=prox_reg)
+        self._precondition_attempt_count += attempts
+        self._precondition_fallback_count += failures
+
+    def get_preconditioner_metrics(self) -> dict[str, float | int]:
+        attempts = self._precondition_attempt_count
+        failures = self._precondition_fallback_count
+        return {
+            "rplora_precondition_attempts": attempts,
+            "rplora_euclidean_fallbacks": failures,
+            "rplora_euclidean_fallback_rate": failures / attempts if attempts else 0.0,
+        }
+
+
+class SGDWithPreconditionedLora(_RPLoRAMetricsMixin, PSILoraOptimizerBase):
     def __init__(
         self,
         params,
@@ -39,6 +59,7 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
             max_grad_norm=max_grad_norm,
         )
         super().__init__(params, defaults, model_context=model_context)
+        self._reset_preconditioner_metrics()
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -69,7 +90,7 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
 
             # Precondition then step
             weight_in, weight_out = self.get_lora_weights(module)
-            precond_lora_grad_(weight_in, weight_out, prox_reg=group["prox_reg"])
+            self._precondition_lora_grad_(weight_in, weight_out, prox_reg=group["prox_reg"])
             self.sgd_step_(weight_in, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
             self.sgd_step_(weight_out, lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay)
 
@@ -80,7 +101,7 @@ class SGDWithPreconditionedLora(PSILoraOptimizerBase):
         return loss
 
 
-class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
+class AdamWWithPreconditionedLora(_RPLoRAMetricsMixin, PSILoraOptimizerBase):
     def __init__(
         self,
         params,
@@ -110,6 +131,7 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
             correct_bias=correct_bias,
         )
         super().__init__(params, defaults, model_context=model_context)
+        self._reset_preconditioner_metrics()
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -133,7 +155,7 @@ class AdamWWithPreconditionedLora(PSILoraOptimizerBase):
         # Riemannian-preconditioned LoRA step
         for name, module in self.lora_modules.items():
             weight_in, weight_out = self.get_lora_weights(module)
-            precond_lora_grad_(weight_in, weight_out, prox_reg=group["prox_reg"])
+            self._precondition_lora_grad_(weight_in, weight_out, prox_reg=group["prox_reg"])
             self.adam_step_(
                 weight_in,
                 lr,

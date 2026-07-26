@@ -380,26 +380,32 @@ def precond_lora_grad_(
     prox_reg: float = 0.0,
     prox_reg_in: float = 0.0,
     prox_reg_out: float = 0.0,
-) -> None:
+) -> tuple[int, int]:
 
     # Handle choice of weight decay param
     prox_reg_in = max(prox_reg_in, prox_reg)
     prox_reg_out = max(prox_reg_out, prox_reg)
 
     eye_r = torch.eye(weight_in.shape[0]).to(weight_in)
+    attempts = 0
+    failures = 0
 
     if weight_in.grad is not None:
+        attempts += 1
         system_in = weight_out.T @ weight_out + eye_r.mul(prox_reg_in)
         try:
             weight_in.grad = torch.linalg.solve(system_in, weight_in.grad)
         except torch._C._LinAlgError:
-            pass
+            failures += 1
     if weight_out.grad is not None:
+        attempts += 1
         system_out = weight_in @ weight_in.T + eye_r.mul(prox_reg_out)
         try:
             weight_out.grad = torch.linalg.solve(system_out, weight_out.grad.T).T
         except torch._C._LinAlgError:
-            pass
+            failures += 1
+
+    return attempts, failures
 
 
 # @torch.jit.script

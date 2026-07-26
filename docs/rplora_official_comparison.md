@@ -106,6 +106,21 @@ EXPERIMENT=ablate_rplora_unclipped METHODS=rplora_adamw SEEDS=0 \
   bash scripts/run_rebuttal_baselines_mnli.sh --max_grad_norm 0.0
 ```
 
+## Preconditioner fallback metrics
+
+RPLoRA runs add three cumulative fields to normal Trainer logs, TensorBoard,
+and the final saved training metrics:
+
+- `rplora_precondition_attempts`: number of factor-system solves attempted.
+- `rplora_euclidean_fallbacks`: number of failed solves for which the raw
+  Euclidean gradient was retained.
+- `rplora_euclidean_fallback_rate`: fallbacks divided by attempts.
+
+Each LoRA module normally contributes two attempts per optimizer step, one for
+each factor. Missing factor gradients do not count as attempts. The counters are
+process-local and start when the optimizer is constructed; resuming from a
+checkpoint starts a new counting interval.
+
 The Qwen resource benchmark uses the latter learning rate and regularization to
 identify the method unambiguously as scaled-AdamW RPLoRA. That recipe is a
 resource measurement configuration, not a claim that Mistral's task-specific

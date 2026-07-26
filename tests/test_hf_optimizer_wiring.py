@@ -9,6 +9,7 @@ from hf_optimizer_utils import (
     HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE,
     build_hf_optimizer_cls_and_kwargs,
 )
+from hf_adapter_utils import instrument_hf_trainer_with_optimizer_metrics
 from psilora_training_args import is_sgd_optimizer, resolve_adapter_config
 from psilora.optimizers import (
     AdamWWithPreconditionedLora,
@@ -348,6 +349,37 @@ def test_precond_lora_adamw_uses_official_optimizer_semantics() -> None:
     assert optimizer_kwargs["eps"] == pytest.approx(3e-7)
     assert optimizer_kwargs["correct_bias"] is False
     assert optimizer_kwargs["max_grad_norm"] == pytest.approx(1.0)
+
+
+def test_optimizer_preconditioner_metrics_are_injected_into_hf_logs() -> None:
+    class FakeOptimizer:
+        @staticmethod
+        def get_preconditioner_metrics():
+            return {
+                "rplora_precondition_attempts": 8,
+                "rplora_euclidean_fallbacks": 2,
+                "rplora_euclidean_fallback_rate": 0.25,
+            }
+
+    class FakeTrainer:
+        def __init__(self):
+            self.optimizer = SimpleNamespace(optimizer=FakeOptimizer())
+            self.logged = None
+
+        def log(self, logs):
+            self.logged = logs
+
+    trainer = FakeTrainer()
+    instrument_hf_trainer_with_optimizer_metrics(trainer)
+
+    trainer.log({"loss": 1.5})
+
+    assert trainer.logged == {
+        "loss": 1.5,
+        "rplora_precondition_attempts": 8,
+        "rplora_euclidean_fallbacks": 2,
+        "rplora_euclidean_fallback_rate": 0.25,
+    }
 
 
 def test_psilora_runtime_knobs_flow_to_optimizer_kwargs() -> None:
