@@ -15,7 +15,7 @@ EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-128}"
 DRY_RUN="${DRY_RUN:-0}"
 
 read -r -a SEED_LIST <<< "${SEEDS:-0 1 2}"
-read -r -a METHOD_LIST <<< "${METHODS:-lora_one dora galore rplora_adamw rplora_sgd}"
+read -r -a METHOD_LIST <<< "${METHODS:-lora_one dora galore rplora_adamw}"
 EXTRA_ARGS=("$@")
 
 common_args=(
@@ -87,7 +87,7 @@ run_method() {
       )
       ;;
     rplora|rplora_adamw)
-      learning_rate="${RPLORA_ADAMW_LR:-${RPLORA_LR:-2e-4}}"
+      learning_rate="${RPLORA_ADAMW_LR:-${RPLORA_LR:-1e-4}}"
       method_args=(
         --optim adamw_torch
         --adapter_method lora
