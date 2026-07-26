@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 
 import argparse
-import csv
-import json
 import os
 import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +16,7 @@ DEFAULT_METHODS = (
     "lora_pro",
     "rsvdlora",
     "f_psilora_rf0",
+    "f_psilora_rf0_compiled",
     "f_psilora_rfr",
     "lora_one",
     "dora",
@@ -55,6 +53,7 @@ def method_specs(rank: int) -> dict[str, MethodSpec]:
         "lora_pro": MethodSpec("2e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_pro", *lora, *adamw)),
         "rsvdlora": MethodSpec("2e-4", ("--adapter_method", "svdlora", "--adapter_optimizer", "default", *lora, "--svdlora_projection_backend", "randomized", *adamw)),
         "f_psilora_rf0": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10")),
+        "f_psilora_rf0_compiled": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_compile_projection")),
         "f_psilora_rfr": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.95", "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", "1", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_precondition_frequency", "5")),
         "lora_one": MethodSpec("2e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_one", *lora, "--lora_one_init_batch_size", "1", "--lora_one_init_iters", "8", "--lora_one_gamma", "128", *adamw)),
         "dora": MethodSpec("2e-4", ("--adapter_method", "dora", "--adapter_optimizer", "default", *lora, *adamw)),
@@ -117,57 +116,22 @@ def build_command(args: argparse.Namespace, method: str, case_dir: Path) -> list
     return command
 
 
-def _load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def aggregate_case(args: argparse.Namespace, method: str, case_dir: Path, command: list[str]) -> dict[str, Any]:
-    profile_paths = sorted(case_dir.glob("profile.rank*.json")) or [case_dir / "profile.json"]
-    profiles = [_load_json(path) for path in profile_paths if path.exists()]
-    if len(profiles) != args.num_gpus:
-        raise RuntimeError(f"{method}: expected {args.num_gpus} rank profiles, found {len(profiles)}")
-    trainer_results_path = case_dir / "trainer" / "all_results.json"
-    trainer_results = _load_json(trainer_results_path) if trainer_results_path.exists() else {}
-    mean_step_time = max(float(profile["timings"]["wall_time_s"]["mean"]) for profile in profiles)
-    optimizer_state_bytes = max(
-        int(profile.get("metrics", {}).get("optimizer_state_tensor_bytes", {}).get("max", 0))
-        for profile in profiles
-    )
-    return {
-        "method": method,
-        "validation_loss": trainer_results.get("eval_loss"),
-        "peak_allocated_gpu_bytes": max(int(profile["memory"]["max_cuda_peak_allocated_bytes"]) for profile in profiles),
-        "peak_reserved_gpu_bytes": max(int(profile["memory"]["max_cuda_peak_reserved_bytes"]) for profile in profiles),
-        "time_per_step_s": mean_step_time,
-        "tokens_per_second": args.global_batch_size * args.block_size / mean_step_time,
-        "optimizer_state_tensor_bytes_per_device": optimizer_state_bytes,
-        "num_gpus": args.num_gpus,
-        "precision": args.precision,
-        "block_size": args.block_size,
-        "global_batch_size": args.global_batch_size,
-        "gradient_accumulation_steps": args.global_batch_size // (args.num_gpus * args.per_device_train_batch_size),
-        "rank": args.rank,
-        "warmup_steps": args.warmup_steps,
-        "measured_steps": args.measured_steps,
-        "seed": args.seed,
-        "command": shlex.join(command),
-    }
-
-
-def write_results(output_root: Path, rows: list[dict[str, Any]]) -> None:
-    output_root.mkdir(parents=True, exist_ok=True)
-    (output_root / "results.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
-    with (output_root / "results.csv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+def is_completed(case_dir: Path, num_gpus: int) -> bool:
+    if not (case_dir / "trainer" / "all_results.json").is_file():
+        return False
+    rank_profiles = list(case_dir.glob("profile.rank*.json"))
+    if rank_profiles:
+        return len(rank_profiles) == num_gpus
+    return num_gpus == 1 and (case_dir / "profile.json").is_file()
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    rows = []
     for method in args.methods:
         case_dir = args.output_root / method
+        if is_completed(case_dir, args.num_gpus):
+            print(f"[{method}] skipping completed run")
+            continue
         command = build_command(args, method, case_dir)
         if args.dry_run:
             print(f"[{method}] {shlex.join(command)}")
@@ -178,9 +142,6 @@ def main(argv: list[str] | None = None) -> int:
         if completed.returncode != 0:
             print(f"{method} failed; see {case_dir / 'stderr.log'}", file=sys.stderr)
             return completed.returncode
-        rows.append(aggregate_case(args, method, case_dir, command))
-    if not args.dry_run:
-        write_results(args.output_root, rows)
     return 0
 
 

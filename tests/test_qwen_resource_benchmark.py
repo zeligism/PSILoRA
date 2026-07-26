@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -6,14 +7,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from benchmark_qwen_resources import DEFAULT_METHODS, aggregate_case, build_command, method_specs, parse_args
+from benchmark_qwen_resources import DEFAULT_METHODS, build_command, main, method_specs, parse_args
 
 
 def test_resource_matrix_has_all_rebuttal_methods_with_matched_budget(tmp_path) -> None:
     args = parse_args(["--output-root", str(tmp_path), "--dry-run"])
     adamw_methods = {"lora_adamw", "rplora_adamw", "lora_pro", "rsvdlora", "lora_one", "dora", "galore"}
 
-    assert len(DEFAULT_METHODS) == 9
+    assert len(DEFAULT_METHODS) == 10
     for method in DEFAULT_METHODS:
         command = build_command(args, method, tmp_path / method)
         command_text = " ".join(command)
@@ -50,6 +51,13 @@ def test_qwen_method_specs_match_existing_experiment_configuration() -> None:
     assert "--psilora_beta2 0.99" in diagonal
     assert "--psilora_metric_type diagonal" in diagonal
     assert "--psilora_momentum_rank_multiplier 1e-10" in diagonal
+    assert "--psilora_compile_projection" not in diagonal
+
+    compiled_diagonal = " ".join(specs["f_psilora_rf0_compiled"].args)
+    assert "--psilora_beta2 0.99" in compiled_diagonal
+    assert "--psilora_metric_type diagonal" in compiled_diagonal
+    assert "--psilora_momentum_rank_multiplier 1e-10" in compiled_diagonal
+    assert "--psilora_compile_projection" in compiled_diagonal
 
     lowrank = " ".join(specs["f_psilora_rfr"].args)
     assert "--psilora_beta2 0.95" in lowrank
@@ -58,21 +66,64 @@ def test_qwen_method_specs_match_existing_experiment_configuration() -> None:
     assert "--psilora_momentum_rank_multiplier 1e-10" in lowrank
     assert "--psilora_precondition_frequency 5" in lowrank
 
-    for method in ("f_psilora_rf0", "f_psilora_rfr"):
+    for method in ("f_psilora_rf0", "f_psilora_rf0_compiled", "f_psilora_rfr"):
         method_args = " ".join(specs[method].args)
         assert "--psilora_min_update_prox_reg 1e-6" in method_args
         assert "--psilora_min_momentum_prox_reg 1e-6" in method_args
         assert "--psilora_min_metric_prox_reg 1e-6" in method_args
 
 
-def test_aggregate_case_takes_maximum_across_devices(tmp_path) -> None:
-    args = parse_args(["--num-gpus", "2", "--global-batch-size", "32", "--per-device-train-batch-size", "8"])
+def test_main_only_runs_experiments(monkeypatch, tmp_path) -> None:
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert main(["--output-root", str(tmp_path), "--methods", "lora_adamw"]) == 0
+    assert len(commands) == 1
+    assert str(tmp_path / "lora_adamw" / "trainer") in commands[0]
+    assert not (tmp_path / "results.csv").exists()
+    assert not (tmp_path / "results.json").exists()
+
+
+def test_main_skips_completed_experiments(monkeypatch, tmp_path, capsys) -> None:
+    completed_case = tmp_path / "lora_adamw"
+    (completed_case / "trainer").mkdir(parents=True)
+    (completed_case / "trainer" / "all_results.json").write_text("{}", encoding="utf-8")
+    (completed_case / "profile.json").write_text("{}", encoding="utf-8")
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert main([
+        "--output-root", str(tmp_path),
+        "--methods", "lora_adamw", "dora",
+    ]) == 0
+    assert len(commands) == 1
+    assert str(tmp_path / "dora" / "trainer") in commands[0]
+    assert "[lora_adamw] skipping completed run" in capsys.readouterr().out
+
+
+def test_notebook_discovers_and_aggregates_completed_runs(monkeypatch, tmp_path) -> None:
     case_dir = tmp_path / "lora_adamw"
     trainer_dir = case_dir / "trainer"
     trainer_dir.mkdir(parents=True)
     (trainer_dir / "all_results.json").write_text(json.dumps({"eval_loss": 2.5}), encoding="utf-8")
-    for rank, step_time, allocated, reserved, state_bytes in ((0, 2.0, 100, 300, 500), (1, 2.5, 200, 250, 600)):
+    for rank, step_time, allocated, reserved, state_bytes in (
+        (0, 2.0, 100, 300, 500),
+        (1, 2.5, 200, 250, 600),
+    ):
         profile = {
+            "world_size": 2,
+            "warmup_steps": 20,
+            "num_measured_steps": 100,
             "timings": {"wall_time_s": {"mean": step_time}},
             "memory": {
                 "max_cuda_peak_allocated_bytes": allocated,
@@ -82,8 +133,15 @@ def test_aggregate_case_takes_maximum_across_devices(tmp_path) -> None:
         }
         (case_dir / f"profile.rank{rank}.json").write_text(json.dumps(profile), encoding="utf-8")
 
-    row = aggregate_case(args, "lora_adamw", case_dir, ["python", "train.py"])
+    monkeypatch.setenv("QWEN_RESOURCE_OUTPUT", str(tmp_path))
+    notebook_path = Path(__file__).resolve().parents[1] / "notebooks" / "plot_qwen_resource_comparison.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    code_cells = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
+    namespace = {}
+    for cell in code_cells[:2]:
+        exec(compile("\n".join(cell["source"]), str(notebook_path), "exec"), namespace)
 
+    row = namespace["results"].iloc[0]
     assert row["validation_loss"] == 2.5
     assert row["peak_allocated_gpu_bytes"] == 200
     assert row["peak_reserved_gpu_bytes"] == 300
