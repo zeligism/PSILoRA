@@ -10,12 +10,12 @@ EXTRA_ARGS="$*"
 
 SEEDS=(0 1 2)
 GLUE_TASKS=("mnli" "qnli" "sst2" "cola" "stsb" "qqp")
-METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "scaled_psilora" "scaled_psilora_lite" "precond_lora")
+METHODS=("lora" "lora_pro" "full" "svdlora_randomized" "scaled_psilora" "scaled_psilora_lite")
 LORA_RANKS=(8)
 
 # - no saving models, an interrupted run has to restart from scratch
 # - constant lr scheduler in order not to mess up tuning
-# - num_train_epochs is 0.5 for big datasets, 3 for small datasets (mnli vs. mrpc)
+# - num_train_epochs is 3 for big datasets, 20 for small datasets (mnli vs. mrpc)
 cmd=(
   ${RUN_CMD} \
     --model_name_or_path roberta-base \
