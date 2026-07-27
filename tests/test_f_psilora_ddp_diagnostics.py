@@ -91,10 +91,12 @@ def test_qwen_diagnostic_manifest_reports_clipping_delta(tmp_path: Path) -> None
         {
             "case": "f_psilora_rf0_reference",
             "slowest_rank_mean_step_time_s": 0.8,
+            "validation_loss": 2.20,
         },
         {
             "case": "f_psilora_rf0_no_clip",
             "slowest_rank_mean_step_time_s": 0.6,
+            "validation_loss": 2.25,
         },
     ]
 
@@ -104,4 +106,101 @@ def test_qwen_diagnostic_manifest_reports_clipping_delta(tmp_path: Path) -> None
     assert manifest["config"]["gradient_accumulation_steps"] == 1
     assert manifest["interpretation"]["clipping_cost_s"] == pytest.approx(0.2)
     assert manifest["interpretation"]["clipping_speedup"] == pytest.approx(4.0 / 3.0)
+    assert manifest["interpretation"]["no_clip_validation_loss_delta"] == pytest.approx(0.05)
     assert manifest["cases"][0]["tokens_per_second"] == pytest.approx(32 * 1024 / 0.8)
+
+
+def test_qwen_diagnostic_case_summary_reports_slowest_rank_and_losses(tmp_path: Path) -> None:
+    bench = _load_script(
+        "benchmark_qwen_f_psilora_ddp_diagnostics.py",
+        "tests_benchmark_qwen_f_psilora_case_summary",
+    )
+    case = bench.CASE_SPECS["f_psilora_rf0_reference"]
+    case_dir = tmp_path / case.name
+    trainer_dir = case_dir / "trainer"
+    trainer_dir.mkdir(parents=True)
+    (trainer_dir / "all_results.json").write_text(
+        json.dumps({"eval_loss": 2.2, "train_loss": 2.3}),
+        encoding="utf-8",
+    )
+    for rank, mean_step in ((0, 0.8), (1, 0.9)):
+        (case_dir / f"profile.rank{rank}.json").write_text(
+            json.dumps(
+                {
+                    "rank": rank,
+                    "world_size": 2,
+                    "num_measured_steps": 100,
+                    "timings": {"wall_time_s": {"mean": mean_step}},
+                    "memory": {
+                        "max_cuda_peak_allocated_bytes": 100 + rank,
+                        "max_cuda_peak_reserved_bytes": 200 + rank,
+                    },
+                    "trace_file": f"trace/rank{rank}/hf_clm_trace.json",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    summary = bench._load_case_summary(case, case_dir)
+
+    assert summary["slowest_rank"] == 1
+    assert summary["slowest_rank_mean_step_time_s"] == pytest.approx(0.9)
+    assert summary["rank_mean_step_time_s"][0] == {"rank": 0, "mean_step_time_s": 0.8}
+    assert summary["validation_loss"] == pytest.approx(2.2)
+    assert summary["train_loss"] == pytest.approx(2.3)
+
+
+def test_trace_summary_classifies_cuda_work_and_discovers_case(tmp_path: Path) -> None:
+    summarize = _load_script(
+        "summarize_qwen_f_psilora_traces.py",
+        "tests_summarize_qwen_f_psilora_traces",
+    )
+    trace_path = tmp_path / "f_psilora_rf0_reference" / "trace" / "rank0" / "hf_clm_trace.json"
+    trace_path.parent.mkdir(parents=True)
+    trace_path.write_text(
+        json.dumps(
+            {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "name": "ncclDevKernel_AllReduce",
+                        "ts": 0,
+                        "dur": 100,
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "name": "ampere_bf16_s16816gemm",
+                        "ts": 100,
+                        "dur": 200,
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "cpu_op",
+                        "name": "aten::mm",
+                        "ts": 0,
+                        "dur": 50,
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "user_annotation",
+                        "name": "ProfilerStep#50",
+                        "ts": 0,
+                        "dur": 400,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    discovered = summarize.discover_case_traces(tmp_path, rank=0)
+    summary = summarize.summarize_trace(discovered["f_psilora_rf0_reference"], top=10)
+
+    assert summary["profiler_step_count"] == 1
+    assert summary["cuda"]["event_count"] == 2
+    assert summary["cuda"]["nccl_event_count"] == 1
+    assert summary["cuda"]["gemm_event_count"] == 1
+    assert summary["cuda"]["summed_kernel_ms"] == pytest.approx(0.3)
+    assert summary["cpu"]["top_operators"][0]["name"] == "ProfilerStep#50"

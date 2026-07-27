@@ -145,25 +145,40 @@ def _case_is_complete(case_dir: Path, num_gpus: int) -> bool:
 
 
 def _load_case_summary(case: DiagnosticCase, case_dir: Path) -> dict[str, object]:
-    profiles = [json.loads(path.read_text(encoding="utf-8")) for path in _profile_paths(case_dir)]
+    profile_paths = _profile_paths(case_dir)
+    profiles = [json.loads(path.read_text(encoding="utf-8")) for path in profile_paths]
     if not profiles:
         raise RuntimeError(f"No profiles found under {case_dir}.")
-    slowest_mean_step = max(float(profile["timings"]["wall_time_s"]["mean"]) for profile in profiles)
+    trainer_results = json.loads(
+        (case_dir / "trainer" / "all_results.json").read_text(encoding="utf-8")
+    )
+    rank_step_times = [
+        {
+            "rank": int(profile.get("rank", index)),
+            "mean_step_time_s": float(profile["timings"]["wall_time_s"]["mean"]),
+        }
+        for index, profile in enumerate(profiles)
+    ]
+    slowest_rank_record = max(rank_step_times, key=lambda record: record["mean_step_time_s"])
     return {
         "case": case.name,
         "method": case.method,
         "max_grad_norm": case.max_grad_norm,
         "world_size": int(profiles[0]["world_size"]),
         "num_measured_steps": min(int(profile["num_measured_steps"]) for profile in profiles),
-        "slowest_rank_mean_step_time_s": slowest_mean_step,
+        "slowest_rank": int(slowest_rank_record["rank"]),
+        "slowest_rank_mean_step_time_s": float(slowest_rank_record["mean_step_time_s"]),
+        "rank_mean_step_time_s": rank_step_times,
         "tokens_per_second": 0.0,
+        "validation_loss": trainer_results.get("eval_loss"),
+        "train_loss": trainer_results.get("train_loss"),
         "max_peak_allocated_bytes": max(
             int(profile["memory"]["max_cuda_peak_allocated_bytes"]) for profile in profiles
         ),
         "max_peak_reserved_bytes": max(
             int(profile["memory"]["max_cuda_peak_reserved_bytes"]) for profile in profiles
         ),
-        "profiles": [str(path) for path in _profile_paths(case_dir)],
+        "profiles": [str(path) for path in profile_paths],
         "trace_files": [profile.get("trace_file") for profile in profiles if profile.get("trace_file")],
     }
 
@@ -195,6 +210,7 @@ def _write_manifest(args: argparse.Namespace, case_summaries: list[dict[str, obj
         "interpretation": {
             "clipping_cost_s": None,
             "clipping_speedup": None,
+            "no_clip_validation_loss_delta": None,
         },
     }
     indexed = {str(case["case"]): case for case in case_summaries}
@@ -207,6 +223,12 @@ def _write_manifest(args: argparse.Namespace, case_summaries: list[dict[str, obj
         manifest["interpretation"]["clipping_speedup"] = (
             reference_time / no_clip_time if no_clip_time > 0.0 else None
         )
+        reference_eval_loss = reference.get("validation_loss")
+        no_clip_eval_loss = no_clip.get("validation_loss")
+        if reference_eval_loss is not None and no_clip_eval_loss is not None:
+            manifest["interpretation"]["no_clip_validation_loss_delta"] = (
+                float(no_clip_eval_loss) - float(reference_eval_loss)
+            )
 
     args.output_root.mkdir(parents=True, exist_ok=True)
     (args.output_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
