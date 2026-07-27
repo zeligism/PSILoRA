@@ -13,6 +13,10 @@ DEFAULT_OUTPUT_ROOT = REPO_ROOT / "output" / "qwen_f_psilora_ddp_diagnostics"
 PROFILER_STEP_RE = re.compile(r"^ProfilerStep#")
 GEMM_RE = re.compile(r"gemm|gemv|matmul|cublas|cutlass", re.IGNORECASE)
 NCCL_RE = re.compile(r"nccl|allreduce|all_reduce|allgather|all_gather", re.IGNORECASE)
+SOLVER_RE = re.compile(r"cholesky|potrf|trsm|triangular|solve", re.IGNORECASE)
+REDUCTION_RE = re.compile(r"reduce|reduction|sum|norm", re.IGNORECASE)
+COPY_RE = re.compile(r"memcpy|copy|cast|convert", re.IGNORECASE)
+POINTWISE_RE = re.compile(r"elementwise|pointwise|vectorized|unary|binary", re.IGNORECASE)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -75,6 +79,46 @@ def _event_span_ms(events: list[dict[str, Any]]) -> float:
     return (max(ends) - min(starts)) / 1e3
 
 
+def _kernel_category(name: str) -> str:
+    if NCCL_RE.search(name):
+        return "nccl"
+    if GEMM_RE.search(name):
+        return "gemm"
+    if SOLVER_RE.search(name):
+        return "solver"
+    if REDUCTION_RE.search(name):
+        return "reduction"
+    if COPY_RE.search(name):
+        return "copy_cast"
+    if POINTWISE_RE.search(name):
+        return "pointwise"
+    return "other"
+
+
+def _aggregate_kernel_categories(
+    events: list[dict[str, Any]],
+    *,
+    profiler_step_count: int,
+) -> dict[str, dict[str, float | int | None]]:
+    totals: dict[str, dict[str, float | int]] = defaultdict(lambda: {"count": 0, "total_us": 0.0})
+    for event in events:
+        category = _kernel_category(str(event.get("name", "")))
+        totals[category]["count"] = int(totals[category]["count"]) + 1
+        totals[category]["total_us"] = float(totals[category]["total_us"]) + _duration_us(event)
+    return {
+        category: {
+            "count": int(values["count"]),
+            "total_ms": float(values["total_us"]) / 1e3,
+            "total_ms_per_step": (
+                float(values["total_us"]) / 1e3 / profiler_step_count
+                if profiler_step_count
+                else None
+            ),
+        }
+        for category, values in sorted(totals.items())
+    }
+
+
 def summarize_trace(path: Path, *, top: int) -> dict[str, Any]:
     trace = json.loads(path.read_text(encoding="utf-8"))
     raw_events = trace.get("traceEvents", trace) if isinstance(trace, dict) else trace
@@ -111,6 +155,10 @@ def summarize_trace(path: Path, *, top: int) -> dict[str, Any]:
             "gemm_event_count": len(gemm_events),
             "summed_gemm_ms": summed_gemm_ms,
             "summed_gemm_ms_per_step": summed_gemm_ms / profiler_step_count if profiler_step_count else None,
+            "kernel_categories": _aggregate_kernel_categories(
+                cuda_events,
+                profiler_step_count=profiler_step_count,
+            ),
             "top_kernels": _aggregate_named(cuda_events, top),
             "top_nccl_kernels": _aggregate_named(nccl_events, top),
             "top_gemm_kernels": _aggregate_named(gemm_events, top),
@@ -145,42 +193,64 @@ def discover_case_traces(output_root: Path, rank: int) -> dict[str, Path]:
     return traces
 
 
+def _case_delta(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    left_cuda = left["cuda"]
+    right_cuda = right["cuda"]
+    kernel_delta = float(left_cuda["summed_kernel_ms_per_step"]) - float(
+        right_cuda["summed_kernel_ms_per_step"]
+    )
+    gemm_delta = float(left_cuda["summed_gemm_ms_per_step"]) - float(
+        right_cuda["summed_gemm_ms_per_step"]
+    )
+    nccl_delta = float(left_cuda["summed_nccl_ms_per_step"]) - float(
+        right_cuda["summed_nccl_ms_per_step"]
+    )
+    categories = sorted(
+        set(left_cuda["kernel_categories"]) | set(right_cuda["kernel_categories"])
+    )
+    category_deltas = {
+        category: (
+            float(left_cuda["kernel_categories"].get(category, {}).get("total_ms_per_step") or 0.0)
+            - float(right_cuda["kernel_categories"].get(category, {}).get("total_ms_per_step") or 0.0)
+        )
+        for category in categories
+    }
+    return {
+        "cuda_kernel_ms_per_step": kernel_delta,
+        "gemm_ms_per_step": gemm_delta,
+        "nccl_ms_per_step": nccl_delta,
+        "non_gemm_non_nccl_ms_per_step": kernel_delta - gemm_delta - nccl_delta,
+        "kernel_category_ms_per_step": category_deltas,
+    }
+
+
 def _comparison(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    reference = summaries.get("f_psilora_rf0_reference")
-    no_clip = summaries.get("f_psilora_rf0_no_clip")
-    lora = summaries.get("lora_adamw_reference")
-    result: dict[str, Any] = {}
-    if reference is not None and no_clip is not None:
-        result["rf0_reference_minus_no_clip"] = {
-            "summed_cuda_kernel_ms": (
-                float(reference["cuda"]["summed_kernel_ms"])
-                - float(no_clip["cuda"]["summed_kernel_ms"])
-            ),
-            "summed_gemm_ms": (
-                float(reference["cuda"]["summed_gemm_ms"])
-                - float(no_clip["cuda"]["summed_gemm_ms"])
-            ),
-            "summed_nccl_ms": (
-                float(reference["cuda"]["summed_nccl_ms"])
-                - float(no_clip["cuda"]["summed_nccl_ms"])
-            ),
-        }
-    if reference is not None and lora is not None:
-        result["rf0_reference_minus_lora"] = {
-            "summed_cuda_kernel_ms": (
-                float(reference["cuda"]["summed_kernel_ms"])
-                - float(lora["cuda"]["summed_kernel_ms"])
-            ),
-            "summed_gemm_ms": (
-                float(reference["cuda"]["summed_gemm_ms"])
-                - float(lora["cuda"]["summed_gemm_ms"])
-            ),
-            "summed_nccl_ms": (
-                float(reference["cuda"]["summed_nccl_ms"])
-                - float(lora["cuda"]["summed_nccl_ms"])
-            ),
-        }
-    return result
+    pairs = (
+        ("rf0_reference_minus_no_clip", "f_psilora_rf0_reference", "f_psilora_rf0_no_clip"),
+        ("rf0_no_clip_minus_lora", "f_psilora_rf0_no_clip", "lora_adamw_reference"),
+        ("rf0_reference_minus_lora", "f_psilora_rf0_reference", "lora_adamw_reference"),
+        (
+            "rf0_eager_minus_compiled",
+            "f_psilora_rf0_reference",
+            "f_psilora_rf0_compiled_reference",
+        ),
+        (
+            "rf0_compiled_minus_compiled_no_clip",
+            "f_psilora_rf0_compiled_reference",
+            "f_psilora_rf0_compiled_no_clip",
+        ),
+        (
+            "rf0_compiled_no_clip_minus_lora",
+            "f_psilora_rf0_compiled_no_clip",
+            "lora_adamw_reference",
+        ),
+        ("rfr_minus_rf0", "f_psilora_rfr_reference", "f_psilora_rf0_reference"),
+    )
+    return {
+        label: _case_delta(summaries[left], summaries[right])
+        for label, left, right in pairs
+        if left in summaries and right in summaries
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -212,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
             }
             for case, summary in summaries.items()
         },
+        "comparisons": report["comparisons"],
     }, indent=2))
     return 0
 

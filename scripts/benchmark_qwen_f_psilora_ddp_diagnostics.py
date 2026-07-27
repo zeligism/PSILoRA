@@ -204,7 +204,12 @@ def _load_case_summary(case: DiagnosticCase, case_dir: Path) -> dict[str, object
     }
 
 
-def _write_manifest(args: argparse.Namespace, case_summaries: list[dict[str, object]]) -> None:
+def _write_manifest(
+    args: argparse.Namespace,
+    case_summaries: list[dict[str, object]],
+    failed_cases: list[dict[str, object]] | None = None,
+) -> None:
+    failed_cases = list(failed_cases or [])
     for summary in case_summaries:
         step_time = float(summary["slowest_rank_mean_step_time_s"])
         summary["tokens_per_second"] = (
@@ -212,6 +217,7 @@ def _write_manifest(args: argparse.Namespace, case_summaries: list[dict[str, obj
         )
     manifest = {
         "benchmark": "qwen_f_psilora_ddp_diagnostics",
+        "status": "partial_failure" if failed_cases else "ok",
         "config": {
             "model": args.model,
             "num_gpus": args.num_gpus,
@@ -228,6 +234,7 @@ def _write_manifest(args: argparse.Namespace, case_summaries: list[dict[str, obj
             "seed": args.seed,
         },
         "cases": case_summaries,
+        "failed_cases": failed_cases,
         "interpretation": {
             "clipping_cost_s": None,
             "clipping_speedup": None,
@@ -273,6 +280,7 @@ def _write_manifest(args: argparse.Namespace, case_summaries: list[dict[str, obj
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     case_summaries: list[dict[str, object]] = []
+    failed_cases: list[dict[str, object]] = []
     for case_name in args.cases:
         case = CASE_SPECS[case_name]
         case_dir = args.output_root / case.name
@@ -299,13 +307,25 @@ def main(argv: list[str] | None = None) -> int:
             )
         if completed.returncode != 0:
             print(f"{case.name} failed; see {case_dir / 'stderr.log'}", file=sys.stderr)
-            return completed.returncode
+            failed_cases.append(
+                {
+                    "case": case.name,
+                    "method": case.method,
+                    "returncode": int(completed.returncode),
+                    "stdout": str(case_dir / "stdout.log"),
+                    "stderr": str(case_dir / "stderr.log"),
+                }
+            )
+            continue
         case_summaries.append(_load_case_summary(case, case_dir))
 
     if not args.dry_run:
-        _write_manifest(args, case_summaries)
+        _write_manifest(args, case_summaries, failed_cases)
         print(f"Wrote {args.output_root / 'manifest.json'}")
-    return 0
+        if failed_cases:
+            failed_names = ", ".join(str(case["case"]) for case in failed_cases)
+            print(f"Failed cases: {failed_names}", file=sys.stderr)
+    return 1 if failed_cases else 0
 
 
 if __name__ == "__main__":

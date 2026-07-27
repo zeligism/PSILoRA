@@ -130,6 +130,36 @@ The crossed diagnostic matrix is required before assigning milliseconds to
 items 1-5 on one GPU. The four-GPU clipping trace strongly predicts clipping is
 large, but it is not a substitute for the matched local measurement.
 
+### One-GPU trace decomposition at global batch 8
+
+A completed five-step trace window used per-device/global batch 8 and therefore
+gradient accumulation 1. The six-case launcher stopped before the compiled
+cases completed, but the LoRA, eager diagonal, and eager no-clipping trace
+windows are complete and comparable:
+
+| Per-step summed CUDA work | LoRA+AdamW | F-PSILoRA no clip | F-PSILoRA reference |
+|---|---:|---:|---:|
+| All kernels | 623.29 ms | 672.10 ms | 752.66 ms |
+| GEMM kernels | 318.45 ms | 339.45 ms | 411.72 ms |
+
+This decomposes the eager diagonal CUDA-work gap as follows:
+
+- reference minus LoRA: 129.37 ms/step;
+- clipping: 80.56 ms/step, including 72.27 ms GEMM and 8.29 ms other kernels;
+- no-clipping residual versus LoRA: 48.81 ms/step, including 21.00 ms GEMM and
+  27.81 ms other kernels.
+
+Clipping therefore explains about 62% of the observed local CUDA-work delta.
+This is stronger evidence than the DDP run because no collectives or peer waits
+are present. Summed CUDA work is still not identical to wall time, and the
+no-clipping training run did not finalize, so do not infer final loss or
+1,000-step mean time from this trace.
+
+The next decisive cases are compiled diagonal with clipping and compiled
+diagonal without clipping. Their interaction need not equal the sum of the
+separate eager clipping and compilation gains. Run those cases before choosing
+between widening the compiled path and lower-level staging/stat optimizations.
+
 ## Measured four-GPU result
 
 The first completed run used the target configuration, seed 0 for the full

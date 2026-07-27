@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -182,6 +183,68 @@ def test_qwen_diagnostic_case_summary_reports_slowest_rank_and_losses(tmp_path: 
     assert summary["clip_metrics"]["clip_active"]["mean"] == pytest.approx(1.0)
 
 
+def test_qwen_diagnostic_continues_after_failed_case_and_writes_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    bench = _load_script(
+        "benchmark_qwen_f_psilora_ddp_diagnostics.py",
+        "tests_benchmark_qwen_f_psilora_failure_continuation",
+    )
+    completed_cases: list[str] = []
+
+    def fake_run(command, **_kwargs):
+        case_name = Path(command[command.index("--output_dir") + 1]).parent.name
+        completed_cases.append(case_name)
+        return subprocess.CompletedProcess(command, returncode=1 if case_name == "f_psilora_rf0_reference" else 0)
+
+    def fake_summary(case, _case_dir):
+        return {
+            "case": case.name,
+            "method": case.method,
+            "slowest_rank_mean_step_time_s": 1.0,
+            "validation_loss": 2.0,
+        }
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+    monkeypatch.setattr(bench, "_load_case_summary", fake_summary)
+
+    exit_code = bench.main(
+        [
+            "--output-root",
+            str(tmp_path),
+            "--cases",
+            "lora_adamw_reference",
+            "f_psilora_rf0_reference",
+            "f_psilora_rf0_compiled_reference",
+            "--num-gpus",
+            "1",
+            "--global-batch-size",
+            "8",
+            "--warmup-steps",
+            "1",
+            "--measured-steps",
+            "1",
+            "--trace-steps",
+            "0",
+        ]
+    )
+
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert exit_code == 1
+    assert completed_cases == [
+        "lora_adamw_reference",
+        "f_psilora_rf0_reference",
+        "f_psilora_rf0_compiled_reference",
+    ]
+    assert manifest["status"] == "partial_failure"
+    assert [case["case"] for case in manifest["cases"]] == [
+        "lora_adamw_reference",
+        "f_psilora_rf0_compiled_reference",
+    ]
+    assert manifest["failed_cases"][0]["case"] == "f_psilora_rf0_reference"
+
+
 def test_trace_summary_classifies_cuda_work_and_discovers_case(tmp_path: Path) -> None:
     summarize = _load_script(
         "summarize_qwen_f_psilora_traces.py",
@@ -259,3 +322,41 @@ def test_trace_summary_discovers_single_gpu_trace(tmp_path: Path) -> None:
     discovered = summarize.discover_case_traces(tmp_path, rank=0)
 
     assert discovered == {"f_psilora_rf0_compiled_no_clip": trace_path}
+
+
+def test_trace_comparison_reports_per_step_kernel_categories() -> None:
+    summarize = _load_script(
+        "summarize_qwen_f_psilora_traces.py",
+        "tests_summarize_qwen_f_psilora_comparison",
+    )
+
+    def case(kernel: float, gemm: float, reduction: float) -> dict:
+        return {
+            "cuda": {
+                "summed_kernel_ms_per_step": kernel,
+                "summed_gemm_ms_per_step": gemm,
+                "summed_nccl_ms_per_step": 0.0,
+                "kernel_categories": {
+                    "gemm": {"total_ms_per_step": gemm},
+                    "reduction": {"total_ms_per_step": reduction},
+                    "other": {"total_ms_per_step": kernel - gemm - reduction},
+                },
+            }
+        }
+
+    comparisons = summarize._comparison(
+        {
+            "lora_adamw_reference": case(623.29, 318.45, 20.0),
+            "f_psilora_rf0_no_clip": case(672.10, 339.45, 25.0),
+            "f_psilora_rf0_reference": case(752.66, 411.72, 29.0),
+        }
+    )
+
+    clipping = comparisons["rf0_reference_minus_no_clip"]
+    residual = comparisons["rf0_no_clip_minus_lora"]
+    assert clipping["cuda_kernel_ms_per_step"] == pytest.approx(80.56)
+    assert clipping["gemm_ms_per_step"] == pytest.approx(72.27)
+    assert clipping["non_gemm_non_nccl_ms_per_step"] == pytest.approx(8.29)
+    assert clipping["kernel_category_ms_per_step"]["reduction"] == pytest.approx(4.0)
+    assert residual["cuda_kernel_ms_per_step"] == pytest.approx(48.81)
+    assert residual["gemm_ms_per_step"] == pytest.approx(21.0)

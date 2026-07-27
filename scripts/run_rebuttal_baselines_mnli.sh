@@ -16,7 +16,13 @@ DRY_RUN="${DRY_RUN:-0}"
 
 read -r -a SEED_LIST <<< "${SEEDS:-0 1 2}"
 read -r -a METHOD_LIST <<< "${METHODS:-lora_one dora galore rplora_adamw}"
-read -r -a TASK_LIST <<< "${GLUE_TASKS:-mnli sst2 cola stsb qqp qnli}"
+read -r -a TASK_LIST <<< "${GLUE_TASKS:-mnli qnli sst2 cola stsb qqp}"
+
+LORA_ONE_LEARNING_RATES=(2e-4 5e-4)
+DORA_LEARNING_RATES=(2e-4 5e-4)
+GALORE_LEARNING_RATES=(1e-5 2e-5)
+RPLORA_ADAMW_LEARNING_RATES=(2e-4 5e-4)
+RPLORA_SGD_LEARNING_RATES=(1e-3 2e-3)
 EXTRA_ARGS=("$@")
 
 common_args=(
@@ -52,7 +58,8 @@ run_method() {
   local seed="$3"
   local epochs
   local learning_rate
-  local method_args
+  local -a learning_rates
+  local -a method_args
 
   if [[ -n "$EPOCHS" ]]; then
     epochs="$EPOCHS"
@@ -73,7 +80,7 @@ run_method() {
 
   case "$method" in
     lora_one)
-      learning_rate="${LORA_ONE_LR:-5e-4}"
+      learning_rates=("${LORA_ONE_LEARNING_RATES[@]}")
       method_args=(
         --adapter_method lora
         --adapter_optimizer lora_one
@@ -85,7 +92,7 @@ run_method() {
       )
       ;;
     dora)
-      learning_rate="${DORA_LR:-5e-4}"
+      learning_rates=("${DORA_LEARNING_RATES[@]}")
       method_args=(
         --adapter_method dora
         --adapter_optimizer default
@@ -94,7 +101,7 @@ run_method() {
       )
       ;;
     galore)
-      learning_rate="${GALORE_LR:-1e-5}"
+      learning_rates=("${GALORE_LEARNING_RATES[@]}")
       method_args=(
         --adapter_method full
         --adapter_optimizer galore
@@ -105,7 +112,7 @@ run_method() {
       )
       ;;
     rplora|rplora_adamw)
-      learning_rate="${RPLORA_ADAMW_LR:-${RPLORA_LR:-5e-4}}"
+      learning_rates=("${RPLORA_ADAMW_LEARNING_RATES[@]}")
       method_args=(
         --optim adamw_torch
         --adapter_method lora
@@ -116,7 +123,7 @@ run_method() {
       )
       ;;
     rplora_sgd)
-      learning_rate="${RPLORA_SGD_LR:-1e-3}"
+      learning_rates=("${RPLORA_SGD_LEARNING_RATES[@]}")
       method_args=(
         --optim sgd
         --momentum "${RPLORA_SGD_MOMENTUM:-0.9}"
@@ -133,38 +140,40 @@ run_method() {
       ;;
   esac
 
-  local run_id="seed=${seed},task=${task},method=${method},rank=${RANK},lr=${learning_rate}"
-  local output_dir="output/${EXPERIMENT}/${run_id}"
-  local command=(
-    "${common_args[@]}"
-    --task_name "$task"
-    --num_train_epochs "$epochs"
-    --learning_rate "$learning_rate"
-    --seed "$seed"
-    --output_dir "$output_dir"
-    --logging_dir "$output_dir/logs"
-    "${method_args[@]}"
-    "${EXTRA_ARGS[@]}"
-  )
+  for learning_rate in "${learning_rates[@]}"; do
+    local run_id="seed=${seed},task=${task},method=${method},rank=${RANK},lr=${learning_rate}"
+    local output_dir="output/${EXPERIMENT}/${run_id}"
+    local command=(
+      "${common_args[@]}"
+      --task_name "$task"
+      --num_train_epochs "$epochs"
+      --learning_rate "$learning_rate"
+      --seed "$seed"
+      --output_dir "$output_dir"
+      --logging_dir "$output_dir/logs"
+      "${method_args[@]}"
+      "${EXTRA_ARGS[@]}"
+    )
 
-  if [[ "$DRY_RUN" == "1" ]]; then
-    printf 'RUN task=%s method=%s seed=%s: ' "$task" "$method" "$seed"
-    printf '%q ' "${command[@]}"
-    printf '\n'
-    return
-  fi
+    if [[ "$DRY_RUN" == "1" ]]; then
+      printf 'RUN task=%s method=%s seed=%s lr=%s: ' "$task" "$method" "$seed" "$learning_rate"
+      printf '%q ' "${command[@]}"
+      printf '\n'
+      continue
+    fi
 
-  if [[ -s "$output_dir/all_results.json" ]]; then
-    echo "Skipping completed run: $run_id"
-    return
-  fi
-  if [[ -d "$output_dir" ]]; then
-    echo "Skipping existing incomplete run: $run_id" >&2
-    return
-  fi
+    if [[ -s "$output_dir/all_results.json" ]]; then
+      echo "Skipping completed run: $run_id"
+      continue
+    fi
+    if [[ -d "$output_dir" ]]; then
+      echo "Skipping existing incomplete run: $run_id" >&2
+      continue
+    fi
 
-  echo "Running: $run_id"
-  "${command[@]}"
+    echo "Running: $run_id"
+    "${command[@]}"
+  done
 }
 
 for task in "${TASK_LIST[@]}"; do
