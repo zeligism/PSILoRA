@@ -178,6 +178,7 @@ def test_notebook_discovers_and_aggregates_completed_runs(monkeypatch, tmp_path)
         exec(compile("\n".join(cell["source"]), str(notebook_path), "exec"), namespace)
 
     assert "f_psilora_rf0_no_grad" in namespace["METHOD_LABELS"]
+    assert "f_psilora_rfr_no_grad" in namespace["METHOD_LABELS"]
     row = namespace["results"].iloc[0]
     assert row["validation_loss"] == 2.5
     assert row["peak_allocated_gpu_bytes"] == 200

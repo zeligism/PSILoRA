@@ -308,13 +308,14 @@ This is a local backward-compute and memory optimization even on one GPU. Rank
 benchmark confirms value.
 
 Only the dedicated Qwen resource benchmark enables it, as the separate
-`f_psilora_rf0_no_grad` method. Historical GLUE and WikiText launchers retain
-the reference path. Compare it directly with RF0 using seed 0 and the benchmark
-configuration above:
+`f_psilora_rf0_no_grad` and `f_psilora_rfr_no_grad` methods. Historical GLUE
+and WikiText launchers retain the reference path. Compare each no-grad variant
+with its matching reference using seed 0 and the benchmark configuration above:
 
 ```bash
 python scripts/benchmark_qwen_resources.py \
   --methods f_psilora_rf0 f_psilora_rf0_no_grad \
+            f_psilora_rfr f_psilora_rfr_no_grad \
   --seed 0 --warmup-steps 50 --measured-steps 1000
 ```
 
@@ -323,7 +324,8 @@ Validation:
 - Forward outputs and input gradients match the ordinary synchronous path.
 - Captured factors, clipping telemetry, and final parameter updates match.
 - LoRA A/B gradients remain absent and no fallback update is used.
-- The broader optimizer/HF/benchmark/distributed suite passes 203 tests.
+- The broader optimizer/HF/benchmark/distributed suite passes 204 tests,
+  including direct diagonal and low-rank no-grad hook-update coverage.
 
 End-to-end Qwen runtime and peak-memory gains remain unmeasured; retain this as
 an experimental benchmark variant until that comparison completes.
