@@ -643,6 +643,9 @@ class PSILoraOptimizerBase(optim.Optimizer):
         if use_lora_norm:
             clip_coef = lora_clip_coef
 
+        self._last_clip_total_norm = float(lora_total_norm if use_lora_norm else total_norm)
+        self._last_clip_coef = float(clip_coef)
+
         # Clip non-LoRA grads in place; LoRA low-rank factors consume `clip_coef` explicitly.
         for name, param in self.other_parameters.items():
             if param.grad is not None:

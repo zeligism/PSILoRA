@@ -74,11 +74,37 @@ def test_qwen_diagnostic_no_clip_override_is_isolated(tmp_path: Path) -> None:
     for case_name, case in bench.CASE_SPECS.items():
         command = bench.build_case_command(args, case, tmp_path / case_name)
         max_grad_norm_indices = [index for index, token in enumerate(command) if token == "--max_grad_norm"]
-        if case_name == "f_psilora_rf0_no_clip":
+        if case_name in {"f_psilora_rf0_no_clip", "f_psilora_rf0_compiled_no_clip"}:
             assert len(max_grad_norm_indices) == 1
             assert command[max_grad_norm_indices[0] + 1] == "0.0"
         else:
             assert max_grad_norm_indices == []
+
+
+def test_qwen_diagnostic_accepts_single_gpu_compiled_crossed_cases(tmp_path: Path) -> None:
+    bench = _load_script(
+        "benchmark_qwen_f_psilora_ddp_diagnostics.py",
+        "tests_benchmark_qwen_f_psilora_single_gpu",
+    )
+    args = bench.parse_args(
+        [
+            "--output-root",
+            str(tmp_path),
+            "--num-gpus",
+            "1",
+            "--cases",
+            "f_psilora_rf0_compiled_reference",
+            "f_psilora_rf0_compiled_no_clip",
+        ]
+    )
+
+    assert args.num_gpus == 1
+    for case_name in args.cases:
+        command = bench.build_case_command(args, bench.CASE_SPECS[case_name], tmp_path / case_name)
+        command_text = " ".join(command)
+        assert "--nproc_per_node 1" in command_text
+        assert "--gradient_accumulation_steps 4" in command_text
+        assert "--psilora_compile_projection" in command
 
 
 def test_qwen_diagnostic_manifest_reports_clipping_delta(tmp_path: Path) -> None:
@@ -135,6 +161,10 @@ def test_qwen_diagnostic_case_summary_reports_slowest_rank_and_losses(tmp_path: 
                         "max_cuda_peak_allocated_bytes": 100 + rank,
                         "max_cuda_peak_reserved_bytes": 200 + rank,
                     },
+                    "metrics": {
+                        "clip_coef": {"mean": 0.5 + rank * 0.1},
+                        "clip_active": {"mean": 1.0},
+                    },
                     "trace_file": f"trace/rank{rank}/hf_clm_trace.json",
                 }
             ),
@@ -148,6 +178,8 @@ def test_qwen_diagnostic_case_summary_reports_slowest_rank_and_losses(tmp_path: 
     assert summary["rank_mean_step_time_s"][0] == {"rank": 0, "mean_step_time_s": 0.8}
     assert summary["validation_loss"] == pytest.approx(2.2)
     assert summary["train_loss"] == pytest.approx(2.3)
+    assert summary["clip_metrics"]["clip_coef"]["mean"] == pytest.approx(0.6)
+    assert summary["clip_metrics"]["clip_active"]["mean"] == pytest.approx(1.0)
 
 
 def test_trace_summary_classifies_cuda_work_and_discovers_case(tmp_path: Path) -> None:
@@ -189,6 +221,13 @@ def test_trace_summary_classifies_cuda_work_and_discovers_case(tmp_path: Path) -
                         "ts": 0,
                         "dur": 400,
                     },
+                    {
+                        "ph": "X",
+                        "cat": "user_annotation",
+                        "name": "ProfilerStep#50",
+                        "ts": 0,
+                        "dur": 400,
+                    },
                 ]
             }
         ),
@@ -199,8 +238,24 @@ def test_trace_summary_classifies_cuda_work_and_discovers_case(tmp_path: Path) -
     summary = summarize.summarize_trace(discovered["f_psilora_rf0_reference"], top=10)
 
     assert summary["profiler_step_count"] == 1
+    assert summary["profiler_step_annotation_count"] == 2
     assert summary["cuda"]["event_count"] == 2
     assert summary["cuda"]["nccl_event_count"] == 1
     assert summary["cuda"]["gemm_event_count"] == 1
     assert summary["cuda"]["summed_kernel_ms"] == pytest.approx(0.3)
+    assert summary["cuda"]["summed_kernel_ms_per_step"] == pytest.approx(0.3)
     assert summary["cpu"]["top_operators"][0]["name"] == "ProfilerStep#50"
+
+
+def test_trace_summary_discovers_single_gpu_trace(tmp_path: Path) -> None:
+    summarize = _load_script(
+        "summarize_qwen_f_psilora_traces.py",
+        "tests_summarize_qwen_f_psilora_single_gpu_traces",
+    )
+    trace_path = tmp_path / "f_psilora_rf0_compiled_no_clip" / "trace" / "hf_clm_trace.json"
+    trace_path.parent.mkdir(parents=True)
+    trace_path.write_text(json.dumps({"traceEvents": []}), encoding="utf-8")
+
+    discovered = summarize.discover_case_traces(tmp_path, rank=0)
+
+    assert discovered == {"f_psilora_rf0_compiled_no_clip": trace_path}

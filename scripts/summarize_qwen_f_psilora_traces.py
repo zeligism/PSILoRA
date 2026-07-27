@@ -86,19 +86,31 @@ def summarize_trace(path: Path, *, top: int) -> dict[str, Any]:
     nccl_events = [event for event in cuda_events if NCCL_RE.search(str(event.get("name", "")))]
     gemm_events = [event for event in cuda_events if GEMM_RE.search(str(event.get("name", "")))]
     profiler_steps = [event for event in events if PROFILER_STEP_RE.match(str(event.get("name", "")))]
+    profiler_steps_by_name: dict[str, float] = {}
+    for event in profiler_steps:
+        name = str(event.get("name", ""))
+        profiler_steps_by_name[name] = max(profiler_steps_by_name.get(name, 0.0), _duration_us(event))
+    profiler_step_count = len(profiler_steps_by_name)
+    summed_kernel_ms = sum(_duration_us(event) for event in cuda_events) / 1e3
+    summed_nccl_ms = sum(_duration_us(event) for event in nccl_events) / 1e3
+    summed_gemm_ms = sum(_duration_us(event) for event in gemm_events) / 1e3
 
     return {
         "trace_file": str(path),
         "trace_span_ms": _event_span_ms(events),
-        "profiler_step_count": len(profiler_steps),
-        "profiler_step_total_ms": sum(_duration_us(event) for event in profiler_steps) / 1e3,
+        "profiler_step_count": profiler_step_count,
+        "profiler_step_annotation_count": len(profiler_steps),
+        "profiler_step_total_ms": sum(profiler_steps_by_name.values()) / 1e3,
         "cuda": {
             "event_count": len(cuda_events),
-            "summed_kernel_ms": sum(_duration_us(event) for event in cuda_events) / 1e3,
+            "summed_kernel_ms": summed_kernel_ms,
+            "summed_kernel_ms_per_step": summed_kernel_ms / profiler_step_count if profiler_step_count else None,
             "nccl_event_count": len(nccl_events),
-            "summed_nccl_ms": sum(_duration_us(event) for event in nccl_events) / 1e3,
+            "summed_nccl_ms": summed_nccl_ms,
+            "summed_nccl_ms_per_step": summed_nccl_ms / profiler_step_count if profiler_step_count else None,
             "gemm_event_count": len(gemm_events),
-            "summed_gemm_ms": sum(_duration_us(event) for event in gemm_events) / 1e3,
+            "summed_gemm_ms": summed_gemm_ms,
+            "summed_gemm_ms_per_step": summed_gemm_ms / profiler_step_count if profiler_step_count else None,
             "top_kernels": _aggregate_named(cuda_events, top),
             "top_nccl_kernels": _aggregate_named(nccl_events, top),
             "top_gemm_kernels": _aggregate_named(gemm_events, top),
@@ -110,6 +122,10 @@ def summarize_trace(path: Path, *, top: int) -> dict[str, Any]:
         },
         "notes": [
             "Summed durations are work totals and may exceed wall time when streams or CPU threads overlap.",
+            "NCCL kernel duration includes time waiting for peer ranks and is not pure communication cost.",
+            "Concurrent load on any benchmark GPU can delay all DDP ranks and appear as long NCCL kernels on peer ranks.",
+            "This summarizer is CPU-only and does not initialize CUDA or distributed processes.",
+            "ProfilerStep annotations are deduplicated by step name before per-step averages are calculated.",
             "Compare identical ranks and trace-step counts across cases.",
         ],
     }
@@ -117,12 +133,15 @@ def summarize_trace(path: Path, *, top: int) -> dict[str, Any]:
 
 def discover_case_traces(output_root: Path, rank: int) -> dict[str, Path]:
     traces: dict[str, Path] = {}
-    pattern = f"*/trace/rank{rank}/*_trace.json"
-    for path in sorted(output_root.glob(pattern)):
-        case_name = path.parents[2].name
-        if case_name in traces:
-            raise ValueError(f"Found multiple rank-{rank} traces for case {case_name}.")
-        traces[case_name] = path
+    patterns = [f"*/trace/rank{rank}/*_trace.json"]
+    if rank == 0:
+        patterns.append("*/trace/*_trace.json")
+    for pattern in patterns:
+        for path in sorted(output_root.glob(pattern)):
+            case_name = path.parents[2].name if path.parent.name.startswith("rank") else path.parents[1].name
+            if case_name in traces:
+                raise ValueError(f"Found multiple rank-{rank} traces for case {case_name}.")
+            traces[case_name] = path
     return traces
 
 
@@ -183,9 +202,13 @@ def main(argv: list[str] | None = None) -> int:
         "cases": {
             case: {
                 "profiler_steps": summary["profiler_step_count"],
+                "profiler_step_annotations": summary["profiler_step_annotation_count"],
                 "cuda_kernel_ms": summary["cuda"]["summed_kernel_ms"],
+                "cuda_kernel_ms_per_step": summary["cuda"]["summed_kernel_ms_per_step"],
                 "gemm_ms": summary["cuda"]["summed_gemm_ms"],
+                "gemm_ms_per_step": summary["cuda"]["summed_gemm_ms_per_step"],
                 "nccl_ms": summary["cuda"]["summed_nccl_ms"],
+                "nccl_ms_per_step": summary["cuda"]["summed_nccl_ms_per_step"],
             }
             for case, summary in summaries.items()
         },

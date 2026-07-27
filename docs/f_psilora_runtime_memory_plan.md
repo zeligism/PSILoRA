@@ -2,15 +2,19 @@
 
 ## Scope
 
-Target workload:
+Primary target workload:
 
 - Qwen2.5-1.5B
-- four GPUs with DDP
+- one GPU
 - bf16 model execution
 - sequence length 1,024
-- global batch 32, per-device batch 8, gradient accumulation 1
+- global batch 32, per-device batch 8, gradient accumulation 4
 - LoRA rank 8 on `q_proj,v_proj`
 - 50 warm-up and 1,000 measured optimizer steps
+
+The four-GPU DDP workload remains a secondary validation target. Single-GPU
+results show that distributed communication is not the root cause of the
+runtime gap.
 
 Preserve the current update numerics unless a later section explicitly marks a
 change as numerically non-identical. Runtime has slightly higher priority than
@@ -19,11 +23,44 @@ blocks in PyTorch's CUDA allocator avoids allocation overhead.
 
 ## Run the diagnostics
 
-Use the same four otherwise-idle GPUs for both commands.
+Run the local crossed matrix first. It separates clipping from projection
+compilation while keeping model, data, batch, and optimizer settings matched.
 
 ```bash
 conda activate oplora
 
+CUDA_VISIBLE_DEVICES=0 python \
+  scripts/benchmark_qwen_f_psilora_ddp_diagnostics.py \
+  --output-root output/qwen_f_psilora_single_gpu_diagnostics \
+  --cases \
+    lora_adamw_reference \
+    f_psilora_rf0_reference \
+    f_psilora_rf0_no_clip \
+    f_psilora_rf0_compiled_reference \
+    f_psilora_rf0_compiled_no_clip \
+    f_psilora_rfr_reference \
+  --num-gpus 1 \
+  --warmup-steps 50 \
+  --measured-steps 1000 \
+  --trace-steps 5
+
+python scripts/summarize_qwen_f_psilora_traces.py \
+  --output-root output/qwen_f_psilora_single_gpu_diagnostics \
+  --rank 0
+```
+
+The manifest records clipping time, coefficient, total norm, and active rate
+from the slowest profile. The crossed cases answer four separate questions:
+
+- eager minus eager-no-clip: total clipping cost;
+- eager minus compiled: projection compilation benefit;
+- compiled minus compiled-no-clip: clipping cost after projection optimization;
+- compiled-no-clip minus LoRA+AdamW: remaining hook, staging, metric, projection,
+  and backward overhead.
+
+Use the following only after the local path is understood and optimized:
+
+```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
   scripts/benchmark_f_psilora_ddp_costs.py \
   --warmup-steps 50 \
@@ -64,10 +101,43 @@ Run the full-model matrix three times if the slowest-rank mean differs by more
 than 2% between two initial runs. Keep the seed, GPU set, clock policy, and
 software environment fixed.
 
-## Measured four-GPU results
+## Measured single-GPU result
+
+The one-GPU comparison shows approximately:
+
+| Case | Mean step | Relative to LoRA+AdamW |
+|---|---:|---:|
+| LoRA+AdamW | 0.69 s | 1.00x |
+| Diagonal F-PSILoRA, eager | 0.81 s | 1.17x |
+| Diagonal F-PSILoRA, compiled | 0.77 s | 1.11x |
+| Low-rank F-PSILoRA | 0.87 s | 1.26x |
+
+This falsifies DDP as the primary explanation. Compiling the projection recovers
+only about 40 ms. The remaining local costs sit outside the compiled function:
+
+1. Exact clipping forms 56 implicit dense gradients in fp32. With accumulation
+  4, factor batches can retain up to 16,384 rows per module.
+2. Hooks retain activation and grad-output factors until `optimizer.step()`.
+3. Each module stages bf16 factors to fp32 and computes diagonal metric
+  statistics before projection.
+4. Projection is dispatched independently for 56 modules; compilation covers
+  the two-factor solve but not the surrounding Python/staging/stat path.
+5. Standard autograd still computes LoRA parameter gradients even though the
+  optimizer update consumes hook factors instead.
+6. The low-rank metric additionally refreshes and recompresses metric factors.
+
+The crossed diagnostic matrix is required before assigning milliseconds to
+items 1-5 on one GPU. The four-GPU clipping trace strongly predicts clipping is
+large, but it is not a substitute for the matched local measurement.
+
+## Measured four-GPU result
 
 The first completed run used the target configuration, seed 0 for the full
-model and seed 1234 for the cost microbenchmark.
+model and seed 1234 for the cost microbenchmark. One of the four GPUs was also
+running another job. Therefore the wall-time and NCCL measurements below are
+provisional: one delayed rank stalls DDP peers, and peer waiting time can appear
+inside NCCL kernel durations. The trace summarizer itself is CPU-only and does
+not use the GPUs.
 
 | Case | Mean step | Tokens/s | Peak allocated |
 |---|---:|---:|---:|
@@ -78,7 +148,10 @@ model and seed 1234 for the cost microbenchmark.
 
 The diagonal F-PSILoRA gap to LoRA+AdamW is 200.06 ms/step. Disabling custom
 clipping recovers 69.32 ms, or 34.6% of that gap, and improves the diagonal
-method by 8.9%.
+method by 8.9%. This clipping conclusion is supported independently by a stable
+72.3 ms/step reference-minus-no-clip GEMM delta on every rank. Treat the
+remaining 130.74 ms gap as contaminated until the reference cases are rerun on
+four otherwise-idle GPUs.
 
 The clipping microbenchmark changes the diagnosis:
 
@@ -98,6 +171,10 @@ Collective measurements:
 - one versus two packed collectives differs by only 0.06 ms, so a whole-step
   packed buffer is not justified by runtime.
 
+The collective microbenchmark also shared the busy GPU, so rerun it on idle
+GPUs before using 16.27 ms as an implementation target. The launch-count result
+and tensor geometry remain valid; the absolute times do not.
+
 The ordinary LoRA gradient bucket all-reduce is only 0.13 ms median. Removing
 LoRA autograd gradients may still save backward GEMMs and memory, but its DDP
 communication is not an important part of the measured wall-time gap.
@@ -108,80 +185,99 @@ the source of the peak-memory gap. The low-rank result being about 77 MiB below
 the diagonal result also shows that these run-wide maxima do not isolate
 optimizer-state size; phase-specific memory measurements remain necessary.
 
-## Revised decision gates
+## Decision gates
 
-1. Summarize the existing CUDA traces before changing projection code. Attribute
-  the 130.74 ms no-clipping gap to CUDA GEMMs, NCCL, CPU launch gaps, and other
-  kernels.
-2. If eager projection is at least 10% of step time, implement the distributed
-  specialized diagonal projection before lower-value cleanup.
-3. If NCCL kernels or communication-induced gaps occupy at least 10 ms/step,
-  pipeline the existing same-shaped reductions. Treat 16.27 ms as the upper
-  bound from fully packed communication, not as an expected exact-path gain.
-4. Record the actual F-PSILoRA clip coefficient during representative training.
-  If it remains exactly 1.0, benchmark an explicitly configured no-clipping
-  recipe; do not silently remove clipping from the reference optimizer.
-5. Port the no-LoRA-autograd bridge only if the trace attributes meaningful
-  backward time to LoRA gradient formation, or as part of the peak-memory
-  work.
-6. Treat low-rank metric gathering separately. Its refresh-step behavior should
-  not drive changes to the diagonal path.
+1. Run the one-GPU crossed matrix and inspect `clip_active`, `clip_coef`, and
+  `clip_total_norm`. Do not infer clipping activity from timing alone.
+2. If clipping is inactive on every measured step, treat no-clipping as an
+  explicit recipe candidate and verify loss/quality across seeds. It is not a
+  general exact optimizer replacement because a future step could clip.
+3. If clipping is active, retain it for the exact-numerics path. One host
+  transfer removes only synchronization overhead; the 56 dense-gradient GEMMs
+  remain.
+4. Use compiled-no-clip minus LoRA+AdamW to quantify the local overhead not
+  explained by clipping or eager projection. Attribute it with the single-GPU
+  CUDA trace before modifying the optimizer.
+5. If surrounding per-module work dominates, widen the specialized diagonal
+  path to include staging, metric-stat calculation, metric transform, and
+  projection orchestration while preserving operation order.
+6. Measure exact Q/V input reuse and no-LoRA-autograd independently. Keep each
+  only if it improves wall time and preserves outputs, input gradients, factors,
+  clipping, and updates.
+7. Reduce retained-factor and staging lifetimes for peak memory, then remeasure
+  runtime. Handle DDP collectives only after the local path is competitive.
 
 ## Optimization order
 
-### 1. Attribute the remaining no-clipping gap
+### 1. Decompose clipping and projection locally
 
-Run `summarize_qwen_f_psilora_traces.py` on the existing rank-0 traces. Compare
-LoRA+AdamW, diagonal reference, and diagonal no-clipping cases using:
+Run the one-GPU crossed matrix and compare:
 
-- summed CUDA kernel time;
-- GEMM kernel time and count;
-- NCCL kernel time and count;
-- top CPU operators and visible launch gaps;
-- identical five-step trace windows and the same rank.
+- eager, eager-no-clip, compiled, and compiled-no-clip wall time;
+- clipping active rate and coefficient;
+- summed GEMM time and count;
+- top CUDA kernels and CPU operators;
+- peak allocated memory.
 
 Summed kernel durations may overlap and are not wall time. Use them to identify
 work classes, then validate any implementation with the 1,000-step wall-time
 benchmark.
 
-### 2. Add distributed specialized diagonal projection
+### 2. Widen the specialized diagonal local path
 
-The compiled diagonal implementation is currently disabled whenever a process
-group exists because it omits distributed reductions.
+The current compiled function covers only the two-factor diagonal projection.
+It does not cover factor preparation, diagonal-stat computation, metric EMA and
+transform, or per-module orchestration.
 
-- Split each alternating turn into a compiled local contraction/solve region
-  around the existing all-reduce.
-- Keep the same two reduced projected-factor tensors per module.
-- Compile dynamic tensor-valued learning-rate and proximal scalars as in the
-  single-GPU implementation.
-- Preserve local contraction ordering and collective tensor shapes.
+- Build a single specialized local function for diagonal metric, `beta1=0`,
+  normal momentum, and zero/one lookahead iteration.
+- Preserve the exact current contraction and update order.
+- Keep dynamic tensor-valued learning-rate and proximal scalars.
+- Avoid graph breaks and repeated Python dispatch around 56 module updates.
+- Benchmark eager, current compiled, and widened compiled variants separately.
 
-Do this first if the trace confirms that eager projection is the largest
-remaining exact-path cost.
+Do not fold clipping into this function until its policy is resolved because
+clipping requires a global norm across all modules.
 
-### 3. Pipeline existing collectives without changing their shapes
+### 3. Reuse identical Q/V input work
 
-Preserve the current 224 tensor reductions and their ordering initially. Use
-`async_op=True` and defer waits until each reduced tensor is consumed.
+Within each transformer layer, `q_proj` and `v_proj` normally consume the same
+hidden-state tensor. F-PSILoRA currently prepares that input and computes its
+diagonal statistic separately for both adapters.
 
-- Launch metric-stat reductions while staging or calculating later modules.
-- Pipeline first-turn projected-factor reductions across a bounded wave of
-  modules, wait, solve, then do the same for the second turn.
-- Keep a small wave size so communication overlap does not create a large
-  temporary-memory regression.
+- Detect shared storage, shape, stride, dtype, and packet boundaries.
+- Stage the input once and reuse the exact fp32 view for Q and V projection.
+- Compute the input diagonal statistic once, then apply the same value to both
+  separately owned metric states in the current module order.
+- Fall back to the existing path whenever identity checks fail.
 
-This retains current elementwise collective shapes and is safer numerically
-than coalescing tensors. Measure wave sizes 2, 4, and 8; select the smallest one
-within 2% of the best runtime. The fully packed microbenchmark indicates only
-an upper bound: 16.27 ms/step.
+This is an exact local optimization only if the staged values and state updates
+match bitwise. It may also reduce temporary allocation, but does not remove the
+retained hook-factor storage.
 
 Validation:
 
-- Compare reduced tensors and final parameters with the synchronous path.
-- Report peak allocated memory for each wave size.
-- Confirm from the CUDA trace that NCCL kernels overlap useful local work.
+- Verify Q/V input packet identity on Qwen with checkpointing enabled.
+- Compare metric state and final parameters bitwise against the current path.
+- Measure the isolated wall-time change.
 
-### 4. Reduce live staging memory
+### 4. Eliminate unused LoRA weight gradients
+
+The hook factors are authoritative for F-PSILoRA, but standard autograd still
+computes gradients for LoRA A and B. Reuse the existing no-grad LoRA module and
+autograd bridge behind an explicit synchronous option.
+
+This is a local backward-compute and memory optimization even on one GPU. Rank
+8 makes the arithmetic relatively small, so keep it only after an isolated
+benchmark confirms value.
+
+Validation:
+
+- Compare forward outputs and input gradients.
+- Compare captured factors, clipping telemetry, and final updates.
+- Require no fallback updates.
+
+### 5. Reduce retained-factor and staging memory
 
 Make the two global fp32 factor workspaces step-scoped while allowing the CUDA
 caching allocator to retain their blocks.
@@ -194,10 +290,10 @@ caching allocator to retain their blocks.
 - Do not call `torch.cuda.empty_cache()`.
 
 For 16,384 rows and width 1,536, releasing the two largest workspaces removes up
-to 192 MiB of live allocation between steps. With this four-GPU benchmark's
-single 8,192-row packet, the corresponding maximum pair is 96 MiB. This cannot
-by itself explain the measured 761 MiB peak gap, so add phase-specific allocated
-memory probes before claiming the full benefit.
+to 192 MiB of live allocation between steps. The larger target is hook-retained
+factor storage: accumulation 4 can retain two 8,192-row packets for each adapted
+module under the 16,384-row cap. Add phase-specific allocated-memory probes to
+separate retained factors from optimizer staging and projection temporaries.
 
 Validation:
 
@@ -205,30 +301,6 @@ Validation:
 - Assert that staging keys are absent after `step()`.
 - Record separate backward and optimizer peak allocated memory, not only the
   run-wide maximum.
-
-### 5. Eliminate unused LoRA autograd gradients
-
-The hook factors are authoritative for F-PSILoRA, but synchronous F-PSILoRA
-still computes LoRA parameter gradients and lets DDP reduce them.
-
-- Reuse the existing no-grad LoRA module and autograd bridge currently used by
-  the async family.
-- Add an explicit synchronous optimizer option rather than changing all runs at
-  once.
-- Preserve input-gradient propagation through the adapter and leave non-LoRA
-  gradients unchanged.
-
-This should reduce backward compute, LoRA `.grad` storage, and DDP bucket
-pressure. The measured all-reduce saving is only about 0.13 ms, so prioritize
-this after projection/communication work unless the CUDA trace shows meaningful
-LoRA-gradient GEMMs on the critical path.
-
-Validation:
-
-- Compare forward outputs, input gradients, hook factors, clipping values, and
-  final LoRA parameters against the ordinary autograd path.
-- Require no fallback updates and exact four-rank parameter parity.
-- Measure both wall time and peak allocated memory.
 
 ### 6. Improve low-rank metric gathering
 
@@ -239,6 +311,17 @@ preallocated exact-copy fallback for unequal row counts.
 This preserves gathered row order while avoiding simultaneous padded-list and
 concatenated allocations. It should reduce both refresh-step allocation and
 Python/NCCL launch overhead.
+
+### 7. Optimize DDP after the local path
+
+Only after single-GPU attribution and optimization:
+
+- pipeline same-shaped metric and projected-factor reductions with
+  `async_op=True`;
+- add a distributed specialized diagonal projection around the existing
+  collective boundaries;
+- treat packed reductions as a separate numerical variant because changed NCCL
+  message sizes can change reduction order.
 
 ## Later numerical changes
 
@@ -267,13 +350,13 @@ reference path.
 
 After steps 1-4:
 
-- diagonal F-PSILoRA should be within 10% of LoRA+AdamW wall time, or every
-  remaining gap must be attributed by a CUDA trace;
+- compiled diagonal F-PSILoRA should be within 5-10% of LoRA+AdamW on one GPU,
+  or every remaining local gap must be attributed by a CUDA trace;
 - no new host synchronization should occur per adapted module;
-- no unused LoRA gradient all-reduce should remain;
-- rank parameters and optimizer state must remain consistent.
+- outputs, input gradients, clipping, parameters, and optimizer state must
+  remain consistent.
 
-After steps 2, 5, and 6:
+After steps 3-6:
 
 - peak allocated memory must decrease without increasing median wall time by
   more than 2%;

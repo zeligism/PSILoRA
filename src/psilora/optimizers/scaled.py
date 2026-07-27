@@ -297,6 +297,10 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
     def _reset_runtime_stats(self) -> None:
         """Reset per-step runtime counters consumed by the profiler."""
         self._runtime_stats = {
+            "clip_time_s": 0.0,
+            "clip_coef": 1.0,
+            "clip_total_norm": 0.0,
+            "clip_active": 0,
             "metric_refresh": 0,
             "metric_skipped": 0,
             "metric_time_s": 0.0,
@@ -787,7 +791,12 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
 
         # Gradient clipping
         if max_grad_norm > 0.0:
+            clip_start = time.perf_counter()
             clip_coef = self.clip_grads_(max_grad_norm, use_metric=False, use_lora_norm=False)
+            self._runtime_stats["clip_time_s"] = float(time.perf_counter() - clip_start)
+            self._runtime_stats["clip_coef"] = float(clip_coef)
+            self._runtime_stats["clip_total_norm"] = float(self._last_clip_total_norm)
+            self._runtime_stats["clip_active"] = int(clip_coef < 1.0)
         perform_amortized = self._should_perform_amortized(group, step_val)
         use_preconditioner = self._should_use_preconditioner(group, step_val)
 

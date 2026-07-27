@@ -47,6 +47,15 @@ CASE_SPECS = {
         method="f_psilora_rf0",
         max_grad_norm=0.0,
     ),
+    "f_psilora_rf0_compiled_reference": DiagnosticCase(
+        name="f_psilora_rf0_compiled_reference",
+        method="f_psilora_rf0_compiled",
+    ),
+    "f_psilora_rf0_compiled_no_clip": DiagnosticCase(
+        name="f_psilora_rf0_compiled_no_clip",
+        method="f_psilora_rf0_compiled",
+        max_grad_norm=0.0,
+    ),
     "f_psilora_rfr_reference": DiagnosticCase(
         name="f_psilora_rfr_reference",
         method="f_psilora_rfr",
@@ -57,7 +66,7 @@ CASE_SPECS = {
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Run matched four-GPU Qwen diagnostics for F-PSILoRA wall time, "
+            "Run matched single- or multi-GPU Qwen diagnostics for F-PSILoRA wall time, "
             "CUDA traces, clipping cost, and peak memory."
         )
     )
@@ -84,8 +93,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     unknown = sorted(set(args.cases) - set(CASE_SPECS))
     if unknown:
         parser.error(f"unsupported cases: {', '.join(unknown)}")
-    if args.num_gpus < 2:
-        parser.error("--num-gpus must be at least 2 for DDP diagnostics")
+    if args.num_gpus < 1:
+        parser.error("--num-gpus must be positive")
     if args.warmup_steps < 1 or args.measured_steps < 1:
         parser.error("--warmup-steps and --measured-steps must be positive")
     if args.trace_steps < 0 or args.trace_steps > args.measured_steps:
@@ -160,6 +169,17 @@ def _load_case_summary(case: DiagnosticCase, case_dir: Path) -> dict[str, object
         for index, profile in enumerate(profiles)
     ]
     slowest_rank_record = max(rank_step_times, key=lambda record: record["mean_step_time_s"])
+    slowest_profile = next(
+        profile
+        for index, profile in enumerate(profiles)
+        if int(profile.get("rank", index)) == int(slowest_rank_record["rank"])
+    )
+    profile_metrics = slowest_profile.get("metrics", {})
+    clip_metrics = {
+        key: profile_metrics[key]
+        for key in ("clip_time_s", "clip_coef", "clip_total_norm", "clip_active")
+        if key in profile_metrics
+    }
     return {
         "case": case.name,
         "method": case.method,
@@ -172,6 +192,7 @@ def _load_case_summary(case: DiagnosticCase, case_dir: Path) -> dict[str, object
         "tokens_per_second": 0.0,
         "validation_loss": trainer_results.get("eval_loss"),
         "train_loss": trainer_results.get("train_loss"),
+        "clip_metrics": clip_metrics,
         "max_peak_allocated_bytes": max(
             int(profile["memory"]["max_cuda_peak_allocated_bytes"]) for profile in profiles
         ),
@@ -211,6 +232,8 @@ def _write_manifest(args: argparse.Namespace, case_summaries: list[dict[str, obj
             "clipping_cost_s": None,
             "clipping_speedup": None,
             "no_clip_validation_loss_delta": None,
+            "compiled_projection_cost_s": None,
+            "compiled_no_clip_cost_s": None,
         },
     }
     indexed = {str(case["case"]): case for case in case_summaries}
@@ -229,6 +252,19 @@ def _write_manifest(args: argparse.Namespace, case_summaries: list[dict[str, obj
             manifest["interpretation"]["no_clip_validation_loss_delta"] = (
                 float(no_clip_eval_loss) - float(reference_eval_loss)
             )
+
+    compiled_reference = indexed.get("f_psilora_rf0_compiled_reference")
+    compiled_no_clip = indexed.get("f_psilora_rf0_compiled_no_clip")
+    if reference is not None and compiled_reference is not None:
+        manifest["interpretation"]["compiled_projection_cost_s"] = (
+            float(reference["slowest_rank_mean_step_time_s"])
+            - float(compiled_reference["slowest_rank_mean_step_time_s"])
+        )
+    if compiled_reference is not None and compiled_no_clip is not None:
+        manifest["interpretation"]["compiled_no_clip_cost_s"] = (
+            float(compiled_reference["slowest_rank_mean_step_time_s"])
+            - float(compiled_no_clip["slowest_rank_mean_step_time_s"])
+        )
 
     args.output_root.mkdir(parents=True, exist_ok=True)
     (args.output_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

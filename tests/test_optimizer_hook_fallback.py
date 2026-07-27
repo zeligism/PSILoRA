@@ -244,6 +244,22 @@ def test_clip_grads_supports_mixed_cached_factor_dtypes() -> None:
     assert 0.0 < clip_coef <= 1.0
 
 
+def test_scaled_runtime_metrics_report_clipping_decision() -> None:
+    torch.manual_seed(19)
+    model, optimizer, _ = _build_scaled_optimizer()
+    optimizer.param_groups[0]["max_grad_norm"] = 0.05
+
+    loss = model(torch.randn(6, 4)).pow(2).mean().mul(100.0)
+    loss.backward()
+    optimizer.step()
+
+    metrics = optimizer.get_runtime_metrics()
+    assert metrics["clip_time_s"] >= 0.0
+    assert metrics["clip_total_norm"] > 0.05
+    assert 0.0 < metrics["clip_coef"] < 1.0
+    assert metrics["clip_active"] == 1
+
+
 def test_scaled_checkpoint_recompute_keeps_hook_factor_rows_aligned() -> None:
     from torch.utils.checkpoint import checkpoint
 
