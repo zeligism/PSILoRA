@@ -19,6 +19,7 @@ echo "CUDA_VISIBLE_DEVICES: $CUDA_VISIBLE_DEVICES"
 source activate oplora
 DATA_DIR="data" HF_HOME="~/.cache/huggingface" HF_DATASETS_CACHE="~/.cache/huggingface/datasets/" \
     python scripts/benchmark_qwen_resources.py \
+        --output-root "output/qwen_resource_comparison_1gpu" \
         --num-gpus 1 \
         --warmup-steps 50 \
         --measured-steps 1000 \

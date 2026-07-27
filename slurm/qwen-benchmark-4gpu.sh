@@ -18,6 +18,7 @@ nvidia-smi
 source activate oplora
 DATA_DIR="data" HF_HOME="~/.cache/huggingface" HF_DATASETS_CACHE="~/.cache/huggingface/datasets/" \
     python scripts/benchmark_qwen_resources.py \
+        --output-root "output/qwen_resource_comparison_4gpu" \
         --num-gpus 4 \
         --warmup-steps 50 \
         --measured-steps 1000 \
