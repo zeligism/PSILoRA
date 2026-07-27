@@ -8,7 +8,7 @@ cd "$ROOT_DIR"
 EXPERIMENT="${EXPERIMENT:-rebuttal_baselines_mnli}"
 MODEL_NAME="${MODEL_NAME:-roberta-base}"
 RANK="${RANK:-8}"
-EPOCHS="${EPOCHS:-3}"
+EPOCHS="${EPOCHS:-}"
 EVAL_STEPS="${EVAL_STEPS:-500}"
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-32}"
 EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-128}"
@@ -16,16 +16,15 @@ DRY_RUN="${DRY_RUN:-0}"
 
 read -r -a SEED_LIST <<< "${SEEDS:-0 1 2}"
 read -r -a METHOD_LIST <<< "${METHODS:-lora_one dora galore rplora_adamw}"
+read -r -a TASK_LIST <<< "${GLUE_TASKS:-mnli sst2 cola stsb qqp qnli}"
 EXTRA_ARGS=("$@")
 
 common_args=(
   python src/run_glue.py
   --model_name_or_path "$MODEL_NAME"
-  --task_name mnli
   --target_modules "query,value"
   --do_train
   --do_eval
-  --num_train_epochs "$EPOCHS"
   --per_device_train_batch_size "$TRAIN_BATCH_SIZE"
   --per_device_eval_batch_size "$EVAL_BATCH_SIZE"
   --max_seq_length 128
@@ -48,14 +47,33 @@ common_args=(
 )
 
 run_method() {
-  local method="$1"
-  local seed="$2"
+  local task="$1"
+  local method="$2"
+  local seed="$3"
+  local epochs
   local learning_rate
   local method_args
 
+  if [[ -n "$EPOCHS" ]]; then
+    epochs="$EPOCHS"
+  else
+    case "$task" in
+      mnli|qnli|sst2|qqp)
+        epochs=3
+        ;;
+      cola|stsb|rte|mrpc)
+        epochs=20
+        ;;
+      *)
+        echo "Unknown GLUE task: $task" >&2
+        return 2
+        ;;
+    esac
+  fi
+
   case "$method" in
     lora_one)
-      learning_rate="${LORA_ONE_LR:-2e-4}"
+      learning_rate="${LORA_ONE_LR:-5e-4}"
       method_args=(
         --adapter_method lora
         --adapter_optimizer lora_one
@@ -67,7 +85,7 @@ run_method() {
       )
       ;;
     dora)
-      learning_rate="${DORA_LR:-2e-4}"
+      learning_rate="${DORA_LR:-5e-4}"
       method_args=(
         --adapter_method dora
         --adapter_optimizer default
@@ -87,7 +105,7 @@ run_method() {
       )
       ;;
     rplora|rplora_adamw)
-      learning_rate="${RPLORA_ADAMW_LR:-${RPLORA_LR:-1e-4}}"
+      learning_rate="${RPLORA_ADAMW_LR:-${RPLORA_LR:-5e-4}}"
       method_args=(
         --optim adamw_torch
         --adapter_method lora
@@ -115,10 +133,12 @@ run_method() {
       ;;
   esac
 
-  local run_id="seed=${seed},task=mnli,method=${method},rank=${RANK},lr=${learning_rate}"
+  local run_id="seed=${seed},task=${task},method=${method},rank=${RANK},lr=${learning_rate}"
   local output_dir="output/${EXPERIMENT}/${run_id}"
   local command=(
     "${common_args[@]}"
+    --task_name "$task"
+    --num_train_epochs "$epochs"
     --learning_rate "$learning_rate"
     --seed "$seed"
     --output_dir "$output_dir"
@@ -128,7 +148,7 @@ run_method() {
   )
 
   if [[ "$DRY_RUN" == "1" ]]; then
-    printf 'RUN method=%s seed=%s: ' "$method" "$seed"
+    printf 'RUN task=%s method=%s seed=%s: ' "$task" "$method" "$seed"
     printf '%q ' "${command[@]}"
     printf '\n'
     return
@@ -147,8 +167,10 @@ run_method() {
   "${command[@]}"
 }
 
-for seed in "${SEED_LIST[@]}"; do
-  for method in "${METHOD_LIST[@]}"; do
-    run_method "$method" "$seed"
+for task in "${TASK_LIST[@]}"; do
+  for seed in "${SEED_LIST[@]}"; do
+    for method in "${METHOD_LIST[@]}"; do
+      run_method "$task" "$method" "$seed"
+    done
   done
 done
