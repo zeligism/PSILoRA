@@ -264,6 +264,36 @@ def test_bf16_output_clip_norm_matches_bf16_gemm_with_fp32_accumulation() -> Non
     assert actual == pytest.approx(expected_grad.square().sum().item(), rel=0.0, abs=0.0)
 
 
+def test_bf16_output_clip_norm_synchronizes_once_across_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(31)
+    model = nn.Sequential(
+        LoRALinear(in_features=4, out_features=3, rank=2, bias=False),
+        LoRALinear(in_features=3, out_features=2, rank=2, bias=False),
+    )
+    optimizer = PSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        max_grad_norm=0.05,
+        clip_norm_mode="bf16_output",
+    )
+    model(torch.randn(6, 4)).square().mean().backward()
+
+    original_item = torch.Tensor.item
+    item_calls = 0
+
+    def counted_item(tensor, *args, **kwargs):
+        nonlocal item_calls
+        item_calls += 1
+        return original_item(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "item", counted_item)
+    optimizer.clip_grads_(max_grad_norm=0.05)
+
+    assert item_calls == 1
+
+
 def test_clip_norm_mode_rejects_unknown_backend() -> None:
     model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
     with pytest.raises(ValueError, match="clip_norm_mode"):

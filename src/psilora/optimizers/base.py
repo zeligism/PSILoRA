@@ -116,7 +116,8 @@ class LoRAFactorBatch:
         metric_in: torch.Tensor | None = None,
         metric_out: torch.Tensor | None = None,
         clip_norm_mode: str = "fp32",
-    ) -> float:
+        return_tensor: bool = False,
+    ) -> float | torch.Tensor:
         if metric_in is not None and metric_out is not None:
             total = 0.0
             inv_metric_in = metric_in.pow(-1).view(1, -1)
@@ -142,7 +143,8 @@ class LoRAFactorBatch:
             grad_weight = next_grad_weight if grad_weight is None else grad_weight.add(next_grad_weight)
         if grad_weight is None:
             return 0.0
-        return grad_weight.to(dtype=torch.float32).square().sum().item()
+        norm_square = grad_weight.to(dtype=torch.float32).square().sum()
+        return norm_square if return_tensor else norm_square.item()
 
 
 class PSILoraOptimizerBase(optim.Optimizer):
@@ -591,6 +593,18 @@ class PSILoraOptimizerBase(optim.Optimizer):
     def clip_grads_(self, max_grad_norm, use_lora_norm=False, use_metric=False):
         total_norm_square = 0.0
         lora_total_norm_square = 0.0
+        group = self.param_groups[0]
+        clip_norm_mode = group.get("clip_norm_mode", "fp32")
+        use_device_local_norm = clip_norm_mode == "bf16_output" and not use_metric
+        device_total_norm_square = None
+
+        def accumulate_device_norm(norm_square: torch.Tensor) -> None:
+            nonlocal device_total_norm_square
+            norm_square = norm_square.to(dtype=torch.float32)
+            if device_total_norm_square is None:
+                device_total_norm_square = norm_square
+            else:
+                device_total_norm_square.add_(norm_square.to(device=device_total_norm_square.device))
 
         # Use ||S^T X||_F^2 = Tr((S^T X)^T S^T X) to avoid explicit BxB covariances.
         # Use ||S^T X||_KFAC^2 = Tr(( E[SS^T]^-p S^T X E[XX^T]^-p )^T E[SS^T]^-p S^T X E[XX^T]^-p)
@@ -609,7 +623,6 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 )
             if len(batch) == 0:
                 continue
-            group = self.param_groups[0]
             weight_in, weight_out = self.get_lora_weights(module)
             if use_metric:
                 assert group["metric_type"] == "diagonal"
@@ -623,21 +636,35 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 total_norm_square += batch.grad_norm_square(metric_in=metric_in, metric_out=metric_out)
             else:
                 # Hook caches can be mixed precision under AMP/autocast.
-                total_norm_square += batch.grad_norm_square(
-                    clip_norm_mode=group.get("clip_norm_mode", "fp32")
+                norm_square = batch.grad_norm_square(
+                    clip_norm_mode=clip_norm_mode,
+                    return_tensor=use_device_local_norm,
                 )
+                if torch.is_tensor(norm_square):
+                    accumulate_device_norm(norm_square)
+                else:
+                    total_norm_square += norm_square
 
-            if weight_in.grad is not None:
-                lora_total_norm_square += weight_in.grad.square().sum().item()
-            if weight_out.grad is not None:
-                lora_total_norm_square += weight_out.grad.square().sum().item()
+            if use_lora_norm:
+                if weight_in.grad is not None:
+                    lora_total_norm_square += weight_in.grad.square().sum().item()
+                if weight_out.grad is not None:
+                    lora_total_norm_square += weight_out.grad.square().sum().item()
             # Optional debug logging hook can be added here if needed.
             #     logger.info(f"[Clipping] step={group['step']:d} module={name}, input_cov={input_cov.mean():.3e}, grad_output_cov={grad_output_cov.mean():.3e}, norm={torch.sum(input_cov * grad_output_cov).sqrt().item():.3e}, total_norm={total_norm_square ** 0.5:.3e}")
         # Compute norm of other parameters as normal
         for name, param in self.other_parameters.items():
             if param.grad is not None:
-                total_norm_square += param.grad.square().sum().item()
-                lora_total_norm_square += param.grad.square().sum().item()
+                norm_square = param.grad.to(dtype=torch.float32).square().sum()
+                if use_device_local_norm:
+                    accumulate_device_norm(norm_square)
+                else:
+                    total_norm_square += norm_square.item()
+                if use_lora_norm:
+                    lora_total_norm_square += norm_square.item()
+
+        if device_total_norm_square is not None:
+            total_norm_square += float(device_total_norm_square.item())
 
         # Calculate clip scale
         total_norm = total_norm_square ** 0.5

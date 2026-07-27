@@ -233,7 +233,8 @@ def test_scaled_psilora_bf16_output_clip_norm_mode_is_wired() -> None:
 
     assert optimizer_cls is ScaledPSILoraOptimizer
     assert optimizer_kwargs["clip_norm_mode"] == "bf16_output"
-    assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
+    assert optimizer_kwargs["max_grad_norm"] == pytest.approx(1.0)
+    assert args.max_grad_norm == pytest.approx(0.0)
 
 
 def test_async_psilora_rejects_bf16_output_clip_norm_mode() -> None:
@@ -411,6 +412,31 @@ def test_optimizer_preconditioner_metrics_are_injected_into_hf_logs() -> None:
         "rplora_precondition_attempts": 8,
         "rplora_euclidean_fallbacks": 2,
         "rplora_euclidean_fallback_rate": 0.25,
+    }
+
+
+def test_bf16_output_local_grad_norm_is_injected_into_hf_logs() -> None:
+    class FakeOptimizer:
+        defaults = {"clip_norm_mode": "bf16_output"}
+        _last_clip_total_norm = 3.25
+
+    class FakeTrainer:
+        def __init__(self):
+            self.optimizer = SimpleNamespace(optimizer=FakeOptimizer())
+            self.logged = None
+
+        def log(self, logs):
+            self.logged = logs
+
+    trainer = FakeTrainer()
+    instrument_hf_trainer_with_optimizer_metrics(trainer)
+
+    trainer.log({"loss": 1.5})
+
+    assert trainer.logged == {
+        "loss": 1.5,
+        "grad_norm": 3.25,
+        "local_grad_norm": 3.25,
     }
 
 

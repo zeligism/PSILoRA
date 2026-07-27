@@ -47,7 +47,11 @@ def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger 
             adapter_config.psilora_variant,
             psilora_hparams,
         )
-        training_args.max_grad_norm = HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE
+        training_args.max_grad_norm = (
+            0.0
+            if psilora_hparams.clip_norm_mode == "bf16_output"
+            else HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE
+        )
 
     return optimizer_cls_and_kwargs
 
