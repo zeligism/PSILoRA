@@ -188,10 +188,16 @@ def method_specs(rank: int) -> dict[str, MethodSpec]:
         "f_psilora_rf0_compiled_no_grad": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_compile_projection", "--psilora_no_lora_autograd_grads", "true")),
         "f_psilora_rf0_no_grad": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_no_lora_autograd_grads", "true")),
         "f_psilora_rfr": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.95", "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", "1", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_precondition_frequency", "5")),
+<<<<<<< HEAD
         "f_psilora_rfr_no_grad": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.95", "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", "1", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_precondition_frequency", "5", "--psilora_no_lora_autograd_grads", "true")),
         "lora_one": MethodSpec("2e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_one", *lora, "--lora_one_init_batch_size", "1", "--lora_one_init_iters", "8", "--lora_one_gamma", "128", *adamw)),
         "dora": MethodSpec("2e-4", ("--adapter_method", "dora", "--adapter_optimizer", "default", *lora, *adamw)),
         "galore": MethodSpec("1e-5", ("--adapter_method", "full", "--adapter_optimizer", "galore", "--galore_rank", str(rank), "--galore_update_proj_gap", "200", "--galore_scale", "0.25", "--galore_proj_type", "std", *adamw)),
+=======
+        "lora_one": MethodSpec("5e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_one", *lora, "--lora_one_init_batch_size", "1", "--lora_one_init_iters", "8", "--lora_one_gamma", "128", *adamw)),
+        "dora": MethodSpec("5e-4", ("--adapter_method", "dora", "--adapter_optimizer", "default", *lora, *adamw)),
+        "galore": MethodSpec("1e-4", ("--adapter_method", "full", "--adapter_optimizer", "galore", "--galore_rank", str(rank), "--galore_update_proj_gap", "200", "--galore_scale", "0.25", "--galore_proj_type", "std", *adamw)),
+>>>>>>> 96036ff (Update adapter method parameters and logging in benchmark scripts)
     }
 
 
