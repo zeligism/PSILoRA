@@ -68,9 +68,23 @@ def test_qwen_method_specs_match_existing_experiment_configuration() -> None:
 
     for method in ("f_psilora_rf0", "f_psilora_rf0_compiled", "f_psilora_rfr"):
         method_args = " ".join(specs[method].args)
+        assert "--psilora_clip_norm_mode bf16_output" in method_args
         assert "--psilora_min_update_prox_reg 1e-6" in method_args
         assert "--psilora_min_momentum_prox_reg 1e-6" in method_args
         assert "--psilora_min_metric_prox_reg 1e-6" in method_args
+
+    for method in set(specs) - {"f_psilora_rf0", "f_psilora_rf0_compiled", "f_psilora_rfr"}:
+        assert "--psilora_clip_norm_mode" not in specs[method].args
+
+
+def test_historical_experiment_launchers_keep_reference_clipping_recipe() -> None:
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    for script_name in (
+        "run_compare_methods_glue_roberta.sh",
+        "run_compare_methods_wikitext_qwen_1_5b.sh",
+    ):
+        script = (scripts_dir / script_name).read_text(encoding="utf-8")
+        assert "psilora_clip_norm_mode" not in script
 
 
 def test_main_only_runs_experiments(monkeypatch, tmp_path) -> None:

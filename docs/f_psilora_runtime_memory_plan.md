@@ -371,6 +371,20 @@ about 2.56 ms. Recovering most of the 69.32 ms clipping cost requires changing
 or disabling the clipping computation. First record clip coefficients and
 compare training stability/quality under an explicit no-clipping recipe.
 
+The `bf16_output` clipping mode is the fast local alternative. It computes each
+implicit dense-gradient product with BF16 output, promotes each product to FP32,
+and accumulates all module and non-LoRA norm squares as device scalars. One
+device-to-host scalar read produces the per-device clipping coefficient; no
+gradient-norm collective is issued. In Hugging Face runs this mode sets the
+Trainer's `max_grad_norm` to zero so Accelerate does not calculate or reduce a
+second norm. The optimizer retains the requested clipping threshold and exports
+its manual device-local value as both `grad_norm` and `local_grad_norm`.
+
+This is a numerical and clipping-policy variant rather than the exact FP32
+reference: BF16 changes the implicit-gradient product, and different ranks may
+use different clipping coefficients when their local batches have different
+norms. Keep `fp32` for strict reference comparisons.
+
 Packed all-reduces use different message sizes, which can select a different
 NCCL reduction algorithm and change floating-point summation. Benchmark them as
 an explicitly separate numerical variant rather than silently replacing the

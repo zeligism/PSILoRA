@@ -40,6 +40,7 @@ def method_specs(rank: int) -> dict[str, MethodSpec]:
         "--optim", "sgd", "--momentum", "0.9", "--adapter_method", "lora",
         "--adapter_optimizer", "scaled_psilora", *lora, "--psilora_lookahead_iters", "0",
         "--psilora_beta1", "0.0",
+        "--psilora_clip_norm_mode", "bf16_output",
         "--psilora_update_prox_reg", "1e-5", "--psilora_momentum_prox_reg", "1e-5",
         "--psilora_metric_prox_reg", "1e-5", "--psilora_min_update_prox_reg", "1e-6",
         "--psilora_min_momentum_prox_reg", "1e-6", "--psilora_min_metric_prox_reg", "1e-6",
