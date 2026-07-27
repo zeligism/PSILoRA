@@ -34,6 +34,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         scale_prox_reg_with_lr: bool = True,
         start_turn: str = "in",
         max_grad_norm: float = 0.0,
+        clip_norm_mode: str = "fp32",
         sgd_args_for_other_parameters: dict | None = None,
         quartic_kernel: str = "none",  # "none", "scalar_quartic", "gram_quartic"
     ) -> None:
@@ -52,6 +53,8 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         assert resolved_prox_reg >= 0.0
         assert resolved_prox_reg_momentum >= 0.0
         assert min_momentum_prox_reg >= 0.0
+        if clip_norm_mode not in {"fp32", "bf16_output"}:
+            raise ValueError("`clip_norm_mode` must be 'fp32' or 'bf16_output'.")
 
         resolved_momentum_rank_multiplier = (
             rank_multiplier
@@ -73,6 +76,7 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
             scale_prox_reg_with_lr=scale_prox_reg_with_lr,
             start_turn=start_turn,
             max_grad_norm=max_grad_norm,
+            clip_norm_mode=clip_norm_mode,
             quartic_kernel=quartic_kernel,
             factor_accumulation=True,
         )

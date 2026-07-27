@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 
 from src.models import LoRALinear
+from src.psilora.optimizers.base import LoRAFactorBatch
 from src.psilora.optimizers import (
     AdamWWithLoRAPro,
     F3PSILoraOptimizer,
@@ -242,6 +243,35 @@ def test_clip_grads_supports_mixed_cached_factor_dtypes() -> None:
 
     clip_coef = optimizer.clip_grads_(max_grad_norm=0.05)
     assert 0.0 < clip_coef <= 1.0
+
+
+def test_bf16_output_clip_norm_matches_bf16_gemm_with_fp32_accumulation() -> None:
+    torch.manual_seed(29)
+    inputs = [torch.randn(5, 4), torch.randn(3, 4)]
+    grad_outputs = [torch.randn(5, 3), torch.randn(3, 3)]
+    batch = LoRAFactorBatch(inputs, grad_outputs)
+
+    expected_grad = sum(
+        (
+            grad_output.to(torch.bfloat16).T
+            @ input.to(torch.bfloat16)
+        ).to(torch.float32)
+        for input, grad_output in zip(inputs, grad_outputs)
+    )
+
+    actual = batch.grad_norm_square(clip_norm_mode="bf16_output")
+
+    assert actual == pytest.approx(expected_grad.square().sum().item(), rel=0.0, abs=0.0)
+
+
+def test_clip_norm_mode_rejects_unknown_backend() -> None:
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    with pytest.raises(ValueError, match="clip_norm_mode"):
+        PSILoraOptimizer(
+            model.parameters(),
+            model_context=model,
+            clip_norm_mode="unknown",
+        )
 
 
 def test_scaled_runtime_metrics_report_clipping_decision() -> None:

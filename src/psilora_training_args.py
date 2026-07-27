@@ -51,6 +51,7 @@ PSILORA_HPARAM_DEFAULTS = {
     "psilora_start_preconditioning_step": -1,
     "psilora_metric_comm_mode": "auto",
     "psilora_compile_projection": False,
+    "psilora_clip_norm_mode": "fp32",
 }
 
 SVDLORA_HPARAM_DEFAULTS = {
@@ -171,6 +172,7 @@ class ResolvedPSILoRAHyperparams:
     start_preconditioning_step: int
     metric_comm_mode: str
     compile_projection: bool
+    clip_norm_mode: str
     lora_pro_eps: float
 
 
@@ -308,6 +310,15 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
                 "psilora_compile_projection",
                 PSILORA_HPARAM_DEFAULTS["psilora_compile_projection"],
             )
+        ),
+        clip_norm_mode=_normalize_choice(
+            getattr(
+                training_args,
+                "psilora_clip_norm_mode",
+                PSILORA_HPARAM_DEFAULTS["psilora_clip_norm_mode"],
+            ),
+            field_name="psilora_clip_norm_mode",
+            choices=("fp32", "bf16_output"),
         ),
         lora_pro_eps=float(getattr(training_args, "lora_pro_eps", 1e-8)),
     )
@@ -648,6 +659,15 @@ def validate_adapter_flags(training_args):
         if psilora_hparams.lookahead_iters not in {0, 1}:
             raise ValueError("`--psilora_compile_projection` requires zero or one lookahead iteration.")
 
+    if (
+        psilora_hparams.clip_norm_mode != "fp32"
+        and adapter_config.optimizer not in {"psilora", "scaled_psilora"}
+    ):
+        raise ValueError(
+            "`--psilora_clip_norm_mode bf16_output` currently requires "
+            "`--adapter_optimizer psilora` or `scaled_psilora`."
+        )
+
     if adapter_config.method == "svdlora":
         if not (0.0 <= svdlora_hparams.singular_value_power <= 1.0):
             raise ValueError("`--svdlora_singular_value_power` must be between 0 and 1.")
@@ -883,6 +903,16 @@ class PSILoRATrainingArguments(TrainingArguments):
                 "Compile the single-process CUDA diagonal F-PSILoRA projection. "
                 "The first eligible step incurs compilation overhead."
             )
+        },
+    )
+    psilora_clip_norm_mode: str = field(
+        default=PSILORA_HPARAM_DEFAULTS["psilora_clip_norm_mode"],
+        metadata={
+            "help": (
+                "Clipping norm GEMM backend for synchronous PSI-LoRA: `fp32` is the reference; "
+                "`bf16_output` uses the faster BF16 tensor-core product before an FP32 norm reduction."
+            ),
+            "choices": ("fp32", "bf16_output"),
         },
     )
     lora_pro_eps: float = field(

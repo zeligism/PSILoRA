@@ -115,6 +115,7 @@ class LoRAFactorBatch:
         *,
         metric_in: torch.Tensor | None = None,
         metric_out: torch.Tensor | None = None,
+        clip_norm_mode: str = "fp32",
     ) -> float:
         if metric_in is not None and metric_out is not None:
             total = 0.0
@@ -126,13 +127,22 @@ class LoRAFactorBatch:
                 total += torch.sum(input_cov * grad_output_cov).item()
             return total
 
+        if clip_norm_mode not in {"fp32", "bf16_output"}:
+            raise ValueError(f"Unsupported clipping norm mode: {clip_norm_mode!r}.")
+
         grad_weight = None
         for input, grad_output in zip(self.inputs, self.grad_outputs):
-            next_grad_weight = grad_output.to(dtype=torch.float32).T @ input.to(dtype=torch.float32)
+            if clip_norm_mode == "bf16_output":
+                next_grad_weight = (
+                    grad_output.to(dtype=torch.bfloat16).T
+                    @ input.to(dtype=torch.bfloat16)
+                ).to(dtype=torch.float32)
+            else:
+                next_grad_weight = grad_output.to(dtype=torch.float32).T @ input.to(dtype=torch.float32)
             grad_weight = next_grad_weight if grad_weight is None else grad_weight.add(next_grad_weight)
         if grad_weight is None:
             return 0.0
-        return grad_weight.square().sum().item()
+        return grad_weight.to(dtype=torch.float32).square().sum().item()
 
 
 class PSILoraOptimizerBase(optim.Optimizer):
@@ -613,8 +623,9 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 total_norm_square += batch.grad_norm_square(metric_in=metric_in, metric_out=metric_out)
             else:
                 # Hook caches can be mixed precision under AMP/autocast.
-                # Compute clipping norm in fp32 for dtype-safe and stable scaling.
-                total_norm_square += batch.grad_norm_square()
+                total_norm_square += batch.grad_norm_square(
+                    clip_norm_mode=group.get("clip_norm_mode", "fp32")
+                )
 
             if weight_in.grad is not None:
                 lora_total_norm_square += weight_in.grad.square().sum().item()

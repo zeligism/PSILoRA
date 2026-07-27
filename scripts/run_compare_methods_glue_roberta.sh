@@ -187,6 +187,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --psilora_lookahead_iters "0" \
               --psilora_beta1 "0.0" \
               --psilora_beta2 "0.95" \
+              --psilora_clip_norm_mode bf16_output \
               --psilora_update_prox_reg "1e-5" \
               --psilora_momentum_prox_reg "1e-5" \
               --psilora_metric_prox_reg "1e-5" \
@@ -214,6 +215,7 @@ for seed in "${SEEDS_SHUFFLED[@]}"; do
               --psilora_lookahead_iters "0" \
               --psilora_beta1 "0.0" \
               --psilora_beta2 "0.99" \
+              --psilora_clip_norm_mode bf16_output \
               --psilora_update_prox_reg "1e-5" \
               --psilora_momentum_prox_reg "1e-5" \
               --psilora_metric_prox_reg "1e-5" \

@@ -199,6 +199,14 @@ def _build_precond_lora_optimizer(training_args, model, psilora_hparams):
 def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, psilora_hparams):
     if psilora_variant is None:
         raise ValueError("PSI-LoRA optimizer path requires a resolved PSI-LoRA adapter optimizer variant.")
+    if (
+        psilora_hparams.clip_norm_mode != "fp32"
+        and psilora_variant not in {"psilora", "scaled_psilora"}
+    ):
+        raise ValueError(
+            "`psilora_clip_norm_mode='bf16_output'` currently requires "
+            "`adapter_optimizer='psilora'` or `'scaled_psilora'`."
+        )
 
     optimizer_cls = {
         "psilora": PSILoraOptimizer,
@@ -251,6 +259,9 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         "momentum_rank_multiplier": psilora_hparams.momentum_rank_multiplier,
         "scale_prox_reg_with_lr": psilora_hparams.scale_prox_reg_with_lr,
     }
+
+    if psilora_variant in {"psilora", "scaled_psilora"}:
+        optimizer_kwargs["clip_norm_mode"] = psilora_hparams.clip_norm_mode
 
     if psilora_variant in {"psilora", "psilora_async"}:
         optimizer_kwargs["sgd_args_for_other_parameters"] = {

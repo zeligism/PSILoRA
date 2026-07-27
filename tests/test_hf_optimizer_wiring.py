@@ -57,6 +57,7 @@ def _make_training_args(**overrides):
         psilora_lowrank_power_mode="additive",
         psilora_metric_power=0.5,
         psilora_compile_projection=False,
+        psilora_clip_norm_mode="fp32",
         psilora_rank_multiplier=1.0,
         psilora_momentum_rank_multiplier=None,
         psilora_metric_rank_multiplier=None,
@@ -214,6 +215,37 @@ def test_scaled_psilora_kwargs_use_params_and_model_context() -> None:
     assert optimizer_kwargs["scale_prox_reg_with_lr"] is True
     assert optimizer_kwargs["scaled_momentum_mode"] == "normal"
     assert optimizer_kwargs["compile_projection"] is False
+    assert optimizer_kwargs["clip_norm_mode"] == "fp32"
+
+
+def test_scaled_psilora_bf16_output_clip_norm_mode_is_wired() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="scaled_psilora",
+        optim="sgd",
+        psilora_clip_norm_mode="bf16_output",
+    )
+
+    optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(
+        args,
+        torch.nn.Linear(4, 3),
+    )
+
+    assert optimizer_cls is ScaledPSILoraOptimizer
+    assert optimizer_kwargs["clip_norm_mode"] == "bf16_output"
+    assert args.max_grad_norm == pytest.approx(HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE)
+
+
+def test_async_psilora_rejects_bf16_output_clip_norm_mode() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="scaled_psilora_async",
+        optim="sgd",
+        psilora_clip_norm_mode="bf16_output",
+    )
+
+    with pytest.raises(ValueError, match="currently requires"):
+        build_hf_optimizer_cls_and_kwargs(args, torch.nn.Linear(4, 3))
 
 
 def test_scaled_psilora_compile_projection_option_is_wired() -> None:

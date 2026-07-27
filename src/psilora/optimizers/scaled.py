@@ -55,6 +55,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         betas: float = (0.9, 0.999),
         damping: float = 0.1,
         max_grad_norm: float = 0.0,
+        clip_norm_mode: str = "fp32",
         metric_type: str = "lowrank",
         lowrank_diag_scale: float = 1.0,
         lowrank_power_mode: str = "additive",
@@ -116,6 +117,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         assert start_preconditioning_step >= -1
         assert metric_comm_mode in {"auto", "all_reduce", "reduce_scatter"}
         assert num_tolerated_failed_metric_refreshes >= 0
+        if clip_norm_mode not in {"fp32", "bf16_output"}:
+            raise ValueError("`clip_norm_mode` must be 'fp32' or 'bf16_output'.")
         if compile_projection:
             if metric_type != "diagonal":
                 raise ValueError("Compiled scaled PSI-LoRA projection requires `metric_type='diagonal'`.")
@@ -165,6 +168,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             betas=betas,
             damping=damping,
             max_grad_norm=max_grad_norm,
+            clip_norm_mode=clip_norm_mode,
             metric_type=metric_type,
             lowrank_diag_scale=lowrank_diag_scale,
             lowrank_power_mode=lowrank_power_mode,
