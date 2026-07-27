@@ -7,7 +7,7 @@
 #SBATCH --gres=gpu:4
 #SBATCH --exclude=gpu-05,gpu-51,gpu-56
 #SBATCH --time=24:00:00
-#SBATCH --job-name=qwen-1.5b-benchmark
+#SBATCH --job-name=qwen-1.5b-benchmark-4gpu
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
 
