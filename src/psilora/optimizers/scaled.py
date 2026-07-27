@@ -77,6 +77,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         metric_comm_mode: str = "auto",
         compile_projection: bool = False,
         num_tolerated_failed_metric_refreshes: int = 3,
+        no_lora_autograd_grads: bool = False,
     ) -> None:
         """Initialize scaled PSI-LoRA with metric/precondition and momentum settings."""
         resolved_prox_reg = resolve_prox_reg(
@@ -203,6 +204,45 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         self._compiled_projection_scalar_values: tuple[float, float] | None = None
         self._reset_runtime_stats()
         self._metric_refresh_failures = 0
+        self._no_lora_autograd_grads = bool(no_lora_autograd_grads)
+        if self._no_lora_autograd_grads:
+            self._configure_no_lora_autograd_path()
+
+    def _configure_no_lora_autograd_path(self) -> None:
+        for name, module in self.lora_modules.items():
+            enable_bridge = getattr(module, "enable_no_lora_autograd_bridge", None)
+            clear_bridge_grad = getattr(module, "clear_no_lora_autograd_bridge_grad", None)
+            if not callable(enable_bridge) or not callable(clear_bridge_grad):
+                raise RuntimeError(
+                    f"{self.__class__.__name__} with `no_lora_autograd_grads=True` requires "
+                    f"custom no-grad LoRA modules. Module '{name}' ({module.__class__.__name__}) "
+                    "is missing `enable_no_lora_autograd_bridge`/`clear_no_lora_autograd_bridge_grad`."
+                )
+            weight_in, weight_out = self.get_lora_weights(module)
+            weight_in.requires_grad_(False)
+            weight_out.requires_grad_(False)
+            lora_B = getattr(module, "lora_B", None)
+            if isinstance(lora_B, dict):
+                lora_B_modules = list(lora_B.values())
+            elif hasattr(lora_B, "values") and not torch.is_tensor(lora_B):
+                lora_B_modules = list(lora_B.values())
+            elif isinstance(lora_B, torch.nn.Module):
+                lora_B_modules = [lora_B]
+            else:
+                lora_B_modules = []
+            for lora_B_module in lora_B_modules:
+                bias = getattr(lora_B_module, "bias", None)
+                if bias is not None:
+                    bias.requires_grad_(False)
+            enable_bridge(True)
+
+    def _clear_no_lora_autograd_bridge_grads(self) -> None:
+        if not self._no_lora_autograd_grads:
+            return
+        for module in self.lora_modules.values():
+            clear_bridge_grad = getattr(module, "clear_no_lora_autograd_bridge_grad", None)
+            if callable(clear_bridge_grad):
+                clear_bridge_grad()
 
     def _tensor_workspace(self) -> TensorWorkspace:
         """Build a lightweight workspace view over reusable scratch buffers."""
@@ -780,41 +820,44 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
     @torch.no_grad()
     def step(self, closure=None):
         """Run one optimizer step: clip, update LoRA modules, then update non-LoRA params."""
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
+        try:
+            loss = None
+            if closure is not None:
+                with torch.enable_grad():
+                    loss = closure()
 
-        group = self.param_groups[0]
-        lr = group["lr"]
-        group["step"] = group.get("step", 0) + 1
-        step_val = int(group["step"])
-        max_grad_norm = group["max_grad_norm"]
-        clip_coef = 1.0
-        self._reset_runtime_stats()
+            group = self.param_groups[0]
+            lr = group["lr"]
+            group["step"] = group.get("step", 0) + 1
+            step_val = int(group["step"])
+            max_grad_norm = group["max_grad_norm"]
+            clip_coef = 1.0
+            self._reset_runtime_stats()
 
-        # Gradient clipping
-        if max_grad_norm > 0.0:
-            clip_start = time.perf_counter()
-            clip_coef = self.clip_grads_(max_grad_norm, use_metric=False, use_lora_norm=False)
-            self._runtime_stats["clip_time_s"] = float(time.perf_counter() - clip_start)
-            self._runtime_stats["clip_coef"] = float(clip_coef)
-            self._runtime_stats["clip_total_norm"] = float(self._last_clip_total_norm)
-            self._runtime_stats["clip_active"] = int(clip_coef < 1.0)
-        perform_amortized = self._should_perform_amortized(group, step_val)
-        use_preconditioner = self._should_use_preconditioner(group, step_val)
+            # Gradient clipping
+            if max_grad_norm > 0.0:
+                clip_start = time.perf_counter()
+                clip_coef = self.clip_grads_(max_grad_norm, use_metric=False, use_lora_norm=False)
+                self._runtime_stats["clip_time_s"] = float(time.perf_counter() - clip_start)
+                self._runtime_stats["clip_coef"] = float(clip_coef)
+                self._runtime_stats["clip_total_norm"] = float(self._last_clip_total_norm)
+                self._runtime_stats["clip_active"] = int(clip_coef < 1.0)
+            perform_amortized = self._should_perform_amortized(group, step_val)
+            use_preconditioner = self._should_use_preconditioner(group, step_val)
 
-        self._step_lora_modules(
-            lr_step=lr,
-            clip_coef=clip_coef,
-            step_val=step_val,
-            perform_amortized=perform_amortized,
-            use_preconditioner=use_preconditioner,
-        )
+            self._step_lora_modules(
+                lr_step=lr,
+                clip_coef=clip_coef,
+                step_val=step_val,
+                perform_amortized=perform_amortized,
+                use_preconditioner=use_preconditioner,
+            )
 
-        self._apply_other_parameter_updates(group=group)
+            self._apply_other_parameter_updates(group=group)
 
-        return loss
+            return loss
+        finally:
+            self._clear_no_lora_autograd_bridge_grads()
 
     def _accumulate_raw_metric_stats(
         self,

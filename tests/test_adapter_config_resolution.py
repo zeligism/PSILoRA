@@ -366,6 +366,17 @@ def test_validate_adapter_flags_enforces_f3_psilora_fixed_interface() -> None:
             )
         )
 
+
+def test_sync_no_grad_flag_requires_scaled_psilora() -> None:
+    with pytest.raises(ValueError, match="psilora_no_lora_autograd_grads"):
+        validate_adapter_flags(
+            _make_training_args(
+                adapter_method="lora",
+                adapter_optimizer="psilora",
+                psilora_no_lora_autograd_grads=True,
+            )
+        )
+
     with pytest.raises(ValueError, match="psilora_rank_multiplier"):
         validate_adapter_flags(
             _make_training_args(

@@ -667,6 +667,14 @@ def validate_adapter_flags(training_args):
             "`--psilora_clip_norm_mode bf16_output` currently requires "
             "`--adapter_optimizer psilora` or `scaled_psilora`."
         )
+    if (
+        bool(getattr(training_args, "psilora_no_lora_autograd_grads", False))
+        and adapter_config.optimizer != "scaled_psilora"
+    ):
+        raise ValueError(
+            "`--psilora_no_lora_autograd_grads true` requires "
+            "`--adapter_optimizer scaled_psilora`."
+        )
 
     if adapter_config.method == "svdlora":
         if not (0.0 <= svdlora_hparams.singular_value_power <= 1.0):
@@ -871,6 +879,15 @@ class PSILoRATrainingArguments(TrainingArguments):
             "help": (
                 "Enable async PSI-LoRA custom-module no-parameter-grad path. "
                 "When enabled, async optimizers require custom LoRA modules with no-grad bridge support."
+            )
+        },
+    )
+    psilora_no_lora_autograd_grads: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Disable LoRA parameter-gradient materialization for synchronous scaled PSI-LoRA. "
+                "Requires bridge-capable custom LoRA modules."
             )
         },
     )

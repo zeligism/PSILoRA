@@ -1973,6 +1973,66 @@ def test_psilora_async_matches_sync_reference_on_fixed_seed() -> None:
     assert (delta_out / ref_out).item() < 0.2 or delta_out.item() < 5e-3
 
 
+def test_scaled_sync_no_grad_matches_standard_hook_update() -> None:
+    torch.manual_seed(39)
+    baseline = LoRALinear(in_features=6, out_features=5, rank=3, bias=False)
+    model_reference = _clone_lora_linear(baseline)
+    model_no_grad = _clone_lora_linear(baseline)
+    common_kwargs = dict(
+        lr=0.03,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.0, 0.95),
+        damping=0.1,
+        metric_type="diagonal",
+        kfac_metric=True,
+        metric_power=0.5,
+        max_grad_norm=0.2,
+        clip_norm_mode="bf16_output",
+    )
+    optimizer_reference = ScaledPSILoraOptimizer(
+        model_reference.parameters(),
+        model_context=model_reference,
+        **common_kwargs,
+    )
+    optimizer_no_grad = ScaledPSILoraOptimizer(
+        model_no_grad.parameters(),
+        model_context=model_no_grad,
+        no_lora_autograd_grads=True,
+        **common_kwargs,
+    )
+    inputs_reference = torch.randn(8, 6, requires_grad=True)
+    inputs_no_grad = inputs_reference.detach().clone().requires_grad_(True)
+    targets = torch.randn(8, 5)
+
+    outputs_reference = model_reference(inputs_reference)
+    outputs_no_grad = model_no_grad(inputs_no_grad)
+    assert torch.equal(outputs_reference, outputs_no_grad)
+    torch.nn.functional.mse_loss(outputs_reference, targets).backward()
+    torch.nn.functional.mse_loss(outputs_no_grad, targets).backward()
+
+    reference_key = getattr(model_reference, PSILORA_MODULE_KEY)
+    no_grad_key = getattr(model_no_grad, PSILORA_MODULE_KEY)
+    assert model_reference.lora_A.grad is not None
+    assert model_reference.lora_B.grad is not None
+    assert model_no_grad.lora_A.grad is None
+    assert model_no_grad.lora_B.grad is None
+    assert torch.equal(inputs_reference.grad, inputs_no_grad.grad)
+    assert torch.equal(optimizer_reference.inputs[reference_key], optimizer_no_grad.inputs[no_grad_key])
+    assert torch.equal(
+        optimizer_reference.grad_outputs[reference_key],
+        optimizer_no_grad.grad_outputs[no_grad_key],
+    )
+
+    optimizer_reference.step()
+    optimizer_no_grad.step()
+
+    assert torch.equal(model_reference.lora_A, model_no_grad.lora_A)
+    assert torch.equal(model_reference.lora_B, model_no_grad.lora_B)
+    assert optimizer_reference._last_clip_total_norm == optimizer_no_grad._last_clip_total_norm
+    assert optimizer_reference._last_clip_coef == optimizer_no_grad._last_clip_coef
+
+
 def test_scaled_psilora_async_matches_sync_reference_on_fixed_seed() -> None:
     torch.manual_seed(44)
     baseline = LoRALinear(in_features=6, out_features=5, rank=3, bias=False)

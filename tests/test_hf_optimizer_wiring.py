@@ -63,6 +63,7 @@ def _make_training_args(**overrides):
         psilora_metric_rank_multiplier=None,
         psilora_scale_prox_reg_with_lr=True,
         psilora_async_no_lora_autograd_grads=True,
+        psilora_no_lora_autograd_grads=False,
         scaled_psilora_momentum_mode="normal",
         lora_pro_eps=1e-8,
         learning_rate_for_non_lora=5e-5,
@@ -235,6 +236,23 @@ def test_scaled_psilora_bf16_output_clip_norm_mode_is_wired() -> None:
     assert optimizer_kwargs["clip_norm_mode"] == "bf16_output"
     assert optimizer_kwargs["max_grad_norm"] == pytest.approx(1.0)
     assert args.max_grad_norm == pytest.approx(0.0)
+
+
+def test_scaled_psilora_sync_no_grad_mode_is_wired() -> None:
+    args = _make_training_args(
+        adapter_method="lora",
+        adapter_optimizer="scaled_psilora",
+        optim="sgd",
+        psilora_no_lora_autograd_grads=True,
+    )
+
+    optimizer_cls, optimizer_kwargs = build_hf_optimizer_cls_and_kwargs(
+        args,
+        torch.nn.Linear(4, 3),
+    )
+
+    assert optimizer_cls is ScaledPSILoraOptimizer
+    assert optimizer_kwargs["no_lora_autograd_grads"] is True
 
 
 def test_async_psilora_rejects_bf16_output_clip_norm_mode() -> None:

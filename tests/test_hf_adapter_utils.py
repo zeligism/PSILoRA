@@ -125,6 +125,32 @@ def test_wrap_hf_model_does_not_register_async_no_grad_custom_module_when_flag_d
     assert torch.nn.Linear not in custom_modules
 
 
+def test_wrap_hf_model_registers_sync_scaled_no_grad_custom_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict = {}
+
+    def fake_get_peft_model(model, peft_config):
+        custom_modules = getattr(peft_config, "_custom_modules", None) or {}
+        captured["custom_modules"] = dict(custom_modules)
+        return _WrappedPeftModel(model)
+
+    monkeypatch.setattr("hf_adapter_utils.get_peft_model", fake_get_peft_model)
+    args = _make_training_args(
+        adapter_optimizer="scaled_psilora",
+        psilora_no_lora_autograd_grads=True,
+    )
+
+    wrap_hf_model_with_lora(
+        torch.nn.Linear(4, 3),
+        args,
+        task_type="SEQ_CLS",
+        log=logging.getLogger(__name__),
+    )
+
+    assert captured["custom_modules"][torch.nn.Linear] is AsyncNoGradLoRALinear
+
+
 def test_wrap_hf_model_enables_native_dora_parameterization() -> None:
     args = _make_training_args(
         adapter_method="dora",

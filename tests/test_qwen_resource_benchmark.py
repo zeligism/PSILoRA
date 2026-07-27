@@ -14,7 +14,7 @@ def test_resource_matrix_has_all_rebuttal_methods_with_matched_budget(tmp_path) 
     args = parse_args(["--output-root", str(tmp_path), "--dry-run"])
     adamw_methods = {"lora_adamw", "rplora_adamw", "lora_pro", "rsvdlora", "lora_one", "dora", "galore"}
 
-    assert len(DEFAULT_METHODS) == 10
+    assert len(DEFAULT_METHODS) == 12
     for method in DEFAULT_METHODS:
         command = build_command(args, method, tmp_path / method)
         command_text = " ".join(command)
@@ -59,6 +59,12 @@ def test_qwen_method_specs_match_existing_experiment_configuration() -> None:
     assert "--psilora_momentum_rank_multiplier 1e-10" in compiled_diagonal
     assert "--psilora_compile_projection" in compiled_diagonal
 
+    no_grad_diagonal = " ".join(specs["f_psilora_rf0_no_grad"].args)
+    assert "--psilora_beta2 0.99" in no_grad_diagonal
+    assert "--psilora_metric_type diagonal" in no_grad_diagonal
+    assert "--psilora_compile_projection" not in no_grad_diagonal
+    assert "--psilora_no_lora_autograd_grads true" in no_grad_diagonal
+
     lowrank = " ".join(specs["f_psilora_rfr"].args)
     assert "--psilora_beta2 0.95" in lowrank
     assert "--psilora_metric_type lowrank" in lowrank
@@ -66,18 +72,33 @@ def test_qwen_method_specs_match_existing_experiment_configuration() -> None:
     assert "--psilora_momentum_rank_multiplier 1e-10" in lowrank
     assert "--psilora_precondition_frequency 5" in lowrank
 
-    for method in ("f_psilora_rf0", "f_psilora_rf0_compiled", "f_psilora_rfr"):
+    no_grad_lowrank = " ".join(specs["f_psilora_rfr_no_grad"].args)
+    assert "--psilora_beta2 0.95" in no_grad_lowrank
+    assert "--psilora_metric_type lowrank" in no_grad_lowrank
+    assert "--psilora_metric_rank_multiplier 1" in no_grad_lowrank
+    assert "--psilora_momentum_rank_multiplier 1e-10" in no_grad_lowrank
+    assert "--psilora_precondition_frequency 5" in no_grad_lowrank
+    assert "--psilora_no_lora_autograd_grads true" in no_grad_lowrank
+
+    fast_f_psilora_methods = {
+        "f_psilora_rf0",
+        "f_psilora_rf0_compiled",
+        "f_psilora_rf0_no_grad",
+        "f_psilora_rfr",
+        "f_psilora_rfr_no_grad",
+    }
+    for method in fast_f_psilora_methods:
         method_args = " ".join(specs[method].args)
         assert "--psilora_clip_norm_mode bf16_output" in method_args
         assert "--psilora_min_update_prox_reg 1e-6" in method_args
         assert "--psilora_min_momentum_prox_reg 1e-6" in method_args
         assert "--psilora_min_metric_prox_reg 1e-6" in method_args
 
-    for method in set(specs) - {"f_psilora_rf0", "f_psilora_rf0_compiled", "f_psilora_rfr"}:
+    for method in set(specs) - fast_f_psilora_methods:
         assert "--psilora_clip_norm_mode" not in specs[method].args
 
 
-def test_historical_experiment_launchers_keep_reference_clipping_recipe() -> None:
+def test_historical_experiment_launchers_keep_reference_f_psilora_recipe() -> None:
     scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
     for script_name in (
         "run_compare_methods_glue_roberta.sh",
@@ -85,6 +106,7 @@ def test_historical_experiment_launchers_keep_reference_clipping_recipe() -> Non
     ):
         script = (scripts_dir / script_name).read_text(encoding="utf-8")
         assert "psilora_clip_norm_mode" not in script
+        assert "psilora_no_lora_autograd_grads" not in script
 
 
 def test_main_only_runs_experiments(monkeypatch, tmp_path) -> None:
@@ -155,6 +177,7 @@ def test_notebook_discovers_and_aggregates_completed_runs(monkeypatch, tmp_path)
     for cell in code_cells[:2]:
         exec(compile("\n".join(cell["source"]), str(notebook_path), "exec"), namespace)
 
+    assert "f_psilora_rf0_no_grad" in namespace["METHOD_LABELS"]
     row = namespace["results"].iloc[0]
     assert row["validation_loss"] == 2.5
     assert row["peak_allocated_gpu_bytes"] == 200

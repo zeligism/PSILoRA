@@ -320,6 +320,35 @@ def test_scaled_runtime_metrics_report_clipping_decision() -> None:
     assert metrics["clip_active"] == 1
 
 
+@pytest.mark.parametrize("metric_type", ["diagonal", "lowrank"])
+def test_scaled_sync_no_grad_mode_updates_from_hook_factors(metric_type: str) -> None:
+    torch.manual_seed(37)
+    model = LoRALinear(in_features=4, out_features=3, rank=2, bias=False)
+    optimizer = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.1,
+        lookahead_iters=0,
+        prox_reg=1e-2,
+        betas=(0.0, 0.99),
+        damping=1e-5,
+        metric_type=metric_type,
+        kfac_metric=True,
+        metric_power=0.5,
+        no_lora_autograd_grads=True,
+    )
+    before_in = model.lora_A.detach().clone()
+    before_out = model.lora_B.detach().clone()
+
+    model(torch.randn(6, 4)).square().mean().backward()
+
+    assert model.lora_A.grad is None
+    assert model.lora_B.grad is None
+    optimizer.step()
+    assert optimizer.fallback_step_count == 0
+    assert not torch.equal(model.lora_A, before_in) or not torch.equal(model.lora_B, before_out)
+
+
 def test_scaled_checkpoint_recompute_keeps_hook_factor_rows_aligned() -> None:
     from torch.utils.checkpoint import checkpoint
 

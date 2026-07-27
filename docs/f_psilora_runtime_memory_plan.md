@@ -297,15 +297,36 @@ The hook factors are authoritative for F-PSILoRA, but standard autograd still
 computes gradients for LoRA A and B. Reuse the existing no-grad LoRA module and
 autograd bridge behind an explicit synchronous option.
 
+Implemented as `--psilora_no_lora_autograd_grads true` for synchronous
+`scaled_psilora`. The option freezes LoRA A/B only from autograd, preserves the
+bridge needed for backward hooks and input gradients, and continues to update
+LoRA parameters from captured factors in the optimizer. The default remains
+`false`.
+
 This is a local backward-compute and memory optimization even on one GPU. Rank
 8 makes the arithmetic relatively small, so keep it only after an isolated
 benchmark confirms value.
 
+Only the dedicated Qwen resource benchmark enables it, as the separate
+`f_psilora_rf0_no_grad` method. Historical GLUE and WikiText launchers retain
+the reference path. Compare it directly with RF0 using seed 0 and the benchmark
+configuration above:
+
+```bash
+python scripts/benchmark_qwen_resources.py \
+  --methods f_psilora_rf0 f_psilora_rf0_no_grad \
+  --seed 0 --warmup-steps 50 --measured-steps 1000
+```
+
 Validation:
 
-- Compare forward outputs and input gradients.
-- Compare captured factors, clipping telemetry, and final updates.
-- Require no fallback updates.
+- Forward outputs and input gradients match the ordinary synchronous path.
+- Captured factors, clipping telemetry, and final parameter updates match.
+- LoRA A/B gradients remain absent and no fallback update is used.
+- The broader optimizer/HF/benchmark/distributed suite passes 203 tests.
+
+End-to-end Qwen runtime and peak-memory gains remain unmeasured; retain this as
+an experimental benchmark variant until that comparison completes.
 
 ### 5. Reduce retained-factor and staging memory
 

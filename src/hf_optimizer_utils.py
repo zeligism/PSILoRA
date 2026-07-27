@@ -311,6 +311,9 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         )
         if psilora_variant == "scaled_psilora":
             optimizer_kwargs["compile_projection"] = psilora_hparams.compile_projection
+            optimizer_kwargs["no_lora_autograd_grads"] = bool(
+                getattr(training_args, "psilora_no_lora_autograd_grads", False)
+            )
     return optimizer_cls, optimizer_kwargs
 
 
