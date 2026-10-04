@@ -41,6 +41,11 @@ def safe_inv(matrix, eps=1e-8):
 
 
 def _solve(A: torch.Tensor, B: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Checked general solve; status inspection synchronizes CUDA with the host.
+
+    Use ``_solve_spd`` for fresh regularized PSD Grams in optimizer hot paths.
+    Keep this fallback for callers that cannot guarantee positive definiteness.
+    """
     n = A.shape[-1]
     I = torch.eye(n).to(A)
     L, info = torch.linalg.cholesky_ex(A + I.mul(eps))
@@ -408,7 +413,6 @@ def precond_lora_grad_(
     return attempts, failures
 
 
-# @torch.jit.script
 def low_rank_sum(
     factors: list[tuple[torch.Tensor, torch.Tensor]],
     coefficients: list[float],
@@ -421,6 +425,59 @@ def low_rank_sum(
     is_prox: bool = True,
     normalize_coefficients: bool = False,
     output_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recompress factors with one combined CUDA Cholesky-status check.
+
+    Success follows the same arithmetic as the checked solver. Failure replays
+    with the original per-solve LU fallback, including its exception behavior.
+    Do not discard status: FP32 roundoff can defeat mathematical PSD guarantees.
+    Optional ``tol`` early-stop checks retain their original host reads.
+    """
+    assert len(factors) >= 2, "factors must be a list of at least two tuples"
+    assert len(factors) == len(coefficients), "coefficients must match the number of factors"
+    kwargs = dict(
+        start_turn=start_turn, num_iters=num_iters, prox_reg=prox_reg,
+        prox_reg_in=prox_reg_in, prox_reg_out=prox_reg_out, tol=tol,
+        is_prox=is_prox, normalize_coefficients=normalize_coefficients,
+        output_dtype=output_dtype,
+    )
+    if factors[0][0].device.type != "cuda":
+        return _low_rank_sum_impl(factors, coefficients, **kwargs)
+
+    infos = []
+
+    def enqueue_solve(A, B):
+        # Same identity values/addition order as _solve, but no blocking CPU
+        # identity transfer on every turn.
+        eye = torch.eye(A.shape[-1], device=A.device, dtype=A.dtype)
+        cholesky, info = torch.linalg.cholesky_ex(A + eye.mul(1e-6), check_errors=False)
+        infos.append(info)
+        return torch.cholesky_solve(B, cholesky)
+
+    result = _low_rank_sum_impl(factors, coefficients, _solver=enqueue_solve, **kwargs)
+    # This is deliberately one host read per complete recompression, rather
+    # than one per alternating turn. No extra LU work on the successful path.
+    # Reduce this tiny status vector on CPU after its single transfer; GPU
+    # ne/any kernels cost more than checking the few integer statuses here.
+    if infos and bool(torch.stack(infos).cpu().any()):
+        return _low_rank_sum_impl(factors, coefficients, **kwargs)
+    return result
+
+
+def _low_rank_sum_impl(
+    factors: list[tuple[torch.Tensor, torch.Tensor]],
+    coefficients: list[float],
+    start_turn: str = "in",
+    num_iters: int = 1,
+    prox_reg: float = 0.0,
+    prox_reg_in: float = 0.0,
+    prox_reg_out: float = 0.0,
+    tol: float = 0.0,
+    is_prox: bool = True,
+    normalize_coefficients: bool = False,
+    output_dtype: torch.dtype | None = None,
+    *,
+    _solver=_solve,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
     # Handle choice of weight decay param
@@ -466,7 +523,7 @@ def low_rank_sum(
             sum_in = weight_in.mul(prox_reg_in if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_in.add_((weight_out_t.T @ factor_out) @ factor_in, alpha=coeff)
-            weight_in_out = _solve(weight_out_t.T @ weight_out_t + eye_r.mul(prox_reg_in), sum_in)
+            weight_in_out = _solver(weight_out_t.T @ weight_out_t + eye_r.mul(prox_reg_in), sum_in)
             if alternating:
                 weight_in_t = weight_in_out
 
@@ -475,7 +532,7 @@ def low_rank_sum(
             sum_out = weight_out.mul(prox_reg_out if is_prox else 0.0)
             for coeff, (factor_in, factor_out) in zip(coefficients, factors):
                 sum_out.add_(factor_out @ (factor_in @ weight_in_t.T), alpha=coeff)
-            weight_out_out = _solve(weight_in_t @ weight_in_t.T + eye_r.mul(prox_reg_out), sum_out.T).T
+            weight_out_out = _solver(weight_in_t @ weight_in_t.T + eye_r.mul(prox_reg_out), sum_out.T).T
             if alternating:
                 weight_out_t = weight_out_out
 
