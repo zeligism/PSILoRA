@@ -496,6 +496,57 @@ def low_rank_sum(
         return weight_in_out.to(dtype=weight_in_dtype), weight_out_out.to(dtype=weight_out_dtype)
     return weight_in_out.to(dtype=output_dtype), weight_out_out.to(dtype=output_dtype)
 
+
+def distributed_low_rank_metric_sum(
+    weight_in: torch.Tensor,
+    weight_out: torch.Tensor,
+    local_factor: torch.Tensor,
+    *,
+    beta2: float,
+    num_iters: int = 1,
+    prox_reg: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recompress a replicated metric using local data contractions.
+
+    ``local_factor`` must already include the statistic coefficient and
+    ``world_size ** -0.5``, exactly as in the gathered-factor reference.
+    Only its data contractions are SUM-reduced: old metric and proximal terms
+    are replicated and must not be reduced. This is algebraically equivalent
+    to ``low_rank_sum([(A, B), (F, F.T)], [beta2, 1])`` for the rank-ordered
+    concatenation F, but floating-point reduction grouping can differ.
+
+    All ranks must provide the same old factors, iteration count and ridge.
+    Empty local factors still participate with zero contractions. Initialization
+    from zero factors is handled by the caller's original gathered seed path.
+    """
+    weight_dtype = weight_in.dtype
+    weight_in = _to_dtype(weight_in)
+    weight_out = _to_dtype(weight_out)
+    local_factor = _to_dtype(local_factor)
+    eye = torch.eye(weight_in.shape[0], device=weight_in.device, dtype=weight_dtype)
+    distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    next_in, next_out = weight_in, weight_out
+
+    for _ in range(max(1, int(num_iters))):
+        data_in = (next_out.T @ local_factor.T) @ local_factor
+        if distributed:
+            dist.all_reduce(data_in, op=dist.ReduceOp.SUM)
+        rhs_in = weight_in.mul(prox_reg)
+        rhs_in.add_((next_out.T @ weight_out) @ weight_in, alpha=beta2)
+        rhs_in.add_(data_in)
+        next_in = _solve(next_out.T @ next_out + eye.mul(prox_reg), rhs_in)
+
+        data_out = local_factor.T @ (local_factor @ next_in.T)
+        if distributed:
+            dist.all_reduce(data_out, op=dist.ReduceOp.SUM)
+        rhs_out = weight_out.mul(prox_reg)
+        rhs_out.add_(weight_out @ (weight_in @ next_in.T), alpha=beta2)
+        rhs_out.add_(data_out)
+        next_out = _solve(next_in @ next_in.T + eye.mul(prox_reg), rhs_out.T).T
+
+    return next_in, next_out
+
+
 def _prepare_metric(metric: MetricLike) -> MetricLike:
     if isinstance(metric, DiagLowRankMetricPower):
         return metric

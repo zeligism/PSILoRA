@@ -371,6 +371,14 @@ rows than the budget, the seed uses a small row-Gram eigendecomposition to keep
 the top rows of a square-root factor. This seed is only used to leave the zero
 fixed point; subsequent refreshes use LoRSum from the nonzero factor.
 
+In distributed runs, initialization still gathers the rank-ordered scaled
+current factors. Subsequent refreshes SUM-reduce the two local rank-sized data
+contractions per alternating sweep instead of gathering token-level factors.
+The existing world-size scaling, EMA/proximal terms, checked solves and
+PSD re-tying are unchanged. See
+[distributed metric refresh](distributed_lowrank_metric_refresh.md) for the
+equations, collective ordering, numerical tests and bounded timing results.
+
 ## Effective Metric Power
 
 Scaled PSI-LoRA does not use the raw metric directly. It uses:

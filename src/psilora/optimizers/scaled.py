@@ -12,6 +12,7 @@ from ..utils import (
     _metric_solve_right,
     _prepare_metric,
     compiled_scaled_low_rank_sum_diagonal_two_factor,
+    distributed_low_rank_metric_sum,
     distributed_mean_reduce_,
     low_rank_sum,
     row_gram_low_rank_factorization,
@@ -481,6 +482,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         dist.all_gather(row_counts, local_rows)
         row_counts_int = [int(count.item()) for count in row_counts]
         max_rows = max(row_counts_int)
+        if max_rows == 0:
+            return factor[:0]
 
         padded = torch.zeros(max_rows, factor.shape[1], device=factor.device, dtype=factor.dtype)
         if factor.shape[0] > 0:
@@ -525,27 +528,47 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             current = current.mul(stat_coefficient ** 0.5)
         else:
             current = current[:0]
-        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        if distributed:
             current = current.mul(dist.get_world_size() ** -0.5)
-            current = self._all_gather_padded_metric_rows(current)
+            # Coordinate the branch even if a rank has no rows, or a restored
+            # rank has a zero factor. No rank may skip a collective alone.
+            seed_flag = torch.count_nonzero(metric_A).eq(0).to(dtype=torch.int32)
+            dist.all_reduce(seed_flag, op=dist.ReduceOp.MAX)
+            needs_seed = bool(seed_flag.item())
+            if needs_seed:
+                current = self._all_gather_padded_metric_rows(current)
+        else:
+            needs_seed = current.numel() > 0 and not bool(torch.count_nonzero(metric_A))
 
-        if current.numel() > 0 and not bool(torch.count_nonzero(metric_A)):
+        if current.numel() > 0 and needs_seed:
             seed = self._seed_lowrank_metric_factor(current, rank=metric_A.shape[0])
             self._copy_lowrank_metric_factor_(pstate, seed)
             return
 
         metric_prox_reg = self._resolve_group_prox_reg(group, "metric_prox_reg")
         metric_prox_reg = max(metric_prox_reg, group["min_metric_prox_reg"])
-        next_A, next_B = low_rank_sum(
-            factors=[
-                (metric_A, metric_B),
-                (current, current.T),
-            ],
-            coefficients=[beta2, 1.0],
-            num_iters=max(1, int(group["lookahead_iters"])),
-            prox_reg=metric_prox_reg,
-            output_dtype=torch.float32,
-        )
+        if distributed and not needs_seed:
+            next_A, next_B = distributed_low_rank_metric_sum(
+                metric_A,
+                metric_B,
+                current,
+                beta2=beta2,
+                num_iters=max(1, int(group["lookahead_iters"])),
+                prox_reg=metric_prox_reg,
+            )
+        else:
+            # Preserve single-device execution and empty/zero-state fallback.
+            next_A, next_B = low_rank_sum(
+                factors=[
+                    (metric_A, metric_B),
+                    (current, current.T),
+                ],
+                coefficients=[beta2, 1.0],
+                num_iters=max(1, int(group["lookahead_iters"])),
+                prox_reg=metric_prox_reg,
+                output_dtype=torch.float32,
+            )
         psd_factor = 0.5 * (next_A + next_B.T)
         self._copy_lowrank_metric_factor_(pstate, psd_factor)
 
