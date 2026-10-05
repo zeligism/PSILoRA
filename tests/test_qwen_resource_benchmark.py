@@ -42,6 +42,47 @@ def test_resource_matrix_enforces_minimum_measurement_budget() -> None:
         parse_args(["--measured-steps", "99"])
 
 
+@pytest.mark.parametrize("option", ["--rank", "--metric-rank", "--block-size", "--global-batch-size", "--per-device-train-batch-size", "--precondition-frequency"])
+def test_resource_matrix_rejects_nonpositive_sizes(option) -> None:
+    with pytest.raises(SystemExit):
+        parse_args([option, "0"])
+
+
+def test_short_sequence_high_rank_controls_are_matched(tmp_path) -> None:
+    args = parse_args([
+        "--rank", "64", "--metric-rank", "4", "--precondition-frequency", "10",
+        "--num-gpus", "4", "--block-size", "256", "--global-batch-size", "4",
+        "--per-device-train-batch-size", "1", "--target-modules", "q_proj,k_proj,v_proj,o_proj",
+        "--no-gradient-checkpointing", "--dry-run",
+    ])
+    for method in ("lora_adamw", "f_psilora_rf0", "f_psilora_rfr", "f_psilora_rfr_no_grad"):
+        command = build_command(args, method, tmp_path / method)
+        text = " ".join(command)
+        assert "--lora_rank 64 --lora_alpha 64" in text
+        assert "--block_size 256" in text
+        assert "--gradient_accumulation_steps 1" in text
+        assert "--target_modules q_proj,k_proj,v_proj,o_proj" in text
+        assert "--gradient_checkpointing" not in command
+        if "rfr" in method:
+            assert "--psilora_metric_rank_multiplier 0.0625" in text
+            assert "--psilora_precondition_frequency 10" in text
+        else:
+            assert "--psilora_metric_rank_multiplier" not in command
+            assert "--psilora_precondition_frequency" not in command
+
+
+def test_new_controls_preserve_legacy_diagnostic_namespace(tmp_path) -> None:
+    from argparse import Namespace
+
+    args = Namespace(model="Qwen/Qwen2.5-1.5B", num_gpus=4, block_size=1024,
+                     global_batch_size=32, per_device_train_batch_size=8, rank=8,
+                     warmup_steps=20, measured_steps=100, seed=0)
+    command = build_command(args, "f_psilora_rfr", tmp_path)
+    assert "--psilora_metric_rank_multiplier 1" in " ".join(command)
+    assert "--psilora_precondition_frequency 5" in " ".join(command)
+    assert "--gradient_checkpointing" in command
+
+
 def test_qwen_method_specs_match_existing_experiment_configuration() -> None:
     specs = method_specs(rank=8)
 
@@ -123,6 +164,30 @@ def test_main_only_runs_experiments(monkeypatch, tmp_path) -> None:
     assert str(tmp_path / "lora_adamw" / "trainer") in commands[0]
     assert not (tmp_path / "results.csv").exists()
     assert not (tmp_path / "results.json").exists()
+
+
+def test_run_records_token_budget_and_rejects_configuration_reuse(monkeypatch, tmp_path) -> None:
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    flags = ["--output-root", str(tmp_path), "--methods", "f_psilora_rfr",
+             "--rank", "64", "--metric-rank", "4", "--block-size", "256",
+             "--num-gpus", "4", "--global-batch-size", "4", "--per-device-train-batch-size", "1"]
+    assert main(flags) == 0
+    config_path = tmp_path / "f_psilora_rfr" / "run_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    assert config["metric_rank"] == 4
+    assert config["global_tokens_per_step"] == 1024
+    assert config["local_retained_token_budget"] == 256
+    assert config["gradient_accumulation_steps"] == 1
+    assert config["command"] == commands[0]
+    assert main([*flags, "--block-size", "128"]) == 2
+    assert len(commands) == 1
+    assert json.loads(config_path.read_text(encoding="utf-8")) == config
 
 
 def test_main_skips_completed_experiments(monkeypatch, tmp_path, capsys) -> None:
