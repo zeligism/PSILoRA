@@ -205,7 +205,8 @@ class HFProfilerCallback(TrainerCallback):
         trainer = kwargs.get("trainer")
         if optimizer is None and trainer is not None:
             optimizer = getattr(trainer, "optimizer", None)
-        get_metrics = getattr(optimizer, "get_runtime_metrics", None) if optimizer is not None else None
+        inner_optimizer = getattr(optimizer, "optimizer", optimizer)
+        get_metrics = getattr(inner_optimizer, "get_runtime_metrics", None) if inner_optimizer is not None else None
         if callable(get_metrics):
             self.profiler.record_step_metrics(get_metrics())
         if optimizer is not None:

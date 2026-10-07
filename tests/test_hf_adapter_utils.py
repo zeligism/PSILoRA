@@ -9,6 +9,7 @@ pytest.importorskip("peft")
 
 from async_lora_for_hf import AsyncNoGradLoRALinear
 from hf_adapter_utils import (
+    HFProfilerCallback,
     _optimizer_state_tensor_bytes,
     build_hf_runtime_profiler,
     wrap_hf_model_with_lora,
@@ -67,6 +68,24 @@ def test_optimizer_state_tensor_bytes_unwraps_and_deduplicates() -> None:
     wrapped = SimpleNamespace(optimizer=inner)
 
     assert _optimizer_state_tensor_bytes(wrapped) == 12
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_profiler_callback_records_inner_optimizer_runtime_metrics(wrapped):
+    records, ended, called = [], [], []
+
+    def get_metrics():
+        called.append(True)
+        return {"metric_factor_time_s": .01, "projection_time_s": .02}
+
+    inner = SimpleNamespace(state={}, get_runtime_metrics=get_metrics)
+    optimizer = SimpleNamespace(optimizer=inner) if wrapped else inner
+    profiler = SimpleNamespace(record_step_metrics=records.append, end_step=lambda: ended.append(True))
+    HFProfilerCallback(profiler).on_step_end(None, None, None, optimizer=optimizer)
+    assert called == [True]
+    assert records[0] == {"metric_factor_time_s": .01, "projection_time_s": .02}
+    assert records[1] == {"optimizer_state_tensor_bytes": 0}
+    assert ended == [True]
 
 
 @pytest.mark.parametrize("adapter_optimizer", ["psilora_async", "f3_psilora"])
