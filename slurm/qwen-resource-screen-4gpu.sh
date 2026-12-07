@@ -19,4 +19,4 @@ nvidia-smi
 # --configs may select cells; --dry-run prints commands without creating outputs.
 source activate oplora
 DATA_DIR="data" HF_HOME="~/.cache/huggingface" HF_DATASETS_CACHE="~/.cache/huggingface/datasets/" \
-    python scripts/benchmark_qwen_resource_screen.py
+    python scripts/benchmark_qwen_resource_screen.py "$@"
