@@ -19,13 +19,11 @@ DEFAULT_METHODS = (
     "lora_pro",
     "rsvdlora",
     "f_psilora_rf0",
-    # "f_psilora_rf0_compiled",
     "f_psilora_rf0_no_grad",
     "f_psilora_rfr",
     "f_psilora_rfr_no_grad",
     "lora_one",
     "dora",
-    # "galore",
 )
 
 
@@ -160,7 +158,8 @@ def install_resource_accounting() -> None:
     callback.on_step_begin, callback.on_step_end, callback.on_train_end = begin, end, finish
 
 
-def method_specs(rank: int) -> dict[str, MethodSpec]:
+def method_specs(rank: int, metric_rank: int | None = None, metric_refresh_frequency: int = 5) -> dict[str, MethodSpec]:
+    metric_multiplier = "1" if metric_rank is None else format(metric_rank / rank, ".12g")
     adamw = (
         "--optim", "adamw_torch", "--adam_beta1", "0.9", "--adam_beta2", "0.99",
         "--adam_epsilon", "1e-8",
@@ -184,13 +183,14 @@ def method_specs(rank: int) -> dict[str, MethodSpec]:
         "lora_pro": MethodSpec("2e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_pro", *lora, *adamw)),
         "rsvdlora": MethodSpec("2e-4", ("--adapter_method", "svdlora", "--adapter_optimizer", "default", *lora, "--svdlora_projection_backend", "randomized", *adamw)),
         "f_psilora_rf0": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10")),
-        # "f_psilora_rf0_compiled": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_compile_projection")),
+        "f_psilora_rf0_compiled": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_compile_projection")),
+        "f_psilora_rf0_compiled_no_grad": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_compile_projection", "--psilora_no_lora_autograd_grads", "true")),
         "f_psilora_rf0_no_grad": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.99", "--psilora_metric_type", "diagonal", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_no_lora_autograd_grads", "true")),
-        "f_psilora_rfr": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.95", "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", "1", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_precondition_frequency", "5")),
-        "f_psilora_rfr_no_grad": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.95", "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", "1", "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_precondition_frequency", "5", "--psilora_no_lora_autograd_grads", "true")),
+        "f_psilora_rfr": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.95", "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", metric_multiplier, "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_precondition_frequency", str(metric_refresh_frequency))),
+        "f_psilora_rfr_no_grad": MethodSpec("0.2", (*f_psilora, "--psilora_beta2", "0.95", "--psilora_metric_type", "lowrank", "--psilora_metric_rank_multiplier", metric_multiplier, "--psilora_momentum_rank_multiplier", "1e-10", "--psilora_precondition_frequency", str(metric_refresh_frequency), "--psilora_no_lora_autograd_grads", "true")),
         "lora_one": MethodSpec("5e-4", ("--adapter_method", "lora", "--adapter_optimizer", "lora_one", *lora, "--lora_one_init_batch_size", "1", "--lora_one_init_iters", "8", "--lora_one_gamma", "128", *adamw)),
         "dora": MethodSpec("5e-4", ("--adapter_method", "dora", "--adapter_optimizer", "default", *lora, *adamw)),
-        # "galore": MethodSpec("1e-4", ("--adapter_method", "full", "--adapter_optimizer", "galore", "--galore_rank", str(rank), "--galore_update_proj_gap", "200", "--galore_scale", "0.25", "--galore_proj_type", "std", *adamw)),
+        "galore": MethodSpec("1e-4", ("--adapter_method", "full", "--adapter_optimizer", "galore", "--galore_rank", str(rank), "--galore_update_proj_gap", "200", "--galore_scale", "0.25", "--galore_proj_type", "std", *adamw)),
     }
 
 
@@ -198,7 +198,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Benchmark matched Qwen2.5-1.5B resource usage.")
     parser.add_argument("--output-root", type=Path, default=REPO_ROOT / "output" / "qwen_resource_comparison")
     parser.add_argument("--model", default="Qwen/Qwen2.5-1.5B")
-    parser.add_argument("--methods", nargs="+", default=list(DEFAULT_METHODS))
+    parser.add_argument("--methods", nargs="+", default=list(DEFAULT_METHODS),
+                        help="benchmark method IDs; compiled diagonal variants and galore are opt-in")
     parser.add_argument("--learning-rate", action="append", nargs=2, metavar=("METHOD", "VALUE"), default=[],
                         help="repeatable method-specific LR override for equal-budget calibration")
     parser.add_argument("--num-gpus", type=int, default=1)
@@ -209,7 +210,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--per-device-train-batch-size", type=int, default=8)
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--metric-rank", type=int, default=None, help="fixed low-rank F metric rank; default follows adapter rank")
-    parser.add_argument("--precondition-frequency", type=int, default=5, help="low-rank F metric refresh cadence")
+    parser.add_argument("--precondition-frequency", "--metric-refresh-frequency", type=int, default=5,
+                        help="low-rank F metric refresh cadence")
     parser.add_argument("--metric-transform", choices=("reference", "batched_transform", "deferred_checks", "shared_inputs"), default="reference",
                         help="benchmark-only transformed low-rank metric implementation")
     parser.add_argument("--adamw-implementation", choices=("adamw_torch", "adamw_torch_fused"), default="adamw_torch")
@@ -267,19 +269,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def build_command(args: argparse.Namespace, method: str, case_dir: Path) -> list[str]:
-    spec = method_specs(args.rank)[method]
+    spec = method_specs(
+        args.rank, getattr(args, "metric_rank", None),
+        getattr(args, "precondition_frequency", getattr(args, "metric_refresh_frequency", 5)),
+    )[method]
     method_args = list(spec.args)
     if "--optim" in method_args:
         index = method_args.index("--optim")
         if method_args[index + 1] == "adamw_torch":
             method_args[index + 1] = getattr(args, "adamw_implementation", "adamw_torch")
-    if "--psilora_metric_rank_multiplier" in method_args:
-        metric_rank = getattr(args, "metric_rank", None)
-        if metric_rank is not None:
-            index = method_args.index("--psilora_metric_rank_multiplier")
-            method_args[index + 1] = format(metric_rank / args.rank, ".12g")
-        index = method_args.index("--psilora_precondition_frequency")
-        method_args[index + 1] = str(getattr(args, "precondition_frequency", 5))
     total_steps = args.warmup_steps + args.measured_steps
     gradient_accumulation = args.global_batch_size // (args.num_gpus * args.per_device_train_batch_size)
     command = [

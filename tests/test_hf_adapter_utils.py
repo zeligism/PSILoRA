@@ -15,6 +15,7 @@ from hf_adapter_utils import (
     wrap_hf_model_with_lora,
 )
 from svdlora_for_hf import SVDLoRALinear
+from runtime_profiler import RuntimeProfiler, RuntimeProfilerConfig
 
 
 class _WrappedPeftModel(torch.nn.Module):
@@ -84,8 +85,29 @@ def test_profiler_callback_records_inner_optimizer_runtime_metrics(wrapped):
     HFProfilerCallback(profiler).on_step_end(None, None, None, optimizer=optimizer)
     assert called == [True]
     assert records[0] == {"metric_factor_time_s": .01, "projection_time_s": .02}
-    assert records[1] == {"optimizer_state_tensor_bytes": 0}
+    assert records[1]["optimizer_state_tensor_bytes"] == 0
     assert ended == [True]
+
+
+def test_profiler_records_actual_optimizer_clipping_and_dtypes(tmp_path) -> None:
+    profiler = RuntimeProfiler(RuntimeProfilerConfig(
+        enabled=True, output_file=str(tmp_path / "profile.json"),
+    ))
+    callback = HFProfilerCallback(profiler)
+    model = torch.nn.Linear(3, 2)
+    optimizer = SimpleNamespace(
+        defaults={"max_grad_norm": 1.0, "betas": (0.0, 0.95)},
+        param_groups=[{"params": list(model.parameters()), "max_grad_norm": 1.0}],
+    )
+    args = SimpleNamespace(max_grad_norm=0.0, psilora_clip_norm_mode="bf16_output")
+    callback.on_train_begin(args, None, None, model=model, optimizer=SimpleNamespace(optimizer=optimizer))
+    report = profiler.finalize()
+    metadata = report["metadata"]
+    assert metadata["training_settings"]["max_grad_norm"] == 0.0
+    assert metadata["optimizer_settings_at_train_begin"]["defaults"]["max_grad_norm"] == 1.0
+    assert metadata["optimizer_settings_at_train_begin"]["defaults"]["betas"] == [0.0, 0.95]
+    assert "params" not in metadata["optimizer_settings_at_train_begin"]["parameter_groups"][0]
+    assert metadata["trainable_parameter_dtypes"] == ["torch.float32"]
 
 
 @pytest.mark.parametrize("adapter_optimizer", ["psilora_async", "f3_psilora"])

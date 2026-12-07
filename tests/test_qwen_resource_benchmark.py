@@ -311,11 +311,13 @@ def test_attribution_summary_excludes_trace_and_reports_nested_rank_intervals(tm
         summarize_attribution(tmp_path)
 
 
-def test_resource_matrix_has_all_rebuttal_methods_with_matched_budget(tmp_path) -> None:
+def test_default_resource_matrix_keeps_matched_budget(tmp_path) -> None:
     args = parse_args(["--output-root", str(tmp_path), "--dry-run"])
-    adamw_methods = {"lora_adamw", "rplora_adamw", "lora_pro", "rsvdlora", "lora_one", "dora", "galore"}
+    adamw_methods = {"lora_adamw", "rplora_adamw", "lora_pro", "rsvdlora", "lora_one", "dora"}
 
-    assert len(DEFAULT_METHODS) == 12
+    assert set(method_specs(args.rank)) - set(DEFAULT_METHODS) == {
+        "f_psilora_rf0_compiled", "f_psilora_rf0_compiled_no_grad", "galore",
+    }
     for method in DEFAULT_METHODS:
         command = build_command(args, method, tmp_path / method)
         command_text = " ".join(command)
@@ -324,7 +326,7 @@ def test_resource_matrix_has_all_rebuttal_methods_with_matched_budget(tmp_path) 
         assert "--block_size 1024" in command_text
         assert "--gradient_accumulation_steps 4" in command_text
         assert "--bf16" in command
-        assert "--lora_rank 8" in command_text or "--galore_rank 8" in command_text
+        assert "--lora_rank 8" in command_text
         if method in adamw_methods:
             assert "--optim adamw_torch" in command_text
             assert "--adam_beta1 0.9 --adam_beta2 0.99 --adam_epsilon 1e-8" in command_text
@@ -332,7 +334,7 @@ def test_resource_matrix_has_all_rebuttal_methods_with_matched_budget(tmp_path) 
             assert "--adam_beta2" not in command
 
         if method == "rplora_adamw":
-            assert "--learning_rate 1e-4" in command_text
+            assert "--learning_rate 5e-4" in command_text
             assert "--psilora_prox_reg 1e-6" in command_text
 
 
@@ -349,9 +351,10 @@ def test_resource_matrix_rejects_nonpositive_sizes(option) -> None:
         parse_args([option, "0"])
 
 
-def test_short_sequence_high_rank_controls_are_matched(tmp_path) -> None:
+@pytest.mark.parametrize("frequency_option", ["--precondition-frequency", "--metric-refresh-frequency"])
+def test_short_sequence_high_rank_controls_are_matched(tmp_path, frequency_option) -> None:
     args = parse_args([
-        "--rank", "64", "--metric-rank", "4", "--precondition-frequency", "10",
+        "--rank", "64", "--metric-rank", "4", frequency_option, "10",
         "--num-gpus", "4", "--block-size", "256", "--global-batch-size", "4",
         "--per-device-train-batch-size", "1", "--target-modules", "q_proj,k_proj,v_proj,o_proj",
         "--no-gradient-checkpointing", "--dry-run",

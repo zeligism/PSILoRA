@@ -9,6 +9,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import TrainerCallback
 
 from lora_one_for_hf import initialize_lora_one
+from optimizer_resource_accounting import OPTIMIZER_STORAGE_ACCOUNTING, optimizer_storage_bytes
 from psilora_training_args import resolve_adapter_config, resolve_svdlora_hyperparams
 
 try:
@@ -173,18 +174,8 @@ def _append_rank_suffix(path: Path | None, rank: int) -> Path | None:
 
 
 def _optimizer_state_tensor_bytes(optimizer) -> int:
-    inner_optimizer = getattr(optimizer, "optimizer", optimizer)
-    state = getattr(inner_optimizer, "state", {})
-    seen = set()
-    total_bytes = 0
-    for parameter_state in state.values():
-        values = parameter_state.values() if isinstance(parameter_state, dict) else (parameter_state,)
-        for value in values:
-            if not isinstance(value, torch.Tensor) or id(value) in seen:
-                continue
-            seen.add(id(value))
-            total_bytes += value.numel() * value.element_size()
-    return total_bytes
+    # Compatibility name; schema v3 counts unique storage recursively, including descriptors.
+    return optimizer_storage_bytes(optimizer)["optimizer_state_storage_bytes"]
 
 
 class HFProfilerCallback(TrainerCallback):
@@ -192,6 +183,47 @@ class HFProfilerCallback(TrainerCallback):
         self.profiler = profiler
 
     def on_train_begin(self, args, state, control, **kwargs):
+        self.profiler.metadata["optimizer_storage_accounting"] = OPTIMIZER_STORAGE_ACCOUNTING
+        # Record effective parser defaults without collecting tokens or other secrets.
+        names = (
+            "learning_rate", "learning_rate_for_non_lora", "optim", "momentum",
+            "adam_beta1", "adam_beta2", "adam_epsilon", "max_grad_norm", "weight_decay",
+            "lora_rank", "lora_alpha", "lora_dropout", "target_modules", "adapter_method",
+            "adapter_optimizer", "bf16", "gradient_checkpointing", "lr_scheduler_type",
+            "warmup_ratio", "seed", "per_device_train_batch_size", "gradient_accumulation_steps",
+        )
+        self.profiler.metadata["training_settings"] = {
+            name: getattr(args, name).value if hasattr(getattr(args, name), "value") else getattr(args, name)
+            for name in (*names, *(name for name in vars(args) if name.startswith("psilora_")))
+            if hasattr(args, name)
+        }
+        model = kwargs.get("model")
+        if model is not None:
+            self.profiler.metadata["trainable_parameter_dtypes"] = sorted({
+                str(parameter.dtype) for parameter in model.parameters() if parameter.requires_grad
+            })
+        optimizer = kwargs.get("optimizer")
+        inner = getattr(optimizer, "optimizer", optimizer)
+        if inner is not None:
+            # Capture the actual custom clipping threshold: HF's max_grad_norm is
+            # disabled after transferring the original threshold to PSI-LoRA.
+            def setting(value):
+                if isinstance(value, (str, bool, int, float)) or value is None:
+                    return value
+                if isinstance(value, (tuple, list)):
+                    return [setting(item) for item in value]
+                if isinstance(value, dict):
+                    return {key: setting(item) for key, item in value.items() if key != "params"}
+                return str(type(value).__name__)
+
+            self.profiler.metadata["optimizer_settings_at_train_begin"] = {
+                "class": type(inner).__name__,
+                "defaults": setting(getattr(inner, "defaults", {})),
+                "parameter_groups": setting(getattr(inner, "param_groups", [])),
+                "adam_args_for_other_parameters": setting(getattr(inner, "adam_args_for_other_parameters", None)),
+            }
+        if torch.cuda.is_available():
+            self.profiler.metadata["cuda_device_name"] = torch.cuda.get_device_name()
         self.profiler.start()
 
     def on_step_begin(self, args, state, control, **kwargs):
@@ -210,8 +242,9 @@ class HFProfilerCallback(TrainerCallback):
         if callable(get_metrics):
             self.profiler.record_step_metrics(get_metrics())
         if optimizer is not None:
+            storage = optimizer_storage_bytes(optimizer)
             self.profiler.record_step_metrics(
-                {"optimizer_state_tensor_bytes": _optimizer_state_tensor_bytes(optimizer)}
+                {**storage, "optimizer_state_tensor_bytes": storage["optimizer_state_storage_bytes"]}
             )
         self.profiler.end_step()
 

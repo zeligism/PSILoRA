@@ -47,6 +47,7 @@ class RuntimeProfiler:
         self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
 
         self.step_records: list[dict[str, Any]] = []
+        self.metadata: dict[str, Any] = {}
         self._current_step: dict[str, Any] | None = None
         self._run_started = False
         self._run_start_time = 0.0
@@ -268,8 +269,6 @@ class RuntimeProfiler:
 
         all_steps = list(self.step_records)
         measured_steps = [record for record in all_steps if not record["is_warmup"]]
-        if not measured_steps:
-            measured_steps = all_steps
 
         total_runtime_s = 0.0
         if self._run_started:
@@ -293,7 +292,8 @@ class RuntimeProfiler:
             phase_timings[phase_name] = phase_summary
 
         report = {
-            "schema_version": 2,
+            "schema_version": 3,
+            "metadata": self.metadata,
             "enabled": True,
             "profile_name": self.profile_name,
             "device": "cuda" if torch.cuda.is_available() else "cpu",
@@ -314,6 +314,14 @@ class RuntimeProfiler:
                 "max_cuda_peak_reserved_bytes": int(
                     max((record["cuda_peak_reserved_bytes"] for record in measured_steps), default=0)
                 ),
+                "max_cuda_peak_allocated_including_warmup_bytes": int(
+                    max((record["cuda_peak_allocated_bytes"] for record in all_steps), default=0)
+                ),
+                "max_cuda_peak_reserved_including_warmup_bytes": int(
+                    max((record["cuda_peak_reserved_bytes"] for record in all_steps), default=0)
+                ),
+                "measured_scope": "Training after warmup; allocator peaks reset at first measured step.",
+                "including_warmup_scope": "Training including warmup and any allocator history observed before the reset. Not a guaranteed process-startup/model-loading peak; excludes final validation. CUDA allocator bytes only, not device/NVML total memory.",
             },
             "trace_file": str(self._trace_output_file) if self._trace_output_file is not None else None,
             "steps": all_steps,

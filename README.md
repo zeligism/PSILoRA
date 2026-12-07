@@ -126,6 +126,12 @@ Relevant entrypoints:
 
 ## Evaluation And Profiling
 
+For the 12-run Qwen2.5-1.5B hardware screen (adapter ranks 8/64, sequence lengths
+1024/256, four GPUs and fixed low-rank metric rank 4), see
+[the launch, measurement and reporting guide](docs/qwen_resource_screen.md).
+Its separate report notebooks do not aggregate workloads using the historical
+notebook's hardcoded batch/rank settings.
+
 Use [`scripts/run_profile_benchmark.py`](scripts/run_profile_benchmark.py) to profile toy and HF GLUE runs across methods.
 
 ```bash
