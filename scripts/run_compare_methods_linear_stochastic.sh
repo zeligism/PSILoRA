@@ -6,8 +6,7 @@ set -euo pipefail
 # Experiment configuration
 TASK=linear
 EXPERIMENT="compare_methods_linear_stochastic"
-RUN_CMD="python -m src.run batch_size=64 momentum=0.75"
-EXTRA_ARGS="$*"
+RUN_CMD=(python -m src.run batch_size=64 momentum=0.75)
 
 # Baseline method arguments
 SVDLORA_ARGS="method=svdlora optimizer=sgd lr=0.1"
@@ -45,9 +44,13 @@ for seed in "${SEEDS[@]}"; do
   for METHOD_ARGS in "${METHODS[@]}"; do
     echo "========================================"
     echo "Running seed=${seed} with method args: ${METHOD_ARGS}"
-    CMD="${RUN_CMD} seed=${seed} experiment=${EXPERIMENT} task=${TASK} ${METHOD_ARGS} ${EXTRA_ARGS} continue_training=true"
-    echo "+ ${CMD}"
-    eval "${CMD}"
+    read -r -a method_args <<< "$METHOD_ARGS"
+    cmd=("${RUN_CMD[@]}" "seed=${seed}" "experiment=${EXPERIMENT}" "task=${TASK}"
+         "${method_args[@]}" "$@" continue_training=true)
+    printf '+'
+    printf ' %q' "${cmd[@]}"
+    printf '\n'
+    "${cmd[@]}"
     echo "Finished seed=${seed} with method args: ${METHOD_ARGS}"
     echo "----------------------------------------"
   done

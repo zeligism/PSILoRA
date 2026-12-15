@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified by the PSILoRA authors for this research code.
 """
 Fine-tuning the library's seq2seq models for question answering using the 🤗 Seq2SeqTrainer.
 """

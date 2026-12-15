@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified by the PSILoRA authors for this research code.
 """
 A subclass of `Trainer` specific to Question-Answering tasks
 """
