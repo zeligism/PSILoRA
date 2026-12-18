@@ -270,7 +270,7 @@ def get_hf_optimizer_preconditioner_metrics(trainer) -> dict[str, float | int]:
     metrics = get_metrics() if callable(get_metrics) else {}
     clip_norm_mode = getattr(inner_optimizer, "defaults", {}).get("clip_norm_mode")
     local_grad_norm = getattr(inner_optimizer, "_last_clip_total_norm", None)
-    if clip_norm_mode == "bf16_output" and local_grad_norm is not None:
+    if clip_norm_mode in {"bf16_output", "factor_norm", "lora_norm"} and local_grad_norm is not None:
         metrics = {
             **metrics,
             "grad_norm": float(local_grad_norm),

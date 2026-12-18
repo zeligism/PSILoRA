@@ -218,6 +218,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resource-accounting", action="store_true", help="final recursive storage snapshot and continuous measured-window timer")
     parser.add_argument("--clip-norm-candidate", choices=("reference", "vector_norm"), default="reference",
                         help="benchmark-only single-packet BF16 clipping reduction")
+    parser.add_argument("--psilora-clip-norm-mode", choices=("bf16_output", "factor_norm", "lora_norm", "fp32"), default="bf16_output",
+                        help="clipping norm mode passed to F-PSILoRA methods")
+    parser.add_argument("--psilora-metric-comm-mode", choices=("auto", "all_reduce", "reduce_scatter"), default=None,
+                        help="optional DDP collective mode override for F-PSILoRA methods")
     parser.add_argument("--preprocessing-num-workers", type=int, default=None)
     parser.add_argument("--cuda-attribution", action="store_true", help="benchmark-only CUDA-stream phase intervals")
     parser.add_argument("--trace-steps", type=int, default=0)
@@ -278,6 +282,12 @@ def build_command(args: argparse.Namespace, method: str, case_dir: Path) -> list
         index = method_args.index("--optim")
         if method_args[index + 1] == "adamw_torch":
             method_args[index + 1] = getattr(args, "adamw_implementation", "adamw_torch")
+    if "--psilora_clip_norm_mode" in method_args:
+        clip_idx = method_args.index("--psilora_clip_norm_mode")
+        method_args[clip_idx + 1] = getattr(args, "psilora_clip_norm_mode", "bf16_output")
+    comm_mode = getattr(args, "psilora_metric_comm_mode", None)
+    if comm_mode is not None and method.startswith("f_psilora_"):
+        method_args.extend(("--psilora_metric_comm_mode", comm_mode))
     total_steps = args.warmup_steps + args.measured_steps
     gradient_accumulation = args.global_batch_size // (args.num_gpus * args.per_device_train_batch_size)
     command = [
@@ -583,6 +593,8 @@ def main(argv: list[str] | None = None) -> int:
             "adamw_implementation": args.adamw_implementation if "adamw" in " ".join(command) else None,
             "resource_accounting": args.resource_accounting,
             "clip_norm_candidate": args.clip_norm_candidate,
+            "psilora_clip_norm_mode": args.psilora_clip_norm_mode if method.startswith("f_psilora_") else None,
+            "psilora_metric_comm_mode": args.psilora_metric_comm_mode if method.startswith("f_psilora_") else None,
             "preprocessing_num_workers": args.preprocessing_num_workers,
             "cuda_attribution": args.cuda_attribution,
             "trace_steps": args.trace_steps,

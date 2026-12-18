@@ -253,12 +253,38 @@ def _comparison(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _load_sibling_clip_metrics(trace_path: Path, rank: int) -> dict[str, Any]:
+    case_dir = trace_path.parents[2] if trace_path.parent.name.startswith("rank") else trace_path.parents[1]
+    candidates = [case_dir / f"profile.rank{rank}.json"]
+    if rank == 0:
+        candidates.append(case_dir / "profile.json")
+    for profile_path in candidates:
+        if profile_path.is_file():
+            try:
+                profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+            metrics = profile.get("metrics", {})
+            return {
+                key: metrics[key]
+                for key in ("clip_time_s", "clip_coef", "clip_total_norm", "clip_active")
+                if key in metrics
+            }
+    return {}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     case_traces = discover_case_traces(args.output_root, args.rank)
     if not case_traces:
         raise FileNotFoundError(f"No rank-{args.rank} traces found under {args.output_root}.")
-    summaries = {case: summarize_trace(path, top=args.top) for case, path in case_traces.items()}
+    summaries = {}
+    for case, path in case_traces.items():
+        summary = summarize_trace(path, top=args.top)
+        clip_metrics = _load_sibling_clip_metrics(path, args.rank)
+        if clip_metrics:
+            summary["clip_metrics"] = clip_metrics
+        summaries[case] = summary
     report = {
         "benchmark": "qwen_f_psilora_trace_summary",
         "rank": args.rank,
@@ -279,6 +305,11 @@ def main(argv: list[str] | None = None) -> int:
                 "gemm_ms_per_step": summary["cuda"]["summed_gemm_ms_per_step"],
                 "nccl_ms": summary["cuda"]["summed_nccl_ms"],
                 "nccl_ms_per_step": summary["cuda"]["summed_nccl_ms_per_step"],
+                **(
+                    {"clip_active": summary["clip_metrics"]["clip_active"]}
+                    if "clip_metrics" in summary and "clip_active" in summary["clip_metrics"]
+                    else {}
+                ),
             }
             for case, summary in summaries.items()
         },

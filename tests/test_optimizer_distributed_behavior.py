@@ -508,3 +508,136 @@ def test_hf_clm_scaled_psilora_ddp_smoke(tmp_path: Path) -> None:
 
     assert (output_dir / "train_results.json").exists()
     assert (output_dir / "trainer_state.json").exists()
+
+
+def _packed_ddp_parity_worker(rank: int, world_size: int, init_file: str, output_dir: str) -> None:
+    from unittest.mock import patch
+
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        results = {}
+        for metric_type in ("diagonal", "lowrank"):
+            torch.manual_seed(101)
+            packed_model = torch.nn.Sequential(
+                LoRALinear(in_features=6, out_features=5, rank=2, bias=False),
+                LoRALinear(in_features=5, out_features=4, rank=2, bias=False),
+                LoRALinear(in_features=4, out_features=3, rank=2, bias=False),
+            )
+            with torch.no_grad():
+                for layer in packed_model:
+                    layer.lora_B.normal_(0.0, 0.1)
+            ref_model = torch.nn.Sequential(
+                LoRALinear(in_features=6, out_features=5, rank=2, bias=False),
+                LoRALinear(in_features=5, out_features=4, rank=2, bias=False),
+                LoRALinear(in_features=4, out_features=3, rank=2, bias=False),
+            )
+            ref_model.load_state_dict(packed_model.state_dict())
+            for model in (packed_model, ref_model):
+                for name, param in model.named_parameters():
+                    param.requires_grad_(name.endswith(("lora_A", "lora_B")))
+
+            common_kwargs = dict(
+                lr=0.05,
+                lookahead_iters=0,
+                prox_reg=1e-2,
+                betas=(0.0, 0.95),
+                damping=1e-3,
+                metric_type=metric_type,
+                kfac_metric=True,
+                metric_power=0.5,
+                precondition_frequency=3,
+                loss_reduction="mean",
+                max_grad_norm=0.0,
+            )
+            packed_opt = ScaledPSILoraOptimizer(
+                packed_model.parameters(),
+                model_context=packed_model,
+                metric_comm_mode="auto",
+                **common_kwargs,
+            )
+            ref_opt = ScaledPSILoraOptimizer(
+                ref_model.parameters(),
+                model_context=ref_model,
+                metric_comm_mode="all_reduce",
+                **common_kwargs,
+            )
+
+            gen = torch.Generator().manual_seed(500 + rank)
+            packed_counts = []
+            ref_counts = []
+            orig_all_reduce = dist.all_reduce
+
+            for step_idx in range(4):
+                x = torch.randn(7, 6, generator=gen)
+                y = torch.randn(7, 3, generator=gen)
+
+                for model, opt, counts in (
+                    (packed_model, packed_opt, packed_counts),
+                    (ref_model, ref_opt, ref_counts),
+                ):
+                    opt.zero_grad(set_to_none=True)
+                    loss = torch.nn.functional.mse_loss(model(x), y)
+                    loss.backward()
+                    call_counter = [0]
+
+                    def counted_all_reduce(*args, _counter=call_counter, **kwargs):
+                        _counter[0] += 1
+                        return orig_all_reduce(*args, **kwargs)
+
+                    with patch.object(dist, "all_reduce", counted_all_reduce):
+                        opt.step()
+                    counts.append(call_counter[0])
+
+            max_param_diff = max(
+                float((p1 - p2).abs().max().item())
+                for p1, p2 in zip(packed_model.parameters(), ref_model.parameters())
+            )
+            assert "_ddp_metric_flat" in packed_opt._scratch_buffers
+            assert "_ddp_proj_flat" in packed_opt._scratch_buffers
+            for pstate in packed_opt.state.values():
+                assert "_ddp_metric_flat" not in pstate
+                assert "_ddp_proj_flat" not in pstate
+            results[metric_type] = {
+                "packed_counts": packed_counts,
+                "ref_counts": ref_counts,
+                "max_param_diff": max_param_diff,
+            }
+
+        torch.save(results, Path(output_dir) / f"rank_{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_scaled_psilora_packed_ddp_reduces_collectives_to_two_and_matches_reference(tmp_path: Path) -> None:
+    _require_gloo()
+    init_file = tmp_path / "packed_ddp_init"
+    init_file.touch()
+    output_dir = tmp_path / "packed_ddp_out"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    _run_distributed_worker(
+        _packed_ddp_parity_worker,
+        world_size=2,
+        init_file=init_file,
+        output_dir=output_dir,
+    )
+
+    for rank in range(2):
+        res = torch.load(output_dir / f"rank_{rank}.pt", map_location="cpu")
+        # 3 LoRA modules * 4 collectives/step = 12 unpacked -> 2 packed collectives/step for diagonal
+        assert res["diagonal"]["ref_counts"] == [12, 12, 12, 12]
+        assert res["diagonal"]["packed_counts"] == [2, 2, 2, 2]
+        assert res["diagonal"]["max_param_diff"] < 1e-6
+        # Non-refresh steps (steps 1, 2, 4 at freq=3) also drop from 12 to 2 collectives/step!
+        assert res["lowrank"]["packed_counts"][0] == 2
+        assert res["lowrank"]["packed_counts"][1] == 2
+        assert res["lowrank"]["packed_counts"][3] == 2
+        assert res["lowrank"]["ref_counts"][0] == 12
+        assert res["lowrank"]["max_param_diff"] < 1e-5
+

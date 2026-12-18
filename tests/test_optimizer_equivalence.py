@@ -2125,3 +2125,125 @@ def test_scaled_psilora_async_accepts_reduce_scatter_metric_comm_mode() -> None:
         adam_args_for_other_parameters={"lr": 1e-3, "weight_decay": 0.0},
     )
     assert optimizer.param_groups[0]["metric_comm_mode"] == "reduce_scatter"
+
+
+def test_clip_grads_skips_dense_gemm_when_use_lora_norm_or_lora_norm_mode(monkeypatch) -> None:
+    from src.psilora.optimizers.base import LoRAFactorBatch
+
+    torch.manual_seed(42)
+    model = torch.nn.Sequential(
+        LoRALinear(in_features=8, out_features=6, rank=2, bias=False),
+        LoRALinear(in_features=6, out_features=4, rank=2, bias=False),
+    )
+    with torch.no_grad():
+        for layer in model:
+            layer.lora_B.normal_(0.0, 0.2)
+    for layer in model:
+        _freeze_non_lora_params(layer)
+
+    opt = ScaledPSILoraOptimizer(
+        model.parameters(),
+        model_context=model,
+        lr=0.05,
+        lookahead_iters=0,
+        prox_reg=1e-3,
+        betas=(0.0, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        max_grad_norm=0.5,
+        clip_norm_mode="lora_norm",
+    )
+    x = torch.randn(10, 8)
+    y = torch.randn(10, 4)
+    loss = torch.nn.functional.mse_loss(model(x), y)
+    loss.backward()
+
+    expected_sq = sum(
+        p.grad.float().square().sum().item()
+        for p in model.parameters()
+        if p.grad is not None
+    )
+    expected_norm = expected_sq ** 0.5
+    expected_coef = min(0.5 / (expected_norm + 1e-6), 1.0)
+
+    def _forbid_dense_norm(*args, **kwargs):
+        raise AssertionError("grad_norm_square must not be called when clipping by LoRA norm")
+
+    monkeypatch.setattr(LoRAFactorBatch, "grad_norm_square", _forbid_dense_norm)
+    coef = opt.clip_grads_(0.5)
+    assert coef == pytest.approx(expected_coef, rel=1e-6)
+    assert opt._last_clip_total_norm == pytest.approx(expected_norm, rel=1e-6)
+
+
+def test_clip_grads_lora_norm_matches_autograd_under_no_lora_autograd_grads() -> None:
+    torch.manual_seed(43)
+    ref_model = LoRALinear(in_features=8, out_features=6, rank=2, bias=False)
+    with torch.no_grad():
+        ref_model.lora_B.normal_(0.0, 0.3)
+    _freeze_non_lora_params(ref_model)
+    nograd_model = _clone_lora_linear(ref_model)
+    _freeze_non_lora_params(nograd_model)
+
+    ref_opt = ScaledPSILoraOptimizer(
+        ref_model.parameters(),
+        model_context=ref_model,
+        lr=0.05,
+        lookahead_iters=0,
+        prox_reg=1e-3,
+        betas=(0.0, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        max_grad_norm=0.25,
+        clip_norm_mode="lora_norm",
+        no_lora_autograd_grads=False,
+    )
+    nograd_opt = ScaledPSILoraOptimizer(
+        nograd_model.parameters(),
+        model_context=nograd_model,
+        lr=0.05,
+        lookahead_iters=0,
+        prox_reg=1e-3,
+        betas=(0.0, 0.99),
+        damping=1e-5,
+        metric_type="diagonal",
+        kfac_metric=True,
+        max_grad_norm=0.25,
+        clip_norm_mode="lora_norm",
+        no_lora_autograd_grads=True,
+    )
+
+    x1 = torch.randn(7, 8, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    y = torch.randn(7, 6)
+    torch.nn.functional.mse_loss(ref_model(x1), y).backward()
+    torch.nn.functional.mse_loss(nograd_model(x2), y).backward()
+
+    assert nograd_model.lora_A.grad is None
+    assert nograd_model.lora_B.grad is None
+    coef_ref = ref_opt.clip_grads_(0.25)
+    coef_nograd = nograd_opt.clip_grads_(0.25)
+    assert coef_nograd == pytest.approx(coef_ref, rel=1e-5)
+    assert nograd_opt._last_clip_total_norm == pytest.approx(ref_opt._last_clip_total_norm, rel=1e-5)
+
+
+def test_factor_norm_clipping_upper_bounds_exact_dense_grad_norm() -> None:
+    from src.psilora.optimizers.base import LoRAFactorBatch
+
+    torch.manual_seed(44)
+    in1, in2 = torch.randn(5, 12, dtype=torch.bfloat16), torch.randn(7, 12, dtype=torch.bfloat16)
+    go1, go2 = torch.randn(5, 9, dtype=torch.bfloat16), torch.randn(7, 9, dtype=torch.bfloat16)
+    batch = LoRAFactorBatch([in1, in2], [go1, go2])
+
+    factor_sq = batch.grad_norm_square(clip_norm_mode="factor_norm", return_tensor=True)
+    assert torch.is_tensor(factor_sq)
+    exact_sq = batch.grad_norm_square(clip_norm_mode="fp32", return_tensor=False)
+
+    s_full = torch.cat([go1.float(), go2.float()], dim=0)
+    x_full = torch.cat([in1.float(), in2.float()], dim=0)
+    expected_factor_sq = float(s_full.square().sum() * x_full.square().sum())
+
+    assert float(factor_sq.item()) == pytest.approx(expected_factor_sq, rel=1e-5)
+    assert float(factor_sq.item()) + 1e-6 >= exact_sq
+

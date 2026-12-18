@@ -6,9 +6,23 @@ import torch.nn as nn
 import torch.optim as optim
 
 from ..lora_access import get_lora_weights as resolve_lora_weights
-from ..lora_access import is_lora_module
+from ..lora_access import is_lora_module, resolve_adapter_name
 from ..utils import low_rank_sum
 from .common import PSILORA_MODULE_KEY, logger
+
+
+CLIP_NORM_MODES = ("fp32", "bf16_output", "factor_norm", "lora_norm")
+
+
+def _resolve_lora_scaling(module: nn.Module) -> float:
+    scaling = getattr(module, "scaling", 1.0)
+    if isinstance(scaling, (int, float)):
+        return float(scaling)
+    if hasattr(scaling, "keys") and hasattr(scaling, "__getitem__"):
+        adapter_name = resolve_adapter_name(module)
+        if adapter_name is not None and adapter_name in scaling:
+            return float(scaling[adapter_name])
+    return 1.0
 
 
 class LoRAFactorBatch:
@@ -128,8 +142,24 @@ class LoRAFactorBatch:
                 total += torch.sum(input_cov * grad_output_cov).item()
             return total
 
-        if clip_norm_mode not in {"fp32", "bf16_output"}:
+        if clip_norm_mode not in {"fp32", "bf16_output", "factor_norm"}:
             raise ValueError(f"Unsupported clipping norm mode: {clip_norm_mode!r}.")
+
+        if clip_norm_mode == "factor_norm":
+            input_norm_sq: torch.Tensor | None = None
+            grad_output_norm_sq: torch.Tensor | None = None
+            for input, grad_output in zip(self.inputs, self.grad_outputs):
+                acc_dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
+                in_sq = torch.linalg.vector_norm(input, dtype=acc_dtype).square()
+                out_sq = torch.linalg.vector_norm(grad_output, dtype=acc_dtype).square()
+                input_norm_sq = in_sq if input_norm_sq is None else input_norm_sq.add(in_sq)
+                grad_output_norm_sq = (
+                    out_sq if grad_output_norm_sq is None else grad_output_norm_sq.add(out_sq)
+                )
+            if input_norm_sq is None or grad_output_norm_sq is None:
+                return 0.0
+            norm_square = grad_output_norm_sq * input_norm_sq
+            return norm_square if return_tensor else norm_square.item()
 
         grad_weight = None
         for input, grad_output in zip(self.inputs, self.grad_outputs):
@@ -144,6 +174,41 @@ class LoRAFactorBatch:
         if grad_weight is None:
             return 0.0
         norm_square = grad_weight.to(dtype=torch.float32).square().sum()
+        return norm_square if return_tensor else norm_square.item()
+
+    def lora_grad_norm_square(
+        self,
+        weight_in: torch.Tensor,
+        weight_out: torch.Tensor,
+        *,
+        scaling: float = 1.0,
+        return_tensor: bool = False,
+    ) -> float | torch.Tensor:
+        if len(self) == 0:
+            return 0.0
+        grad_in: torch.Tensor | None = None
+        grad_out: torch.Tensor | None = None
+        acc_dtype = torch.float64 if weight_in.dtype == torch.float64 else torch.float32
+        for input, grad_output in zip(self.inputs, self.grad_outputs):
+            if input.dtype == torch.bfloat16 and grad_output.dtype == torch.bfloat16:
+                w_in = weight_in.detach().to(device=input.device, dtype=torch.bfloat16)
+                w_out = weight_out.detach().to(device=grad_output.device, dtype=torch.bfloat16)
+                next_in = ((grad_output @ w_out).T @ input).to(dtype=acc_dtype)
+                next_out = (grad_output.T @ (input @ w_in.T)).to(dtype=acc_dtype)
+            else:
+                w_in = weight_in.detach().to(device=input.device, dtype=acc_dtype)
+                w_out = weight_out.detach().to(device=grad_output.device, dtype=acc_dtype)
+                x = input.to(dtype=acc_dtype)
+                s = grad_output.to(dtype=acc_dtype)
+                next_in = (s @ w_out).T @ x
+                next_out = s.T @ (x @ w_in.T)
+            grad_in = next_in if grad_in is None else grad_in.add_(next_in)
+            grad_out = next_out if grad_out is None else grad_out.add_(next_out)
+        if grad_in is None or grad_out is None:
+            return 0.0
+        norm_square = grad_in.square().sum() + grad_out.square().sum()
+        if scaling != 1.0:
+            norm_square = norm_square * (float(scaling) ** 2)
         return norm_square if return_tensor else norm_square.item()
 
 
@@ -595,35 +660,79 @@ class PSILoraOptimizerBase(optim.Optimizer):
         lora_total_norm_square = 0.0
         group = self.param_groups[0]
         clip_norm_mode = group.get("clip_norm_mode", "fp32")
-        use_device_local_norm = clip_norm_mode == "bf16_output" and not use_metric
-        device_total_norm_square = None
+        if clip_norm_mode not in CLIP_NORM_MODES:
+            raise ValueError(f"Unsupported clipping norm mode: {clip_norm_mode!r}.")
+        effective_use_lora_norm = bool(use_lora_norm or clip_norm_mode == "lora_norm")
+        use_device_local_norm = (
+            clip_norm_mode in {"bf16_output", "factor_norm", "lora_norm"} and not use_metric
+        )
+        device_total_norm_square: torch.Tensor | None = None
+        device_lora_norm_square: torch.Tensor | None = None
 
         def accumulate_device_norm(norm_square: torch.Tensor) -> None:
             nonlocal device_total_norm_square
             norm_square = norm_square.to(dtype=torch.float32)
             if device_total_norm_square is None:
-                device_total_norm_square = norm_square
+                device_total_norm_square = norm_square.clone()
             else:
                 device_total_norm_square.add_(norm_square.to(device=device_total_norm_square.device))
+
+        def accumulate_device_lora_norm(norm_square: torch.Tensor) -> None:
+            nonlocal device_lora_norm_square
+            norm_square = norm_square.to(dtype=torch.float32)
+            if device_lora_norm_square is None:
+                device_lora_norm_square = norm_square.clone()
+            else:
+                device_lora_norm_square.add_(norm_square.to(device=device_lora_norm_square.device))
+
+        def _get_module_batch(key: str) -> LoRAFactorBatch:
+            factor_batch = self._factor_batches.get(key)
+            if self._uses_factor_accumulation() and factor_batch is not None and len(factor_batch) > 0:
+                return factor_batch
+            input = self.inputs.get(key, None)
+            grad_output = self.grad_outputs.get(key, None)
+            return LoRAFactorBatch(
+                [] if input is None else [input],
+                [] if grad_output is None else [grad_output],
+            )
 
         # Use ||S^T X||_F^2 = Tr((S^T X)^T S^T X) to avoid explicit BxB covariances.
         # Use ||S^T X||_KFAC^2 = Tr(( E[SS^T]^-p S^T X E[XX^T]^-p )^T E[SS^T]^-p S^T X E[XX^T]^-p)
         #   = Tr(X E[XX^T]^-2p X^T S E[SS^T]^-2p S^T)
         for name, module in self.lora_modules.items():
             key = getattr(module, PSILORA_MODULE_KEY, name)
-            factor_batch = self._factor_batches.get(key)
-            if self._uses_factor_accumulation() and factor_batch is not None and len(factor_batch) > 0:
-                batch = factor_batch
-            else:
-                input = self.inputs.get(key, None)
-                grad_output = self.grad_outputs.get(key, None)
-                batch = LoRAFactorBatch(
-                    [] if input is None else [input],
-                    [] if grad_output is None else [grad_output],
-                )
+            weight_in, weight_out = self.get_lora_weights(module)
+
+            if effective_use_lora_norm:
+                # Skip the 56 dense-gradient contractions completely when clipping by LoRA norm.
+                has_autograd_grad = weight_in.grad is not None or weight_out.grad is not None
+                if has_autograd_grad:
+                    if weight_in.grad is not None:
+                        accumulate_device_lora_norm(
+                            torch.linalg.vector_norm(weight_in.grad, dtype=torch.float32).square()
+                        )
+                    if weight_out.grad is not None:
+                        accumulate_device_lora_norm(
+                            torch.linalg.vector_norm(weight_out.grad, dtype=torch.float32).square()
+                        )
+                else:
+                    batch = _get_module_batch(key)
+                    if len(batch) > 0:
+                        lora_sq = batch.lora_grad_norm_square(
+                            weight_in,
+                            weight_out,
+                            scaling=_resolve_lora_scaling(module),
+                            return_tensor=True,
+                        )
+                        if torch.is_tensor(lora_sq):
+                            accumulate_device_lora_norm(lora_sq)
+                        else:
+                            lora_total_norm_square += lora_sq
+                continue
+
+            batch = _get_module_batch(key)
             if len(batch) == 0:
                 continue
-            weight_in, weight_out = self.get_lora_weights(module)
             if use_metric:
                 assert group["metric_type"] == "diagonal"
                 metric_in = self.state[weight_in]["metric"]
@@ -645,26 +754,21 @@ class PSILoraOptimizerBase(optim.Optimizer):
                 else:
                     total_norm_square += norm_square
 
-            if use_lora_norm:
-                if weight_in.grad is not None:
-                    lora_total_norm_square += weight_in.grad.square().sum().item()
-                if weight_out.grad is not None:
-                    lora_total_norm_square += weight_out.grad.square().sum().item()
-            # Optional debug logging hook can be added here if needed.
-            #     logger.info(f"[Clipping] step={group['step']:d} module={name}, input_cov={input_cov.mean():.3e}, grad_output_cov={grad_output_cov.mean():.3e}, norm={torch.sum(input_cov * grad_output_cov).sqrt().item():.3e}, total_norm={total_norm_square ** 0.5:.3e}")
         # Compute norm of other parameters as normal
         for name, param in self.other_parameters.items():
             if param.grad is not None:
-                norm_square = param.grad.to(dtype=torch.float32).square().sum()
-                if use_device_local_norm:
+                norm_square = torch.linalg.vector_norm(param.grad, dtype=torch.float32).square()
+                if effective_use_lora_norm:
+                    accumulate_device_lora_norm(norm_square)
+                elif use_device_local_norm:
                     accumulate_device_norm(norm_square)
                 else:
                     total_norm_square += norm_square.item()
-                if use_lora_norm:
-                    lora_total_norm_square += norm_square.item()
 
         if device_total_norm_square is not None:
             total_norm_square += float(device_total_norm_square.item())
+        if device_lora_norm_square is not None:
+            lora_total_norm_square += float(device_lora_norm_square.item())
 
         # Calculate clip scale
         total_norm = total_norm_square ** 0.5
@@ -675,13 +779,10 @@ class PSILoraOptimizerBase(optim.Optimizer):
         lora_clip_coef = max_grad_norm / (lora_total_norm + 1e-6)
         lora_clip_coef = min(lora_clip_coef, 1.0)
 
-        # Optional debug logging hook can be added here if needed.
-        #     logger.info(f"[Clipping] step={group['step']:d}, clip_coef={clip_coef:.3e}, lora_clip_coef={lora_clip_coef:.3e} (total_norm={total_norm:.3e}, lora_total_norm={lora_total_norm:.3e}), max_grad_norm={max_grad_norm:.3e}")
-
-        if use_lora_norm:
+        if effective_use_lora_norm:
             clip_coef = lora_clip_coef
 
-        self._last_clip_total_norm = float(lora_total_norm if use_lora_norm else total_norm)
+        self._last_clip_total_norm = float(lora_total_norm if effective_use_lora_norm else total_norm)
         self._last_clip_coef = float(clip_coef)
 
         # Clip non-LoRA grads in place; LoRA low-rank factors consume `clip_coef` explicitly.

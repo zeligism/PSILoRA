@@ -49,7 +49,7 @@ def build_hf_optimizer_cls_and_kwargs(training_args, model, log: logging.Logger 
         )
         training_args.max_grad_norm = (
             0.0
-            if psilora_hparams.clip_norm_mode == "bf16_output"
+            if psilora_hparams.clip_norm_mode in {"bf16_output", "factor_norm", "lora_norm"}
             else HF_INTERNAL_GRAD_CLIP_DISABLE_VALUE
         )
 
@@ -208,7 +208,7 @@ def _build_psilora_optimizer(training_args, model, psilora_variant: str | None, 
         and psilora_variant not in {"psilora", "scaled_psilora"}
     ):
         raise ValueError(
-            "`psilora_clip_norm_mode='bf16_output'` currently requires "
+            f"`psilora_clip_norm_mode={psilora_hparams.clip_norm_mode!r}` currently requires "
             "`adapter_optimizer='psilora'` or `'scaled_psilora'`."
         )
 

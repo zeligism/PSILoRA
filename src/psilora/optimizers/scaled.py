@@ -14,11 +14,13 @@ from ..utils import (
     compiled_scaled_low_rank_sum_diagonal_two_factor,
     distributed_low_rank_metric_sum,
     distributed_mean_reduce_,
+    distributed_mean_reduce_packed_,
     low_rank_sum,
     row_gram_low_rank_factorization,
     scaled_low_rank_sum,
+    scaled_low_rank_sum_from_precontracted,
 )
-from .base import PSILoraOptimizerBase
+from .base import CLIP_NORM_MODES, PSILoraOptimizerBase
 from .common import (
     logger,
     PreparedStepFactors,
@@ -119,8 +121,8 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         assert start_preconditioning_step >= -1
         assert metric_comm_mode in {"auto", "all_reduce", "reduce_scatter"}
         assert num_tolerated_failed_metric_refreshes >= 0
-        if clip_norm_mode not in {"fp32", "bf16_output"}:
-            raise ValueError("`clip_norm_mode` must be 'fp32' or 'bf16_output'.")
+        if clip_norm_mode not in CLIP_NORM_MODES:
+            raise ValueError(f"`clip_norm_mode` must be one of {CLIP_NORM_MODES}.")
         if compile_projection:
             if metric_type != "diagonal":
                 raise ValueError("Compiled scaled PSI-LoRA projection requires `metric_type='diagonal'`.")
@@ -502,12 +504,13 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         local_factor: torch.Tensor,
         beta2: float,
         stat_coefficient: float,
+        reduce_distributed: bool = True,
     ) -> None:
         """Update the exact diagonal EMA backing the LoRSum low-rank metric floor."""
         metric_diag = pstate["metric_diag"]
         stat = local_factor.to(device=metric_diag.device, dtype=torch.float32).square().sum(dim=0)
         metric_diag.mul_(beta2).add_(stat, alpha=stat_coefficient)
-        if dist.is_available() and dist.is_initialized():
+        if reduce_distributed and dist.is_available() and dist.is_initialized():
             distributed_mean_reduce_(metric_diag)
 
     def _update_lowrank_metric_factor_lorsum(
@@ -723,6 +726,143 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
             dtype=momentum_dtype,
         )
 
+    @staticmethod
+    def _should_pack_ddp_collectives(group: dict) -> bool:
+        """Return whether step collectives can be packed into 2 flat FP32 all-reduces."""
+        if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
+            return False
+        if group.get("metric_comm_mode", "auto") != "auto":
+            return False
+        if group["scaled_momentum_mode"] != "normal":
+            return False
+        if float(group["betas"][0]) != 0.0:
+            return False
+        if int(group["lookahead_iters"]) != 0:
+            return False
+        if group["metric_type"] not in {"diagonal", "lowrank"}:
+            return False
+        if group["metric_type"] == "lowrank" and not group["kfac_metric"]:
+            return False
+        return True
+
+    def _step_lora_modules_packed_ddp(
+        self,
+        *,
+        lr_step: float,
+        clip_coef: float,
+        step_val: int,
+        perform_amortized: bool,
+        use_preconditioner: bool,
+    ) -> None:
+        """Execute all modules with 2 packed DDP all-reduces instead of 4 * num_modules."""
+        group = self.param_groups[0]
+        metric_key = "metric" if group["metric_type"] == "diagonal" else "metric_diag"
+        module_entries: list[tuple[torch.Tensor, torch.Tensor]] = []
+        metric_tensors: list[torch.Tensor] = []
+        proj_tensors: list[torch.Tensor] = []
+
+        for record in self._iter_layer_factor_records(
+            lr_step=lr_step,
+            fallback_requires_grads=True,
+        ):
+            input, grad_output = record["factors"].tensors()
+            if input is None or grad_output is None:
+                continue
+            weight_in = record["weight_in"]
+            weight_out = record["weight_out"]
+            staged = self._prepare_step_factors(
+                group=group,
+                weight_in=weight_in,
+                weight_out=weight_out,
+                input=input,
+                grad_output=grad_output,
+                clip_coef=clip_coef,
+            )
+
+            metric_start = time.perf_counter()
+            self._accumulate_raw_metric_stats(
+                weight_in,
+                weight_out,
+                staged.input,
+                staged.grad_output,
+                step_val=step_val,
+                refresh_lowrank_factor=perform_amortized,
+                reduce_distributed=False,
+            )
+            self._runtime_stats["metric_time_s"] += float(time.perf_counter() - metric_start)
+            metric_tensors.append(self.state[weight_in][metric_key])
+            metric_tensors.append(self.state[weight_out][metric_key])
+
+            proj_start = time.perf_counter()
+            w_in_f = weight_in.detach().to(dtype=torch.float32)
+            w_out_f = weight_out.detach().to(dtype=torch.float32)
+            raw_proj_in = (w_out_f.T @ staged.grad_output.T) @ staged.input
+            raw_proj_out = staged.grad_output.T @ (staged.input @ w_in_f.T)
+            proj_tensors.append(raw_proj_in)
+            proj_tensors.append(raw_proj_out)
+            proj_dt = float(time.perf_counter() - proj_start)
+            self._runtime_stats["projection_solve_time_s"] += proj_dt
+            self._runtime_stats["projection_time_s"] += proj_dt
+            module_entries.append((weight_in, weight_out))
+
+        if not module_entries:
+            return
+
+        # Collective 1: pack all modules' (v_x, v_s) diagonal statistics into 1 flat FP32 all-reduce
+        # backed by self._scratch_buffers (never registered in optimizer.state).
+        metric_sync_start = time.perf_counter()
+        metric_flat = distributed_mean_reduce_packed_(
+            metric_tensors,
+            flat_buffer=self._scratch_buffers.get("_ddp_metric_flat"),
+        )
+        if metric_flat is not None:
+            self._scratch_buffers["_ddp_metric_flat"] = metric_flat
+        metric_sync_dt = float(time.perf_counter() - metric_sync_start)
+        self._runtime_stats["metric_stat_time_s"] += metric_sync_dt
+        self._runtime_stats["metric_time_s"] += metric_sync_dt
+
+        # Collective 2: pack all modules' K=1 thin products (U_t^T G_t, G_t V_t) into 1 flat FP32 all-reduce
+        # backed by self._scratch_buffers (never registered in optimizer.state).
+        proj_sync_start = time.perf_counter()
+        proj_flat = distributed_mean_reduce_packed_(
+            proj_tensors,
+            flat_buffer=self._scratch_buffers.get("_ddp_proj_flat"),
+        )
+        if proj_flat is not None:
+            self._scratch_buffers["_ddp_proj_flat"] = proj_flat
+        proj_sync_dt = float(time.perf_counter() - proj_sync_start)
+        self._runtime_stats["projection_solve_time_s"] += proj_sync_dt
+        self._runtime_stats["projection_time_s"] += proj_sync_dt
+
+        for index, (weight_in, weight_out) in enumerate(module_entries):
+            metric_start = time.perf_counter()
+            if not use_preconditioner:
+                metric_in, metric_out = self._get_identity_preconditioner_metrics(
+                    weight_in,
+                    weight_out,
+                )
+            else:
+                metric_in, metric_out = self._get_preconditioner_metrics(
+                    weight_in,
+                    weight_out,
+                    perform_amortized=perform_amortized,
+                )
+            self._runtime_stats["metric_time_s"] += float(time.perf_counter() - metric_start)
+
+            projection_start = time.perf_counter()
+            self._apply_scaled_update(
+                weight_in=weight_in,
+                weight_out=weight_out,
+                input=None,
+                grad_output=None,
+                metric_in=metric_in,
+                metric_out=metric_out,
+                beta1=0.0,
+                lr_step=lr_step,
+                precontracted_grads=(proj_tensors[2 * index], proj_tensors[2 * index + 1]),
+            )
+            self._runtime_stats["projection_time_s"] += float(time.perf_counter() - projection_start)
+
     def _step_lora_modules(
         self,
         *,
@@ -733,6 +873,23 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         use_preconditioner: bool,
     ) -> None:
         """Apply one step across all LoRA modules using cached hook factors."""
+        group = self.param_groups[0]
+        if self._should_pack_ddp_collectives(group):
+            devices = {
+                weight.device
+                for module in self.lora_modules.values()
+                for weight in self.get_lora_weights(module)
+            }
+            if len(devices) <= 1:
+                self._step_lora_modules_packed_ddp(
+                    lr_step=lr_step,
+                    clip_coef=clip_coef,
+                    step_val=step_val,
+                    perform_amortized=perform_amortized,
+                    use_preconditioner=use_preconditioner,
+                )
+                return
+
         for record in self._iter_layer_factor_records(
             lr_step=lr_step,
             fallback_requires_grads=True,
@@ -891,6 +1048,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         *,
         step_val: int,
         refresh_lowrank_factor: bool = True,
+        reduce_distributed: bool = True,
     ) -> None:
         """Accumulate EMA raw metric statistics for dense/diagonal/low-rank variants."""
         group = self.param_groups[0]
@@ -915,7 +1073,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 GGt = grad_output.T @ (input @ input.T) @ grad_output
             metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
             metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
-            if dist.is_initialized():
+            if reduce_distributed and dist.is_initialized():
                 distributed_mean_reduce_(metric_in)
                 distributed_mean_reduce_(metric_out)
             self._runtime_stats["metric_stat_time_s"] += float(time.perf_counter() - stat_start)
@@ -937,7 +1095,7 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 GGt = (grad_output * ((input @ input.T) @ grad_output)).sum(dim=0)
             metric_in.mul_(beta2).add_(GtG, alpha=(1.0 - beta2) * input_avg_factor)
             metric_out.mul_(beta2).add_(GGt, alpha=(1.0 - beta2) * avg_factor)
-            if dist.is_initialized():
+            if reduce_distributed and dist.is_initialized():
                 distributed_mean_reduce_(metric_in)
                 distributed_mean_reduce_(metric_out)
             self._runtime_stats["metric_stat_time_s"] += float(time.perf_counter() - stat_start)
@@ -956,12 +1114,14 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
                 local_factor=input,
                 beta2=beta2,
                 stat_coefficient=input_stat_coefficient,
+                reduce_distributed=reduce_distributed,
             )
             self._update_lowrank_metric_diag(
                 pstate=pstate_out,
                 local_factor=grad_output,
                 beta2=beta2,
                 stat_coefficient=output_stat_coefficient,
+                reduce_distributed=reduce_distributed,
             )
             self._runtime_stats["metric_stat_time_s"] += float(time.perf_counter() - stat_start)
             if not refresh_lowrank_factor:
@@ -1238,17 +1398,46 @@ class ScaledPSILoraOptimizer(PSILoraOptimizerBase):
         *,
         weight_in: torch.Tensor,
         weight_out: torch.Tensor,
-        input: torch.Tensor,
-        grad_output: torch.Tensor,
+        input: torch.Tensor | None,
+        grad_output: torch.Tensor | None,
         metric_in: MetricLike,
         metric_out: MetricLike,
         beta1: float,
         lr_step: float,
+        precontracted_grads: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Apply scaled PSI-LoRA parameter update for the configured momentum mode."""
         group = self.param_groups[0]
         prox_reg = self._resolve_group_prox_reg(group, "update_prox_reg")
         prox_reg = max(prox_reg, self.defaults["min_update_prox_reg"])
+
+        if precontracted_grads is not None:
+            raw_proj_in, raw_proj_out = precontracted_grads
+            projection_solve_start = time.perf_counter()
+            weight_in_t, weight_out_t = scaled_low_rank_sum_from_precontracted(
+                weight_in=weight_in,
+                weight_out=weight_out,
+                raw_proj_in=raw_proj_in,
+                raw_proj_out=raw_proj_out,
+                metric_in=metric_in,
+                metric_out=metric_out,
+                gradient_coefficient=-lr_step * (1.0 - beta1),
+                prox_reg=prox_reg,
+            )
+            self._runtime_stats["projection_solve_time_s"] += float(time.perf_counter() - projection_solve_start)
+            copy_update_and_maybe_shrink_(
+                weight_in,
+                weight_out,
+                weight_in_t,
+                weight_out_t,
+                metric_in=metric_in,
+                metric_out=metric_out,
+                shrinkage_type=self.defaults["quartic_kernel"],
+                shrinkage_kwargs=self.defaults.get("quartic_kernel_kwargs", {}),
+            )
+            return
+
+        assert input is not None and grad_output is not None
 
         # XXX: broken implementation retained for reference
         if group["scaled_momentum_mode"] == "fista":

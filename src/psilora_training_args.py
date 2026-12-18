@@ -318,7 +318,7 @@ def resolve_psilora_hyperparams(training_args) -> ResolvedPSILoRAHyperparams:
                 PSILORA_HPARAM_DEFAULTS["psilora_clip_norm_mode"],
             ),
             field_name="psilora_clip_norm_mode",
-            choices=("fp32", "bf16_output"),
+            choices=("fp32", "bf16_output", "factor_norm", "lora_norm"),
         ),
         lora_pro_eps=float(getattr(training_args, "lora_pro_eps", 1e-8)),
     )
@@ -664,7 +664,7 @@ def validate_adapter_flags(training_args):
         and adapter_config.optimizer not in {"psilora", "scaled_psilora"}
     ):
         raise ValueError(
-            "`--psilora_clip_norm_mode bf16_output` currently requires "
+            f"`--psilora_clip_norm_mode {psilora_hparams.clip_norm_mode}` currently requires "
             "`--adapter_optimizer psilora` or `scaled_psilora`."
         )
     if (
@@ -926,10 +926,11 @@ class PSILoRATrainingArguments(TrainingArguments):
         default=PSILORA_HPARAM_DEFAULTS["psilora_clip_norm_mode"],
         metadata={
             "help": (
-                "Clipping norm GEMM backend for synchronous PSI-LoRA: `fp32` is the reference; "
-                "`bf16_output` uses the faster BF16 tensor-core product before an FP32 norm reduction."
+                "Clipping norm backend for synchronous PSI-LoRA: `fp32` is the dense FP32 reference; "
+                "`bf16_output` uses BF16 tensor-core products; `factor_norm` uses the O(B(d_in+d_out)) "
+                "Frobenius upper bound ||S||_F^2 ||X||_F^2; `lora_norm` uses the rank-r LoRA gradient norm."
             ),
-            "choices": ("fp32", "bf16_output"),
+            "choices": ("fp32", "bf16_output", "factor_norm", "lora_norm"),
         },
     )
     lora_pro_eps: float = field(

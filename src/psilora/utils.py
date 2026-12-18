@@ -24,6 +24,52 @@ def distributed_mean_reduce_(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def distributed_mean_reduce_packed_(
+    tensors: list[torch.Tensor],
+    *,
+    flat_buffer: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Pack 1D/ND FP32 tensors into one contiguous buffer, mean-all-reduce once, and unpack."""
+    if not tensors:
+        return flat_buffer
+    if not (dist.is_available() and dist.is_initialized()):
+        return flat_buffer
+    world_size = dist.get_world_size()
+    if world_size <= 1:
+        return flat_buffer
+
+    total_numel = sum(int(t.numel()) for t in tensors)
+    if total_numel == 0:
+        return flat_buffer
+
+    ref = tensors[0]
+    if (
+        flat_buffer is None
+        or flat_buffer.ndim != 1
+        or int(flat_buffer.numel()) < total_numel
+        or flat_buffer.device != ref.device
+        or flat_buffer.dtype != LORSUM_DTYPE
+    ):
+        flat_buffer = torch.empty(total_numel, device=ref.device, dtype=LORSUM_DTYPE)
+
+    active_flat = flat_buffer[:total_numel]
+    offset = 0
+    for tensor in tensors:
+        next_offset = offset + int(tensor.numel())
+        active_flat[offset:next_offset].copy_(tensor.reshape(-1))
+        offset = next_offset
+
+    distributed_mean_reduce_(active_flat)
+
+    offset = 0
+    for tensor in tensors:
+        next_offset = offset + int(tensor.numel())
+        tensor.copy_(active_flat[offset:next_offset].view_as(tensor))
+        offset = next_offset
+
+    return flat_buffer
+
+
 def safe_inv(matrix, eps=1e-8):
     try:
         matrix_inv = torch.linalg.inv(matrix)
@@ -682,6 +728,45 @@ def scaled_low_rank_sum(
     if output_dtype is None:
         output_dtype = dtype
     return weight_in_out.to(dtype=output_dtype), weight_out_out.to(dtype=output_dtype)
+
+
+def scaled_low_rank_sum_from_precontracted(
+    *,
+    weight_in: torch.Tensor,
+    weight_out: torch.Tensor,
+    raw_proj_in: torch.Tensor,
+    raw_proj_out: torch.Tensor,
+    metric_in: MetricLike,
+    metric_out: MetricLike,
+    gradient_coefficient: float,
+    prox_reg: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Local K=1 non-alternating scaled projection using pre-reduced thin products."""
+    weight_in_dtype = weight_in.dtype
+    weight_out_dtype = weight_out.dtype
+    w_in = _to_dtype(weight_in)
+    w_out = _to_dtype(weight_out)
+    metric_in_p = _prepare_metric(metric_in)
+    metric_out_p = _prepare_metric(metric_out)
+
+    sweight_out = _metric_mul_left(metric_out_p, w_out)
+    gram_out = sweight_out.T @ w_out
+    solve_rhs_in = w_in.mul(prox_reg)
+    solve_rhs_in.add_(gram_out @ w_in)
+    solve_rhs_in.add_(_metric_solve_right(metric_in_p, _to_dtype(raw_proj_in)), alpha=gradient_coefficient)
+    weight_in_out = _solve_spd(gram_out, solve_rhs_in, ridge=prox_reg)
+
+    sweight_in = _metric_mul_right(metric_in_p, w_in)
+    gram_in = w_in @ sweight_in.T
+    solve_rhs_out = w_out.mul(prox_reg)
+    solve_rhs_out.add_(w_out @ gram_in)
+    solve_rhs_out.add_(_metric_solve_left(metric_out_p, _to_dtype(raw_proj_out)), alpha=gradient_coefficient)
+    weight_out_out = _solve_spd(gram_in, solve_rhs_out.T, ridge=prox_reg).T
+
+    return (
+        weight_in_out.to(dtype=weight_in_dtype),
+        weight_out_out.to(dtype=weight_out_dtype),
+    )
 
 
 def _scaled_low_rank_sum_diagonal_two_factor(

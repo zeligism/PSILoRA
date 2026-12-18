@@ -86,6 +86,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--measured-steps", type=int, default=200)
     parser.add_argument("--trace-steps", type=int, default=5)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--psilora-metric-comm-mode",
+        choices=("auto", "all_reduce", "reduce_scatter"),
+        default=None,
+        help="Optional DDP collective mode override for F-PSILoRA diagnostic cases.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--rerun-completed", action="store_true")
     args = parser.parse_args(argv)
@@ -116,6 +122,7 @@ def _resource_args(args: argparse.Namespace) -> argparse.Namespace:
         warmup_steps=args.warmup_steps,
         measured_steps=args.measured_steps,
         seed=args.seed,
+        psilora_metric_comm_mode=getattr(args, "psilora_metric_comm_mode", None),
     )
 
 

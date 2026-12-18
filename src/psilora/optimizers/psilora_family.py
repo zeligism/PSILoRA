@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 from ..utils import _solve, low_rank_sum
-from .base import PSILoraOptimizerBase
+from .base import CLIP_NORM_MODES, PSILoraOptimizerBase
 from .common import (
     copy_update_and_maybe_shrink_,
     resolve_prox_reg,
@@ -53,8 +53,8 @@ class PSILoraOptimizer(PSILoraOptimizerBase):
         assert resolved_prox_reg >= 0.0
         assert resolved_prox_reg_momentum >= 0.0
         assert min_momentum_prox_reg >= 0.0
-        if clip_norm_mode not in {"fp32", "bf16_output"}:
-            raise ValueError("`clip_norm_mode` must be 'fp32' or 'bf16_output'.")
+        if clip_norm_mode not in CLIP_NORM_MODES:
+            raise ValueError(f"`clip_norm_mode` must be one of {CLIP_NORM_MODES}.")
 
         resolved_momentum_rank_multiplier = (
             rank_multiplier
